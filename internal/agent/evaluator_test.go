@@ -133,7 +133,7 @@ func TestEvaluateGoalTurnSelfJudgeWarningOnce(t *testing.T) {
 
 	ctx := testContext(t)
 	first := make(chan ui.StreamEvent, 16)
-	if !runner.evaluateGoalTurn(ctx, first, "") {
+	if !runner.evaluateGoalTurn(ctx, first, "", true) {
 		t.Fatal("expected goal to continue")
 	}
 	close(first)
@@ -142,7 +142,7 @@ func TestEvaluateGoalTurnSelfJudgeWarningOnce(t *testing.T) {
 	}
 
 	second := make(chan ui.StreamEvent, 16)
-	if !runner.evaluateGoalTurn(ctx, second, "") {
+	if !runner.evaluateGoalTurn(ctx, second, "", true) {
 		t.Fatal("expected goal to continue on second eval")
 	}
 	close(second)
@@ -169,7 +169,7 @@ func TestEvaluateGoalTurnUsesEvaluatorPrompt(t *testing.T) {
 	runner.SetGoal(&goal.Goal{Objective: "add a nil guard", Status: goal.StatusActive, MaxTurns: 3})
 
 	out := make(chan ui.StreamEvent, 16)
-	if !runner.evaluateGoalTurn(testContext(t), out, "") {
+	if !runner.evaluateGoalTurn(testContext(t), out, "", true) {
 		t.Fatal("expected continuation")
 	}
 	close(out)
@@ -206,7 +206,7 @@ func TestEvaluateGoalTurnParseRetryThenDone(t *testing.T) {
 	runner.SetGoal(&goal.Goal{Objective: "add hello.txt", Status: goal.StatusActive, MaxTurns: 3})
 
 	out := make(chan ui.StreamEvent, 16)
-	if runner.evaluateGoalTurn(testContext(t), out, "") {
+	if runner.evaluateGoalTurn(testContext(t), out, "", true) {
 		t.Fatal("expected goal to complete after retry")
 	}
 	close(out)
@@ -234,7 +234,7 @@ func TestEvaluateGoalTurnParseFailureContinues(t *testing.T) {
 	runner.SetGoal(&goal.Goal{Objective: "add hello.txt", Status: goal.StatusActive, MaxTurns: 3})
 
 	out := make(chan ui.StreamEvent, 16)
-	if !runner.evaluateGoalTurn(testContext(t), out, "") {
+	if !runner.evaluateGoalTurn(testContext(t), out, "", true) {
 		t.Fatal("parse failure must not kill the goal")
 	}
 	close(out)
@@ -277,7 +277,7 @@ func TestEvaluateGoalTurnDeniesWriteFile(t *testing.T) {
 	runner.SetGoal(&goal.Goal{Objective: "inspect only", Status: goal.StatusActive, MaxTurns: 3})
 
 	out := make(chan ui.StreamEvent, 16)
-	_ = runner.evaluateGoalTurn(testContext(t), out, "")
+	_ = runner.evaluateGoalTurn(testContext(t), out, "", true)
 	close(out)
 	_ = collectEvents(t, out)
 

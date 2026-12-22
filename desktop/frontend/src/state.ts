@@ -10,6 +10,7 @@ import type {
   SessionSnapshotResult,
   SessionSummary,
   StatusSnapshot,
+  ToolImagePreview,
   TranscriptEntry,
   TranscriptTool,
 } from "./types.ts";
@@ -32,6 +33,7 @@ export interface ToolCallView {
   resultText: string;
   diff: string;
   exitCode?: number;
+  images?: ToolImagePreview[];
   isShell: boolean;
   isSubagent: boolean;
 }
@@ -530,6 +532,22 @@ export function applySnapshotToSession(
   next.historyStart = snap.transcriptStart ?? 0;
   next.historyTotal = snap.totalTranscript ?? transcript.length;
   next.items = historyItems(transcript, next.historyStart);
+  if (prev && prev.items.length > 0) {
+    const prevToolImages = new Map<string, ToolImagePreview[]>();
+    for (const item of prev.items) {
+      if (item.kind === "tool" && item.tool.id && item.tool.images && item.tool.images.length > 0) {
+        prevToolImages.set(item.tool.id, item.tool.images);
+      }
+    }
+    if (prevToolImages.size > 0) {
+      for (const item of next.items) {
+        if (item.kind === "tool" && !item.tool.images) {
+          const cached = prevToolImages.get(item.tool.id);
+          if (cached) item.tool.images = cached;
+        }
+      }
+    }
+  }
   const lastEntry = transcript[transcript.length - 1];
   next.lastTurnErrored = next.activeTurnId
     ? false
@@ -859,6 +877,7 @@ export function applyDaemonEvent(
         if (ev.diff) existing.tool.diff = ev.diff;
         if (ev.badge) existing.tool.badge = ev.badge;
         if (ev.exitCode !== undefined) existing.tool.exitCode = ev.exitCode;
+        if (ev.images && ev.images.length > 0) existing.tool.images = ev.images;
       }
       break;
     }

@@ -853,9 +853,20 @@ func (s *Scheduler) executeOne(
 		toolCtx = WithContextWriteLease(toolCtx, s.lease)
 	}
 
+	var toolImages []provider.InlineData
 	switch t := tool.(type) {
 	case BatchTool:
-		result, execErr = t.ExecuteBatch(toolCtx, args, s.runNested)
+		var batchImages []provider.InlineData
+		result, execErr = t.ExecuteBatch(toolCtx, args, func(nCtx context.Context, nName string, nArgs map[string]any) (map[string]any, error) {
+			nRes, nImgs, nErr := s.runNestedMultimodal(nCtx, nName, nArgs)
+			if nErr == nil && len(nImgs) > 0 {
+				batchImages = append(batchImages, nImgs...)
+			}
+			return nRes, nErr
+		})
+		if execErr == nil && len(batchImages) > 0 {
+			toolImages = batchImages
+		}
 	case InteractiveTool:
 		wrappedEmit := func(se ui.StreamEvent) {
 			if se.ToolCallID == "" {
@@ -872,6 +883,11 @@ func (s *Scheduler) executeOne(
 			emit(ui.StreamEvent{Type: ui.StreamToolOutput, ToolName: name, ToolCallID: id, Text: text})
 		}
 		result, execErr = t.ExecuteStream(toolCtx, args, sink)
+	case MultimodalTool:
+		var mmRes ToolResult
+		mmRes, execErr = t.ExecuteMultimodal(toolCtx, args)
+		result = mmRes.Data
+		toolImages = mmRes.Images
 	default:
 		result, execErr = tool.Execute(toolCtx, args)
 	}
@@ -896,6 +912,14 @@ func (s *Scheduler) executeOne(
 	}
 	s.recordFileAccess(name, args, mutAbs, staleBy, result)
 
+	validatedImages, uiImages, imageWarnings := validateToolImages(toolImages, result, s.workspace)
+	if len(imageWarnings) > 0 {
+		if result == nil {
+			result = map[string]any{}
+		}
+		result["image_warnings"] = imageWarnings
+	}
+
 	resultText, exitCode, isErr := formatToolResult(name, result, writeDiff)
 	if exitCode != nil && result != nil {
 		if _, ok := result["exit_code"]; !ok {
@@ -916,11 +940,17 @@ func (s *Scheduler) executeOne(
 		ExitCode:   exitCode,
 		IsError:    isErr,
 		Paths:      changedPaths,
+		Images:     uiImages,
 	})
 	if s.afterHook != nil {
 		s.afterHook(ctx, name, args, result)
 	}
-	return &provider.FunctionResponse{Name: name, CallID: call.ID, Response: result}, nil
+	return &provider.FunctionResponse{
+		Name:     name,
+		CallID:   call.ID,
+		Response: result,
+		Images:   validatedImages,
+	}, nil
 }
 
 // snapshotTarget returns the resolved absolute path a write_file call will
@@ -1257,53 +1287,65 @@ func (s *Scheduler) applyBeforeToolHook(ctx context.Context, name string, args m
 	return merged, "", "", true
 }
 
-func (s *Scheduler) runNested(ctx context.Context, name string, args map[string]any) (map[string]any, error) {
+func (s *Scheduler) runNestedMultimodal(ctx context.Context, name string, args map[string]any) (map[string]any, []provider.InlineData, error) {
 	if args == nil {
 		args = map[string]any{}
 	}
 	args = NormalizeToolArgs(name, args)
 	if msg, bad := toolArgParseError(args); bad {
-		return nil, &ToolError{Code: ErrCodeInvalidArgs, Message: msg}
+		return nil, nil, &ToolError{Code: ErrCodeInvalidArgs, Message: msg}
 	}
 	canon := canonicalToolName(name)
 	if canon == ScriptToolName || IsSubagentTool(canon) {
-		return nil, &ToolError{
+		return nil, nil, &ToolError{
 			Code:    ErrCodeModeRestriction,
 			Message: fmt.Sprintf("tool %q is not allowed in scripts", canon),
 		}
 	}
 	if code, reason, ok := s.leaseAllow(name, args); !ok {
-		return nil, &ToolError{Code: code, Message: reason}
+		return nil, nil, &ToolError{Code: code, Message: reason}
 	}
 	if allowed, reason := ProjectBoundaryAllow(s.enforce, name, args, s.workspace); !allowed {
-		return nil, &ToolError{Code: ErrCodeProjectBoundary, Message: reason}
+		return nil, nil, &ToolError{Code: ErrCodeProjectBoundary, Message: reason}
 	}
 	if allowed, reason := s.interactionModeAllow(name, args); !allowed {
-		return nil, &ToolError{Code: ErrCodeModeRestriction, Message: reason}
+		return nil, nil, &ToolError{Code: ErrCodeModeRestriction, Message: reason}
 	}
 	tool, ok := s.registry.Lookup(name)
 	if !ok {
-		return nil, &ToolError{Code: ErrCodeUnknownTool, Message: fmt.Sprintf("unknown tool %q", name)}
+		return nil, nil, &ToolError{Code: ErrCodeUnknownTool, Message: fmt.Sprintf("unknown tool %q", name)}
 	}
 	if tool.RequiresConfirmation() {
-		return nil, &ToolError{Code: ErrCodeUserDenied, Message: "cannot be confirmed inside a batch"}
+		return nil, nil, &ToolError{Code: ErrCodeUserDenied, Message: "cannot be confirmed inside a batch"}
+	}
+	if _, interactive := tool.(InteractiveTool); interactive {
+		return nil, nil, &ToolError{Code: ErrCodeUserDenied, Message: "interactive tool cannot run inside a batch"}
 	}
 	next, code, reason, allowed := s.applyBeforeToolHook(ctx, name, args)
 	if !allowed {
-		return nil, &ToolError{Code: code, Message: reason}
+		return nil, nil, &ToolError{Code: code, Message: reason}
 	}
 	execCtx := ctx
 	if s.lease != nil {
 		execCtx = WithContextWriteLease(execCtx, s.lease)
 	}
-	result, err := tool.Execute(execCtx, next)
-	if err != nil {
-		return nil, err
+	var mmRes ToolResult
+	var err error
+	if mm, ok := tool.(MultimodalTool); ok {
+		mmRes, err = mm.ExecuteMultimodal(execCtx, next)
+	} else {
+		var data map[string]any
+		data, err = tool.Execute(execCtx, next)
+		mmRes = ToolResult{Data: data}
 	}
+	if err != nil {
+		return nil, nil, err
+	}
+	result := mmRes.Data
 	if s.afterHook != nil {
 		s.afterHook(ctx, name, next, result)
 	}
-	return result, nil
+	return result, mmRes.Images, nil
 }
 
 func (s *Scheduler) validateHookRewrite(name string, args map[string]any) (ErrorCode, string, bool) {
@@ -1341,6 +1383,10 @@ func (s *Scheduler) interactionModeAllow(toolName string, args map[string]any) (
 			}
 		case PolicyShellInspect:
 			if allowed, reason := shellInspectAllow(canonicalToolName(toolName), args); !allowed {
+				return false, reason
+			}
+		case PolicyGoalInterview:
+			if allowed, reason := goalInterviewAllow(canonicalToolName(toolName), args, tool); !allowed {
 				return false, reason
 			}
 		}

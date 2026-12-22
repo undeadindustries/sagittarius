@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/undeadindustries/sagittarius/internal/goal"
 	"github.com/undeadindustries/sagittarius/internal/grill"
 	"github.com/undeadindustries/sagittarius/internal/provider"
 	"github.com/undeadindustries/sagittarius/internal/tools"
@@ -81,11 +82,13 @@ func (t *askUserTool) ExecuteInteractive(
 	}
 	recommended := askRecommendedIndex(args, len(options))
 
-	// Refuse to keep interrogating while the session is paused: /grill pause is
-	// documented as suspending the interview, so the model must wait for
-	// /grill resume before posing another question.
+	// Refuse to keep interrogating while the session is paused: /grill pause
+	// and /goal pause suspend the interview until resumed.
 	if g := t.runner.Grill(); g != nil && g.Status == grill.StatusPaused {
 		return nil, fmt.Errorf("grill session is paused; the user must run /grill resume before you ask another question")
+	}
+	if ag := t.runner.Goal(); ag != nil && ag.Status == goal.StatusPaused {
+		return nil, fmt.Errorf("goal session is paused; the user must run /goal resume before you ask another question")
 	}
 
 	answer := ui.AskAnswer{Index: recommended, Text: options[recommended].Label}
@@ -102,6 +105,12 @@ func (t *askUserTool) ExecuteInteractive(
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		case answer = <-replyCh:
+			if answer.Index < 0 && strings.TrimSpace(answer.Text) == "" {
+				return nil, &tools.ToolError{
+					Code:    tools.ErrCodeApprovalTimeout,
+					Message: "ask_user prompt timed out",
+				}
+			}
 		}
 	}
 
@@ -160,6 +169,14 @@ func (t *askUserTool) recordDecision(question, answer string) {
 	_ = t.runner.UpdateGrill(func(g *grill.Session) error {
 		g.QuestionCount++
 		g.Decisions = append(g.Decisions, grill.Decision{Question: question, Answer: answer})
+		return nil
+	})
+	_ = t.runner.UpdateGoal(func(g *goal.Goal) error {
+		if g.Status != goal.StatusInterviewing {
+			return nil
+		}
+		g.QuestionCount++
+		g.Decisions = append(g.Decisions, goal.InterviewQA{Question: question, Answer: answer})
 		return nil
 	})
 }

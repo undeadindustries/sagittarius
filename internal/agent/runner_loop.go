@@ -131,6 +131,8 @@ func (r *Runner) RunTurnParts(ctx context.Context, promptIn ui.Prompt) (<-chan u
 		parts = append(parts, provider.Part{InlineData: &provider.InlineData{
 			MIMEType: normMIME,
 			Data:     img.Data,
+			Width:    img.Width,
+			Height:   img.Height,
 		}})
 	}
 
@@ -171,6 +173,7 @@ func (r *Runner) RunTurnParts(ctx context.Context, promptIn ui.Prompt) (<-chan u
 		}
 	}
 	r.historyMu.Lock()
+	r.turnStartHistoryIdx = len(r.history)
 	r.history = append(r.history, provider.Message{
 		Role:  provider.RoleUser,
 		Parts: parts,
@@ -184,6 +187,8 @@ func (r *Runner) RunTurnParts(ctx context.Context, promptIn ui.Prompt) (<-chan u
 	if r.sessionRecorder != nil {
 		if len(images) == 0 {
 			r.sessionRecorder.RecordUserMessage(userInput)
+		} else if r.sessionRecorder.Kind() == sessionKindEvaluator {
+			r.sessionRecorder.RecordUserMessage(fmt.Sprintf("%s\n\n[Attached %d in-memory worker image(s) omitted from evaluator JSONL]", userInput, len(images)))
 		} else {
 			recordParts := make([]provider.Part, 0, len(images)+1)
 			recordParts = append(recordParts, provider.Part{Text: userInput})
@@ -191,6 +196,8 @@ func (r *Runner) RunTurnParts(ctx context.Context, promptIn ui.Prompt) (<-chan u
 				recordParts = append(recordParts, provider.Part{InlineData: &provider.InlineData{
 					MIMEType: promptimg.NormalizeMIME(img.MIMEType),
 					Data:     img.Data,
+					Width:    img.Width,
+					Height:   img.Height,
 				}})
 			}
 			r.sessionRecorder.RecordUserParts(recordParts)
@@ -472,7 +479,13 @@ outerLoop:
 					out <- ui.StreamEvent{Type: ui.StreamDone}
 					return
 				}
-				if r.evaluateGoalTurn(ctx, out, runawayRepetitionPlaceholder) {
+				if r.evaluateGoalTurn(ctx, out, runawayRepetitionPlaceholder, wroteInTurn) {
+					toolsRan, wroteInTurn = false, false
+					emptyNudged, emptyNudgedFromReasoning = false, false
+					overflowRetried = false
+					verifyHinted = false
+					transientFinishRetries = 0
+					repeatTracker = repeatToolTracker{}
 					continue outerLoop
 				}
 				r.maybeAutoTitle(ctx, r.firstUserText(), turnReply.String())
@@ -750,7 +763,13 @@ outerLoop:
 					out <- ui.StreamEvent{Type: ui.StreamInfo, Text: "Batch review findings are still open; the model must fix them itself."}
 					continue
 				}
-				if r.evaluateGoalTurn(ctx, out, modelText) {
+				if r.evaluateGoalTurn(ctx, out, modelText, wroteInTurn) {
+					toolsRan, wroteInTurn = false, false
+					emptyNudged, emptyNudgedFromReasoning = false, false
+					overflowRetried = false
+					verifyHinted = false
+					transientFinishRetries = 0
+					repeatTracker = repeatToolTracker{}
 					continue outerLoop
 				}
 				r.maybeAutoTitle(ctx, r.firstUserText(), turnReply.String())

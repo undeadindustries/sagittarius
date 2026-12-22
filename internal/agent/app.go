@@ -421,7 +421,16 @@ func (a *App) ComposerStatus() ui.ComposerStatus {
 		cs.ApprovalMode = string(a.runner.ApprovalMode())
 		if g := a.runner.Goal(); g != nil {
 			cs.GoalActive = g.Status != goal.StatusComplete
-			cs.GoalStatusText = fmt.Sprintf("Goal %d/%d — %s", g.TurnCount, g.MaxTurns, g.Status)
+			cs.GoalSpecPath = g.SpecPath
+			switch {
+			case g.Status == goal.StatusInterviewing:
+				cs.GoalStatusText = fmt.Sprintf("Goal interview (Q%d) — interviewing", g.QuestionCount)
+			case len(g.Criteria) > 0:
+				passed, total := g.CriteriaProgress()
+				cs.GoalStatusText = fmt.Sprintf("Goal %d/%d (%d/%d✓) — %s", g.TurnCount, g.MaxTurns, passed, total, g.Status)
+			default:
+				cs.GoalStatusText = fmt.Sprintf("Goal %d/%d — %s", g.TurnCount, g.MaxTurns, g.Status)
+			}
 		}
 		if g := a.runner.Grill(); g != nil {
 			cs.GrillActive = g.Status != grill.StatusComplete

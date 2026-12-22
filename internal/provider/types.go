@@ -36,10 +36,13 @@ type Part struct {
 	RedactedThinking string
 }
 
-// InlineData is raw binary payload paired with its validated MIME type.
+// InlineData is raw binary payload paired with its validated MIME type and
+// optional decoded pixel dimensions for images.
 type InlineData struct {
 	MIMEType string
 	Data     []byte
+	Width    int
+	Height   int
 }
 
 // FunctionResponse carries the result of a tool invocation back to the model.
@@ -47,6 +50,7 @@ type FunctionResponse struct {
 	Name     string
 	CallID   string
 	Response map[string]any
+	Images   []InlineData
 	Duration time.Duration
 }
 

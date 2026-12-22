@@ -165,7 +165,7 @@ func (g *GeminiGenerator) GenerateContentStream(
 		model = req.Model
 	}
 
-	contents := MessagesToGenaiContents(req.Messages)
+	contents := MessagesToGenaiContentsForModel(req.Messages, model)
 	if len(contents) == 0 {
 		return nil, fmt.Errorf("generate content stream: at least one message is required")
 	}

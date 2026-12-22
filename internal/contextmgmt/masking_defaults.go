@@ -11,6 +11,10 @@ const (
 	DefaultMinPrunableTokensThreshold = 30_000
 	// DefaultProtectLatestTurn keeps the most recent turn unmasked by default.
 	DefaultProtectLatestTurn = true
+	// DefaultMaxUnmaskedImageTurns bounds how many recent image-bearing tool
+	// turns retain raw inline image bytes before older tool screenshots are
+	// evicted into compact text stubs.
+	DefaultMaxUnmaskedImageTurns = 3
 
 	// DefaultLocalMaskingProtectionFraction reserves this fraction of the local
 	// context limit as the never-masked protection window (0.15 of 32K ≈ 4800).
@@ -38,6 +42,9 @@ type ToolOutputMaskingConfig struct {
 	MinPrunableThresholdTokens int
 	// ProtectLatestTurn skips the most recent history entry when true.
 	ProtectLatestTurn bool
+	// MaxUnmaskedImageTurns keeps tool-returned images intact on the newest N
+	// image-bearing tool turns (defaults to DefaultMaxUnmaskedImageTurns when <= 0).
+	MaxUnmaskedImageTurns int
 }
 
 // LocalMaskingSettings is the subset of provider/local config that

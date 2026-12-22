@@ -18,6 +18,8 @@ type App interface {
 type Image struct {
 	MIMEType string
 	Data     []byte
+	Width    int
+	Height   int
 }
 
 // Prompt represents a structured user turn carrying text and optional images.

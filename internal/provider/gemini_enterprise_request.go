@@ -753,9 +753,21 @@ func formatEnterpriseToolResult(fr *FunctionResponse) string {
 	if err != nil {
 		payload = []byte("{}")
 	}
+	body := string(payload)
+	if len(fr.Images) > 0 {
+		var notes []string
+		for _, img := range fr.Images {
+			mime := img.MIMEType
+			if mime == "" {
+				mime = "image"
+			}
+			notes = append(notes, fmt.Sprintf("[image omitted: %s, unsupported by wire]", mime))
+		}
+		body += "\n" + strings.Join(notes, "\n")
+	}
 	return fmt.Sprintf(
 		`<sagittarius_tool_result id=%q name=%q>%s</sagittarius_tool_result>`,
-		fr.CallID, fr.Name, string(payload),
+		fr.CallID, fr.Name, body,
 	)
 }
 
@@ -778,6 +790,7 @@ type canonicalPartDigest struct {
 	RespCallID   string         `json:"respCallId,omitempty"`
 	RespName     string         `json:"respName,omitempty"`
 	RespBody     map[string]any `json:"respBody,omitempty"`
+	RespImages   int            `json:"respImages,omitempty"`
 	InlineMIME   string         `json:"inlineMime,omitempty"`
 	InlineLength int            `json:"inlineLen,omitempty"`
 }
@@ -802,6 +815,7 @@ func hashEnterpriseMessages(messages []Message) string {
 				pd.RespCallID = p.FunctionResponse.CallID
 				pd.RespName = p.FunctionResponse.Name
 				pd.RespBody = p.FunctionResponse.Response
+				pd.RespImages = len(p.FunctionResponse.Images)
 			}
 			if p.InlineData != nil {
 				pd.InlineMIME = p.InlineData.MIMEType

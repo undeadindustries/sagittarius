@@ -85,10 +85,62 @@ type anthropicContentBlock struct {
 	ID    string          `json:"id,omitempty"`
 	Name  string          `json:"name,omitempty"`
 	Input json.RawMessage `json:"input,omitempty"`
-	// ToolUseID, Content, and IsError are used by type="tool_result".
-	ToolUseID string `json:"tool_use_id,omitempty"`
-	Content   string `json:"content,omitempty"`
-	IsError   bool   `json:"is_error,omitempty"`
+	// ToolUseID, Content, ContentBlocks, and IsError are used by type="tool_result".
+	// When ContentBlocks is non-empty (multimodal tool results with images),
+	// MarshalJSON encodes "content" as an array of blocks instead of a string.
+	ToolUseID     string                  `json:"tool_use_id,omitempty"`
+	Content       string                  `json:"content,omitempty"`
+	ContentBlocks []anthropicContentBlock `json:"-"`
+	IsError       bool                    `json:"is_error,omitempty"`
+}
+
+type anthropicContentBlockWire struct {
+	Type      string                `json:"type"`
+	Text      string                `json:"text,omitempty"`
+	Source    *anthropicImageSource `json:"source,omitempty"`
+	Thinking  *string               `json:"thinking,omitempty"`
+	Signature string                `json:"signature,omitempty"`
+	Data      string                `json:"data,omitempty"`
+	ID        string                `json:"id,omitempty"`
+	Name      string                `json:"name,omitempty"`
+	Input     json.RawMessage       `json:"input,omitempty"`
+	ToolUseID string                `json:"tool_use_id,omitempty"`
+	Content   json.RawMessage       `json:"content,omitempty"`
+	IsError   bool                  `json:"is_error,omitempty"`
+}
+
+// MarshalJSON preserves the compact string "content" wire shape for text-only
+// tool_result blocks while emitting a structured block array when images are attached.
+func (b anthropicContentBlock) MarshalJSON() ([]byte, error) {
+	var rawContent json.RawMessage
+	switch {
+	case len(b.ContentBlocks) > 0:
+		encoded, err := json.Marshal(b.ContentBlocks)
+		if err != nil {
+			return nil, err
+		}
+		rawContent = encoded
+	case b.Content != "":
+		encoded, err := json.Marshal(b.Content)
+		if err != nil {
+			return nil, err
+		}
+		rawContent = encoded
+	}
+	return json.Marshal(anthropicContentBlockWire{
+		Type:      b.Type,
+		Text:      b.Text,
+		Source:    b.Source,
+		Thinking:  b.Thinking,
+		Signature: b.Signature,
+		Data:      b.Data,
+		ID:        b.ID,
+		Name:      b.Name,
+		Input:     b.Input,
+		ToolUseID: b.ToolUseID,
+		Content:   rawContent,
+		IsError:   b.IsError,
+	})
 }
 
 type anthropicMessage struct {
@@ -420,12 +472,42 @@ func messagesToAnthropicMessages(messages []Message, keepReasoningHistory bool) 
 				if part.FunctionResponse != nil {
 					fr := part.FunctionResponse
 					callID := pairer.resolve(fr.Name, fr.CallID, "toolu_legacy_"+fr.Name)
-					results = append(results, anthropicContentBlock{
+					resultText := marshalAnthropicToolResult(fr.Response)
+					block := anthropicContentBlock{
 						Type:      "tool_result",
 						ToolUseID: callID,
-						Content:   marshalAnthropicToolResult(part.FunctionResponse.Response),
-						IsError:   anthropicToolResultIsError(part.FunctionResponse.Response),
-					})
+						IsError:   anthropicToolResultIsError(fr.Response),
+					}
+					if len(fr.Images) > 0 {
+						contentBlocks := make([]anthropicContentBlock, 0, len(fr.Images)+1)
+						if resultText != "" {
+							contentBlocks = append(contentBlocks, anthropicContentBlock{
+								Type: "text",
+								Text: resultText,
+							})
+						}
+						for _, img := range fr.Images {
+							if len(img.Data) == 0 {
+								continue
+							}
+							mediaType := img.MIMEType
+							if mediaType == "" {
+								mediaType = "image/png"
+							}
+							contentBlocks = append(contentBlocks, anthropicContentBlock{
+								Type: "image",
+								Source: &anthropicImageSource{
+									Type:      "base64",
+									MediaType: mediaType,
+									Data:      base64.StdEncoding.EncodeToString(img.Data),
+								},
+							})
+						}
+						block.ContentBlocks = contentBlocks
+					} else {
+						block.Content = resultText
+					}
+					results = append(results, block)
 				}
 				if part.Text != "" {
 					texts = append(texts, anthropicContentBlock{

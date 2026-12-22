@@ -8369,6 +8369,10 @@ export class WorkspaceController {
           }
         }
 
+        if (t.images && t.images.length > 0) {
+          cardChildren.push(this.buildToolImagesStrip(t.images));
+        }
+
         return el(
           "section",
           {
@@ -8424,6 +8428,84 @@ export class WorkspaceController {
         });
       }
     }
+  }
+
+  private buildToolImagesStrip(images: import("./types.ts").ToolImagePreview[]): HTMLElement {
+    const cards = images.map((img) => {
+      const mime = img.mimeType || "image/png";
+      const labelMime = mime.replace(/^image\//i, "").toUpperCase();
+      const sizeStr =
+        img.bytes >= 1024 * 1024
+          ? `${(img.bytes / (1024 * 1024)).toFixed(1)} MiB`
+          : img.bytes >= 1024
+            ? `${(img.bytes / 1024).toFixed(1)} KiB`
+            : `${img.bytes} B`;
+      const dims = img.width && img.height ? `${img.width}×${img.height}` : "";
+      const metaParts = [labelMime, dims, sizeStr].filter(Boolean);
+      const metaText = img.path ? `${metaParts.join(" · ")} · ${img.path}` : metaParts.join(" · ");
+      const children: HTMLElement[] = [];
+
+      const onOpen = (): void => {
+        if (img.path) {
+          this.openWorkspaceFile(img.path, true);
+          return;
+        }
+        if (img.data) {
+          this.openImageLightbox(`data:${mime};base64,${img.data}`, metaText);
+        }
+      };
+
+      if (img.data) {
+        const src = `data:${mime};base64,${img.data}`;
+        const thumbImg = el("img", {
+          className: "sag-tool-image-thumb",
+          attrs: { src, alt: img.path || `Tool image (${labelMime})` },
+        });
+        const thumbBtn = el(
+          "button",
+          {
+            className: "sag-tool-image-thumb-btn",
+            attrs: { type: "button", title: img.path ? `Open ${img.path}` : "Preview image" },
+          },
+          [thumbImg],
+        );
+        thumbBtn.addEventListener("click", onOpen);
+        children.push(thumbBtn);
+      }
+
+      const metaEl = el("div", { className: "sag-tool-image-meta text-truncate", text: metaText });
+      if (img.path && !img.data) {
+        const openBtn = btn(metaText, "btn btn-sm btn-link p-0 text-start sag-tool-image-meta", onOpen, {
+          title: `Open ${img.path}`,
+        });
+        children.push(openBtn);
+      } else {
+        children.push(metaEl);
+      }
+      return el("div", { className: "sag-tool-image-card" }, children);
+    });
+    return el("div", { className: "sag-tool-images" }, cards);
+  }
+
+  private openImageLightbox(src: string, caption: string): void {
+    const dlg = document.createElement("dialog");
+    dlg.className = "sag-image-lightbox";
+    const closeBtn = btn("Close", "btn btn-sm btn-outline-secondary", () => dlg.close());
+    const header = el("div", { className: "d-flex align-items-center justify-content-between gap-3 mb-2" }, [
+      el("span", { className: "sag-tool-image-meta text-truncate", text: caption }),
+      closeBtn,
+    ]);
+    const fullImg = el("img", {
+      className: "sag-image-lightbox-img",
+      attrs: { src, alt: caption },
+    });
+    dlg.append(header, fullImg);
+    dlg.addEventListener("click", (ev) => {
+      if (ev.target === dlg) dlg.close();
+    });
+    dlg.addEventListener("close", () => dlg.remove());
+    document.body.appendChild(dlg);
+    dlg.showModal();
   }
 
   private buildInteractionCard(
@@ -8908,14 +8990,19 @@ export class WorkspaceController {
 
   private async openGoalBadgeActions(cur: SessionViewState, goalText: string): Promise<void> {
     const busy = Boolean(cur.activeTurnId);
+    const specPath = cur.handle.status.goalSpecPath;
     const chosen = await chooseAction({
       title: "Autonomous Goal",
       body: busy
         ? `${goalText}\n\nActive turn running — Pause or Stop first before marking done or clearing.`
         : goalText,
-      choices: goalBadgeChoices(goalText, busy),
+      choices: goalBadgeChoices(goalText, busy, specPath),
     });
     if (!chosen) return;
+    if (chosen === "open_spec" && specPath) {
+      this.openWorkspaceFile(specPath, true);
+      return;
+    }
     try {
       const res = await rpc.opsInvoke({
         sessionId: cur.handle.sessionId,

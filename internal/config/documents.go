@@ -1338,6 +1338,7 @@ func mergeGoalConfig(global, project *SagittariusGoalConfig) *SagittariusGoalCon
 		merged.EvaluatorModel = project.EvaluatorModel
 	}
 	merged.EvaluatorTimeout = overlayPtr(global.EvaluatorTimeout, project.EvaluatorTimeout)
+	merged.EvaluatorMaxToolRounds = overlayPtr(global.EvaluatorMaxToolRounds, project.EvaluatorMaxToolRounds)
 	merged.DefaultBudget = overlayPtr(global.DefaultBudget, project.DefaultBudget)
 	merged.Extra = mergeRaw(global.Extra, project.Extra)
 	return &merged

@@ -255,19 +255,20 @@ type Runner struct {
 	approval   ApprovalMode
 	// initialApproval is the approval mode the session started with, so
 	// turning yolo off restores autoEdit rather than forcing default.
-	initialApproval ApprovalMode
-	interactive     bool
-	workDir         string
-	workspace       *tools.Workspace
-	spillDir        string
-	regMu           sync.RWMutex
-	registry        *tools.Registry
-	scheduler       *tools.Scheduler
-	historyMu       sync.RWMutex // guards history + turnCounter + hookTurnIndex
-	history         []provider.Message
-	ctxMgrMu        sync.RWMutex
-	ctxMgr          *contextmgmt.Manager
-	turnCounter     int
+	initialApproval     ApprovalMode
+	interactive         bool
+	workDir             string
+	workspace           *tools.Workspace
+	spillDir            string
+	regMu               sync.RWMutex
+	registry            *tools.Registry
+	scheduler           *tools.Scheduler
+	historyMu           sync.RWMutex // guards history + turnStartHistoryIdx + turnCounter + hookTurnIndex
+	history             []provider.Message
+	turnStartHistoryIdx int
+	ctxMgrMu            sync.RWMutex
+	ctxMgr              *contextmgmt.Manager
+	turnCounter         int
 	// hookTurnIndex is the user-turn count reported to hooks as turn_index. It is
 	// deliberately separate from turnCounter, which drives the context-management
 	// cadence and resets whenever history is replaced: a hook script gating on

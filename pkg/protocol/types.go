@@ -320,6 +320,7 @@ type StatusSnapshot struct {
 	Temporary              bool                    `json:"temporary,omitempty"`
 	WarmingUp              bool                    `json:"warmingUp,omitempty"`
 	GoalStatus             string                  `json:"goalStatus,omitempty"`
+	GoalSpecPath           string                  `json:"goalSpecPath,omitempty"`
 	GrillStatus            string                  `json:"grillStatus,omitempty"`
 	TitleNotice            string                  `json:"titleNotice,omitempty"`
 	HostID                 string                  `json:"hostId,omitempty"`
@@ -755,6 +756,17 @@ type SettingsWriteResult struct {
 	RestartRequired bool   `json:"restartRequired,omitempty"`
 }
 
+// ToolImagePreview describes one image attached to an EventToolResult for live
+// Desktop and TUI tool-card rendering.
+type ToolImagePreview struct {
+	MIMEType string `json:"mimeType"`
+	Width    int    `json:"width,omitempty"`
+	Height   int    `json:"height,omitempty"`
+	Bytes    int    `json:"bytes"`
+	Path     string `json:"path,omitempty"`
+	Data     string `json:"data,omitempty"`
+}
+
 // Event is the single sequenced notification payload emitted on NotifyEvent.
 type Event struct {
 	SessionID string `json:"sessionId,omitempty"`
@@ -790,6 +802,9 @@ type Event struct {
 	PendingFiles   *int                `json:"pendingFiles,omitempty"`
 	TermID         string              `json:"termId,omitempty"`
 	TermData       []byte              `json:"termData,omitempty"`
+	// ToolImagePreview carries metadata and optional bounded base64 preview
+	// bytes for an image returned by a multimodal tool invocation.
+	ToolImages []ToolImagePreview `json:"images,omitempty"`
 	// LSPSessionID, LSPMessage, and LSPReason carry editor language-server
 	// relay traffic (EventLSPMessage) and termination (EventLSPExit; Text holds
 	// a short human-readable detail).

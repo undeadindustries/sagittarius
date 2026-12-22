@@ -291,6 +291,8 @@ type SagittariusGoalConfig struct {
 	EvaluatorModel string `json:"evaluatorModel,omitempty"`
 	// EvaluatorTimeout caps the evaluator call in seconds (default 120).
 	EvaluatorTimeout *int `json:"evaluatorTimeout,omitzero"`
+	// EvaluatorMaxToolRounds caps the judge agent's read-only tool rounds (default 6, max 30).
+	EvaluatorMaxToolRounds *int `json:"evaluatorMaxToolRounds,omitzero"`
 	// DefaultBudget sets the token budget if not specified at creation.
 	DefaultBudget *int                       `json:"defaultBudget,omitzero"`
 	Extra         map[string]json.RawMessage `json:",embed"`
@@ -691,6 +693,11 @@ func ValidateSagittariusSettings(s *SagittariusSettings) error {
 	if s.Web != nil {
 		if sb := strings.TrimSpace(s.Web.SearchBackend); sb != "" && !IsValidWebSearchBackend(sb) {
 			return fmt.Errorf("sagittarius.web.searchBackend %q: want auto, gemini, brave, or duckduckgo", sb)
+		}
+	}
+	if s.Goal != nil && s.Goal.EvaluatorMaxToolRounds != nil {
+		if n := *s.Goal.EvaluatorMaxToolRounds; n < 1 || n > 30 {
+			return fmt.Errorf("sagittarius.goal.evaluatorMaxToolRounds must be 1-30, got %d", n)
 		}
 	}
 	return nil

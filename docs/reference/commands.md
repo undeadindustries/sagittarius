@@ -59,15 +59,16 @@ to later phases — see [Deferred commands](#deferred-commands).
 
 - **Description:** Manage autonomous run-until-done goals. Starts an objective that evaluates automatically across turns without user input until complete or blocked.
 - **Usage:**
-  - `/goal <objective>`: Starts a new goal (alias for `/goal start`). Requires agent mode.
-  - `/goal status`: Show current goal status, turn counts, and evaluator notes.
-  - `/goal pause`: Pauses the active goal so the user can intervene.
-  - `/goal resume`: Resumes a paused goal.
+  - `/goal <objective>`: Starts a new goal immediately (alias for `/goal start`). Requires `agent` or `debug` mode and `/readonly off`.
+  - `/goal --interview <objective>` (aliases `--clarify`, `-i`): Runs a bounded read-only discovery interview first (asking structured questions via `ask_user`), writes a specification and locked acceptance criteria to `docs/plans/<slug>-goal.md`, and transitions into autonomous execution (immediately under `--yolo`, or after a 1-click **Proceed with Goal** confirmation in `default`/`autoEdit` modes).
+  - `/goal status`: Show current goal status, turn counts, spec path, criteria progress, and evaluator notes.
+  - `/goal pause`: Pauses the active goal (or in-progress interview) so the user can intervene.
+  - `/goal resume`: Resumes a paused, blocked, or budget-limited goal (restoring discovery if paused mid-interview).
   - `/goal clear`: Removes the goal entirely (also `/goal cancel`, `/goal stop`).
   - `/goal complete`: Manually mark the goal as achieved.
   - `/goal block`: Manually mark the goal as blocked.
-- **Note:** Recommended to run under the `yolo` approval mode (`--yolo` or `/approval yolo`), otherwise tool confirmations will block the loop and require manual intervention anyway.
-- **Evaluator:** After each worker turn a read-only judge agent (ask-mode tools only: `read_file`, `grep_search`, `find_symbol`, `run_project_checks`) verifies the objective against the working tree. It uses its own system prompt and does not share the worker persona. Configure `sagittarius.goal.evaluatorProvider` / `evaluatorModel` so a different model family does the judging; leaving them empty means the worker grades its own work, which `/goal start` and `/goal status` both state explicitly. The judge is capped at 6 tool rounds and 120 seconds (override with `evaluatorTimeout`). An unparseable judge reply is treated as not-done, not a dead goal.
+- **Note:** Recommended to run under the `yolo` approval mode (`--yolo` or `/approval yolo`), otherwise tool confirmations will block autonomous execution. If 5 consecutive turns make no file writes and pass no new acceptance criteria, `/goal` auto-pauses with a stall summary.
+- **Evaluator:** After each worker turn a read-only judge agent (`ModeAsk`: `read_file` including `.png`/`.jpeg`/`.webp`/`.gif` screenshots, `grep_search`, `find_symbol`, `run_project_checks`, and read-only MCP tools, plus up to 4 in-memory screenshots captured by the worker during that turn) verifies the objective and every locked acceptance criterion against the working tree. Configure `sagittarius.goal.evaluatorProvider` / `evaluatorModel` so a different model family does the judging; leaving them empty means the worker grades its own work, which `/goal start` and `/goal status` state explicitly. The judge defaults to 6 tool rounds (`sagittarius.goal.evaluatorMaxToolRounds`, configurable `1–30`) and 120 seconds (`sagittarius.goal.evaluatorTimeout`). An unparseable judge reply is treated as not-done, not a dead goal.
 
 ### `/grill`
 

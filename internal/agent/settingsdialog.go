@@ -9,6 +9,7 @@ import (
 
 	"github.com/undeadindustries/sagittarius/internal/config"
 	"github.com/undeadindustries/sagittarius/internal/credentials"
+	"github.com/undeadindustries/sagittarius/internal/goal"
 	"github.com/undeadindustries/sagittarius/internal/provider"
 	"github.com/undeadindustries/sagittarius/internal/ui/settingsdialog"
 )
@@ -268,6 +269,8 @@ func readSettingScopeValue(s *config.Settings, activeProviderID, key string) str
 		return goalEvalModel(s)
 	case "sagittarius.goal.evaluatorTimeout":
 		return goalEvalTimeout(s)
+	case "sagittarius.goal.evaluatorMaxToolRounds":
+		return goalEvalMaxToolRounds(s)
 	case "sagittarius.goal.defaultBudget":
 		if sag := sagOf(s); sag != nil && sag.Goal != nil {
 			return fmtPtrInt(sag.Goal.DefaultBudget)
@@ -1027,6 +1030,15 @@ func applySettingValue(s *config.Settings, key, value string) error {
 			return fmt.Errorf("evaluatorTimeout must be an integer: %w", err)
 		}
 		ensureGoalConfig(s).EvaluatorTimeout = &n
+	case "sagittarius.goal.evaluatorMaxToolRounds":
+		n, err := strconv.Atoi(value)
+		if err != nil {
+			return fmt.Errorf("evaluatorMaxToolRounds must be an integer: %w", err)
+		}
+		if n < 1 || n > goal.MaxEvaluatorToolRoundsCap {
+			return fmt.Errorf("evaluatorMaxToolRounds must be between 1 and %d", goal.MaxEvaluatorToolRoundsCap)
+		}
+		ensureGoalConfig(s).EvaluatorMaxToolRounds = &n
 	case "sagittarius.goal.defaultBudget":
 		n, err := strconv.Atoi(value)
 		if err != nil {
@@ -1407,6 +1419,10 @@ func clearSettingValue(s *config.Settings, key string) error {
 		if s.Sagittarius != nil && s.Sagittarius.Goal != nil {
 			s.Sagittarius.Goal.EvaluatorTimeout = nil
 		}
+	case "sagittarius.goal.evaluatorMaxToolRounds":
+		if s.Sagittarius != nil && s.Sagittarius.Goal != nil {
+			s.Sagittarius.Goal.EvaluatorMaxToolRounds = nil
+		}
 	case "sagittarius.goal.defaultBudget":
 		if s.Sagittarius != nil && s.Sagittarius.Goal != nil {
 			s.Sagittarius.Goal.DefaultBudget = nil
@@ -1774,6 +1790,13 @@ func goalEvalModel(s *config.Settings) string {
 func goalEvalTimeout(s *config.Settings) string {
 	if c := goalCfg(s); c != nil {
 		return fmtPtrInt(c.EvaluatorTimeout)
+	}
+	return ""
+}
+
+func goalEvalMaxToolRounds(s *config.Settings) string {
+	if c := goalCfg(s); c != nil {
+		return fmtPtrInt(c.EvaluatorMaxToolRounds)
 	}
 	return ""
 }

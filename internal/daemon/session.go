@@ -896,6 +896,23 @@ func (ms *managedSession) handleStreamEvent(turnCtx context.Context, turnID stri
 			Text:       ev.Text,
 		})
 	case ui.StreamToolResult:
+		var previews []protocol.ToolImagePreview
+		if len(ev.Images) > 0 {
+			previews = make([]protocol.ToolImagePreview, 0, len(ev.Images))
+			for _, img := range ev.Images {
+				p := protocol.ToolImagePreview{
+					MIMEType: img.MIMEType,
+					Width:    img.Width,
+					Height:   img.Height,
+					Bytes:    img.Bytes,
+					Path:     img.Path,
+				}
+				if len(img.Data) > 0 {
+					p.Data = base64.StdEncoding.EncodeToString(img.Data)
+				}
+				previews = append(previews, p)
+			}
+		}
 		ms.emit(protocol.Event{
 			TurnID:     turnID,
 			Type:       protocol.EventToolResult,
@@ -906,7 +923,11 @@ func (ms *managedSession) handleStreamEvent(turnCtx context.Context, turnID stri
 			ExitCode:   ev.ExitCode,
 			IsError:    ev.IsError,
 			Paths:      ev.Paths,
+			ToolImages: previews,
 		})
+		if ev.ToolName == "ask_user" || ev.ToolName == "update_goal" {
+			ms.emitCurrentStatus()
+		}
 	case ui.StreamInfo:
 		ms.emit(protocol.Event{TurnID: turnID, Type: protocol.EventInfo, Text: ev.Text})
 	case ui.StreamError:
@@ -937,7 +958,13 @@ func (ms *managedSession) handleStreamEvent(turnCtx context.Context, turnID stri
 	case ui.StreamToolConfirm:
 		ms.registerConfirmInteraction(turnCtx, turnID, ev)
 	case ui.StreamAskUser:
+		ms.emitCurrentStatus()
 		ms.registerAskInteraction(turnCtx, turnID, ev)
+	case ui.StreamStatusSync:
+		if len(ev.Paths) > 0 {
+			ms.emit(protocol.Event{TurnID: turnID, Type: protocol.EventFilesChanged, Paths: ev.Paths})
+		}
+		ms.emitCurrentStatus()
 	case ui.StreamPlanReady:
 		if ev.Plan != nil {
 			ms.emit(protocol.Event{

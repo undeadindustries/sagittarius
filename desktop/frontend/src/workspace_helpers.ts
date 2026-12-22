@@ -147,19 +147,26 @@ export function clampPopoverSubmenuTop(
 }
 
 /** Builds action choices for an active `/goal` posture strip badge. */
-export function goalBadgeChoices(goalText: string, busy = false): ChoiceButton[] {
+export function goalBadgeChoices(goalText: string, busy = false, specPath?: string): ChoiceButton[] {
+  const choices: ChoiceButton[] = [];
+  if (specPath) {
+    choices.push({ id: "open_spec", label: "Open Spec", className: "btn btn-sm btn-outline-info" });
+  }
   if (busy) {
-    return [{ id: "pause", label: "Pause", className: "btn btn-sm btn-outline-light" }];
+    choices.push({ id: "pause", label: "Pause", className: "btn btn-sm btn-outline-light" });
+    return choices;
   }
   const lower = goalText.toLowerCase();
-  const isPausedOrBlocked = lower.includes("paused") || lower.includes("blocked");
-  return [
+  const isPausedOrBlocked =
+    lower.includes("paused") || lower.includes("blocked") || lower.includes("budget_limited");
+  choices.push(
     isPausedOrBlocked
       ? { id: "resume", label: "Resume", className: "btn btn-sm btn-primary" }
       : { id: "pause", label: "Pause", className: "btn btn-sm btn-outline-light" },
     { id: "done", label: "Mark Done", className: "btn btn-sm btn-outline-success" },
     { id: "clear", label: "Clear Goal", className: "btn btn-sm btn-outline-danger" },
-  ];
+  );
+  return choices;
 }
 
 /** Builds action choices for an active `/grill` posture strip badge. */

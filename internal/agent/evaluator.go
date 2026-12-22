@@ -65,11 +65,17 @@ func (r *Runner) newEvaluatorRunner(ctx context.Context) (*Runner, error) {
 
 	settings := r.settingsSnapshot()
 	rounds := goal.EvaluatorMaxToolRounds
+	if settings != nil && settings.Sagittarius != nil && settings.Sagittarius.Goal != nil && settings.Sagittarius.Goal.EvaluatorMaxToolRounds != nil {
+		if n := *settings.Sagittarius.Goal.EvaluatorMaxToolRounds; n > 0 {
+			rounds = min(n, goal.MaxEvaluatorToolRoundsCap)
+		}
+	}
 	cfg := RunnerConfig{
 		Generator:             gen,
 		Model:                 r.evaluatorModelName(),
 		ModelPinned:           true,
 		WorkDir:               r.workspace.Root(),
+		Host:                  r.workspace.Host(),
 		ApprovalMode:          ApprovalYolo,
 		Interactive:           false,
 		ContextManager:        ctxMgr,
@@ -79,10 +85,17 @@ func (r *Runner) newEvaluatorRunner(ctx context.Context) (*Runner, error) {
 		InitialMode:           modes.ModeAsk,
 		Runtime:               r.runtime,
 		SpillDir:              r.spillDir,
+		AgentID:               subID,
+		FileState:             r.fileState,
+		Environment:           r.environment(),
+		InitialConstraints:    r.Constraints(),
+		ExtraTools:            r.runtimeToolsForChild(ApprovalYolo),
 		ScriptToolEnabled:     config.ScriptToolEnabled(settings, nil),
 		SystemPromptOverride:  goal.EvaluatorPrompt,
 		MaxToolRoundsOverride: &rounds,
+		RoundCapWrapUpPrompt:  goal.DecisionRoundCapWrapUp,
 		OmitSessionTools:      true,
+		Isolated:              r.isolated,
 	}
 
 	sub, err := NewRunner(cfg)
@@ -92,7 +105,7 @@ func (r *Runner) newEvaluatorRunner(ctx context.Context) (*Runner, error) {
 	return sub, nil
 }
 
-func (r *Runner) runEvaluatorAgent(ctx context.Context, g *goal.Goal, transcript, detContext string) (goal.Decision, string, error) {
+func (r *Runner) runEvaluatorAgent(ctx context.Context, g *goal.Goal, transcript, detContext string, turnImages []ui.Image) (goal.Decision, string, error) {
 	sub, err := r.newEvaluatorRunner(ctx)
 	if err != nil {
 		return goal.Decision{}, "", err
@@ -103,8 +116,8 @@ func (r *Runner) runEvaluatorAgent(ctx context.Context, g *goal.Goal, transcript
 		}
 	}()
 
-	prompt := goal.EvaluatorUserPrompt(g.Objective, transcript, detContext)
-	if err := drainEvaluatorTurn(ctx, sub, prompt); err != nil {
+	prompt := goal.EvaluatorUserPromptForGoal(g, transcript, detContext, len(turnImages))
+	if err := drainEvaluatorTurn(ctx, sub, ui.Prompt{Text: prompt, Images: turnImages}); err != nil {
 		return goal.Decision{}, "", err
 	}
 
@@ -113,7 +126,7 @@ func (r *Runner) runEvaluatorAgent(ctx context.Context, g *goal.Goal, transcript
 		return dec, "", nil
 	}
 
-	if nudgeErr := drainEvaluatorTurn(ctx, sub, goal.DecisionJSONNudge); nudgeErr != nil {
+	if nudgeErr := drainEvaluatorTurn(ctx, sub, ui.Prompt{Text: goal.DecisionJSONNudge}); nudgeErr != nil {
 		return goal.Decision{Done: false, Reason: "evaluator reply was not valid JSON"},
 			fmt.Sprintf("evaluator: retry failed: %v", nudgeErr), nil
 	}
@@ -125,8 +138,8 @@ func (r *Runner) runEvaluatorAgent(ctx context.Context, g *goal.Goal, transcript
 	return dec, "", nil
 }
 
-func drainEvaluatorTurn(ctx context.Context, sub *Runner, prompt string) error {
-	stream, err := sub.RunTurn(ctx, prompt)
+func drainEvaluatorTurn(ctx context.Context, sub *Runner, prompt ui.Prompt) error {
+	stream, err := sub.RunTurnParts(ctx, prompt)
 	if err != nil {
 		return fmt.Errorf("evaluator turn: %w", err)
 	}
@@ -138,8 +151,13 @@ func drainEvaluatorTurn(ctx context.Context, sub *Runner, prompt string) error {
 			if !ok {
 				return nil
 			}
-			if ev.Type == ui.StreamError && ev.Err != nil {
-				return ev.Err
+			if ev.Type == ui.StreamError {
+				if ev.Err != nil {
+					return ev.Err
+				}
+				if ev.Text != "" {
+					return fmt.Errorf("%s", ev.Text)
+				}
 			}
 		}
 	}

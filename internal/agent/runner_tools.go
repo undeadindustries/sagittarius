@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/undeadindustries/sagittarius/internal/config"
+	"github.com/undeadindustries/sagittarius/internal/goal"
 	"github.com/undeadindustries/sagittarius/internal/grill"
 	"github.com/undeadindustries/sagittarius/internal/provider"
 	"github.com/undeadindustries/sagittarius/internal/snapshot"
@@ -170,6 +171,10 @@ func (r *Runner) readOnlyPolicy() tools.ReadOnlyPolicy {
 
 	if posture {
 		return tools.PolicyInspect
+	}
+
+	if ag := r.Goal(); ag != nil && ag.Status == goal.StatusInterviewing {
+		return tools.PolicyGoalInterview
 	}
 
 	// A leased subagent writes through write_file and edit, which the lease

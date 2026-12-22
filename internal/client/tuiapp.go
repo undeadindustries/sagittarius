@@ -919,6 +919,19 @@ func (a *AttachedApp) toStreamEvent(ev protocol.Event) (ui.StreamEvent, bool) {
 			Text:       ev.Text,
 		}, true
 	case protocol.EventToolResult:
+		var imgs []ui.ToolImage
+		if len(ev.ToolImages) > 0 {
+			imgs = make([]ui.ToolImage, 0, len(ev.ToolImages))
+			for _, p := range ev.ToolImages {
+				imgs = append(imgs, ui.ToolImage{
+					MIMEType: p.MIMEType,
+					Width:    p.Width,
+					Height:   p.Height,
+					Bytes:    p.Bytes,
+					Path:     p.Path,
+				})
+			}
+		}
 		return ui.StreamEvent{
 			Type:       ui.StreamToolResult,
 			ToolName:   ev.ToolName,
@@ -927,6 +940,7 @@ func (a *AttachedApp) toStreamEvent(ev protocol.Event) (ui.StreamEvent, bool) {
 			Diff:       ev.Diff,
 			ExitCode:   ev.ExitCode,
 			IsError:    ev.IsError,
+			Images:     imgs,
 		}, true
 	case protocol.EventInfo:
 		return ui.StreamEvent{Type: ui.StreamInfo, Text: ev.Text}, true
@@ -1175,6 +1189,7 @@ func (a *AttachedApp) ComposerStatus() ui.ComposerStatus {
 		Temporary:             st.Temporary,
 		GoalActive:            st.GoalStatus != "",
 		GoalStatusText:        st.GoalStatus,
+		GoalSpecPath:          st.GoalSpecPath,
 		GrillActive:           st.GrillStatus != "",
 		GrillStatusText:       st.GrillStatus,
 		TitleAnnouncementText: st.TitleNotice,

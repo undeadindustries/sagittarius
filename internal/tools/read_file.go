@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/undeadindustries/sagittarius/internal/promptimg"
 	"github.com/undeadindustries/sagittarius/internal/provider"
 )
 
@@ -34,7 +35,8 @@ func (t *readFileTool) Declaration() provider.ToolDeclaration {
 		Name: ReadFileToolName,
 		Description: "Reads and returns the content of a specified file. If the file is large, the content will be truncated. " +
 			"The tool's response will clearly indicate if truncation has occurred and will provide details on how to read more " +
-			"of the file using the 'start_line' and 'end_line' parameters.",
+			"of the file using the 'start_line' and 'end_line' parameters. " +
+			"Also reads .png, .jpg/.jpeg, .webp, and .gif image files as visual attachments (start_line/end_line apply to text files only).",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -59,37 +61,52 @@ func (t *readFileTool) Declaration() provider.ToolDeclaration {
 }
 
 func (t *readFileTool) Execute(ctx context.Context, args map[string]any) (map[string]any, error) {
-	if err := ctx.Err(); err != nil {
+	res, err := t.ExecuteMultimodal(ctx, args)
+	if err != nil {
 		return nil, err
+	}
+	return res.Data, nil
+}
+
+func (t *readFileTool) ExecuteMultimodal(ctx context.Context, args map[string]any) (ToolResult, error) {
+	if err := ctx.Err(); err != nil {
+		return ToolResult{}, err
 	}
 	path, err := stringArg(args, ParamFilePath)
 	if err != nil {
-		return nil, err
+		return ToolResult{}, err
 	}
 	abs, err := t.ws.ResolvePath(path)
 	if err != nil {
 		spillAbs, ok := resolveSpillReadPathWithHost(t.ws.Host(), path, t.spillDir)
 		if !ok {
-			return nil, err
+			return ToolResult{}, err
 		}
 		abs = spillAbs
 	}
 	start, hasStart, err := intArg(args, ReadFileParamStartLine)
 	if err != nil {
-		return nil, err
+		return ToolResult{}, err
 	}
 	end, hasEnd, err := intArg(args, ReadFileParamEndLine)
 	if err != nil {
-		return nil, err
+		return ToolResult{}, err
 	}
 	if hasStart && start < 1 {
-		return nil, fmt.Errorf("start_line must be >= 1")
+		return ToolResult{}, fmt.Errorf("start_line must be >= 1")
 	}
 	if hasEnd && end < 1 {
-		return nil, fmt.Errorf("end_line must be >= 1")
+		return ToolResult{}, fmt.Errorf("end_line must be >= 1")
 	}
 	if hasStart && hasEnd && start > end {
-		return nil, fmt.Errorf("start_line cannot be greater than end_line")
+		return ToolResult{}, fmt.Errorf("start_line cannot be greater than end_line")
+	}
+
+	if promptimg.IsImageExtension(abs) {
+		if hasStart || hasEnd {
+			return ToolResult{}, fmt.Errorf("start_line and end_line are not supported for image files; call read_file with file_path only")
+		}
+		return t.readImageFile(path, abs)
 	}
 
 	if rr, ok := t.ws.Host().(RangeReader); ok {
@@ -97,32 +114,71 @@ func (t *readFileTool) Execute(ctx context.Context, args map[string]any) (map[st
 		if hasStart || hasEnd || (statErr == nil && info.Size() > readFileStreamThreshold) {
 			content, err := readFileStreaming(ctx, rr, abs, start, hasStart, end, hasEnd)
 			if err != nil {
-				return nil, fmt.Errorf("read file: %w", err)
+				return ToolResult{}, fmt.Errorf("read file: %w", err)
 			}
-			return map[string]any{
+			return ToolResult{Data: map[string]any{
 				"file_path": path,
 				"content":   content,
-			}, nil
+			}}, nil
 		}
 	}
 
 	data, err := t.ws.Host().ReadFile(abs)
 	if err != nil {
-		return nil, fmt.Errorf("read file: %w", err)
+		return ToolResult{}, fmt.Errorf("read file: %w", err)
+	}
+	if !hasStart && !hasEnd && promptimg.SniffMIME(data) != "" {
+		return buildImageToolResult(path, data)
 	}
 	var content string
 	if hasStart || hasEnd {
 		sliced, err := sliceLines(data, start, hasStart, end, hasEnd)
 		if err != nil {
-			return nil, err
+			return ToolResult{}, err
 		}
 		content = string(sliced)
 	} else {
 		content = string(data)
 	}
-	return map[string]any{
+	return ToolResult{Data: map[string]any{
 		"file_path": path,
 		"content":   content,
+	}}, nil
+}
+
+func (t *readFileTool) readImageFile(displayPath, abs string) (ToolResult, error) {
+	if info, statErr := t.ws.Host().Stat(abs); statErr == nil && info.Size() > promptimg.DefaultMaxBytes {
+		return ToolResult{}, fmt.Errorf("read image %s: file is %d bytes (max %d)", displayPath, info.Size(), promptimg.DefaultMaxBytes)
+	}
+	data, err := t.ws.Host().ReadFile(abs)
+	if err != nil {
+		return ToolResult{}, fmt.Errorf("read file: %w", err)
+	}
+	return buildImageToolResult(displayPath, data)
+}
+
+func buildImageToolResult(displayPath string, data []byte) (ToolResult, error) {
+	mime, w, h, err := promptimg.SniffAndValidate("", data)
+	if err != nil {
+		return ToolResult{}, fmt.Errorf("read image %s: %w", displayPath, err)
+	}
+	meta := map[string]any{
+		"file_path": displayPath,
+		"mime_type": mime,
+		"bytes":     len(data),
+	}
+	if w > 0 && h > 0 {
+		meta["width"] = w
+		meta["height"] = h
+	}
+	return ToolResult{
+		Data: meta,
+		Images: []provider.InlineData{{
+			MIMEType: mime,
+			Data:     data,
+			Width:    w,
+			Height:   h,
+		}},
 	}, nil
 }
 

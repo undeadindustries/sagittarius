@@ -343,6 +343,12 @@
     "defaultValue": "120"
   },
   {
+    "key": "sagittarius.goal.evaluatorMaxToolRounds",
+    "label": "Evaluator max tool rounds",
+    "kind": "int",
+    "defaultValue": "6"
+  },
+  {
     "key": "sagittarius.goal.defaultBudget",
     "label": "Default token budget",
     "kind": "int",

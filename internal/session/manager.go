@@ -344,10 +344,14 @@ func buildProviderParts(parts []Part) []provider.Part {
 			}
 			out = append(out, provider.Part{FunctionCall: &tc})
 		case p.FunctionResponse != nil:
+			respMap := coerceResponseMap(p.FunctionResponse.Response)
+			if len(p.FunctionResponse.Images) > 0 {
+				respMap = withOmittedToolImagesNote(respMap, p.FunctionResponse.Images)
+			}
 			resp := provider.FunctionResponse{
 				CallID:   p.FunctionResponse.ID,
 				Name:     p.FunctionResponse.Name,
-				Response: coerceResponseMap(p.FunctionResponse.Response),
+				Response: respMap,
 			}
 			out = append(out, provider.Part{FunctionResponse: &resp})
 		case p.InlineData != nil && p.InlineData.Data != "":
@@ -515,6 +519,7 @@ func providerPartsToParts(parts []provider.Part) []Part {
 				ID:       p.FunctionResponse.CallID,
 				Name:     p.FunctionResponse.Name,
 				Response: p.FunctionResponse.Response,
+				Images:   toolImageMetaFromInline(p.FunctionResponse.Images),
 			}})
 		case p.InlineData != nil && len(p.InlineData.Data) > 0:
 			out = append(out, Part{InlineData: &InlineDataPart{

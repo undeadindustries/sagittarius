@@ -19,6 +19,11 @@ const (
 	// leased (sed -i, a > redirect, a script that moves files), so it stays
 	// read-only.
 	PolicyShellInspect
+	// PolicyGoalInterview gates tools during `/goal --interview` discovery:
+	// read-only workspace/MCP inspection plus ask_user, get_goal, and
+	// update_goal (which writes the finalized goal spec and transitions to
+	// StatusActive).
+	PolicyGoalInterview
 )
 
 var readOnlyBuiltinTools = map[string]bool{
@@ -266,7 +271,41 @@ func readOnlyShellAllow(modeLabel string, args map[string]any, suffix string) (b
 // confirmation closed, which is the intended outcome for a command neither the
 // classifier nor a human has vouched for.
 func shellVerdictEscalates(p ReadOnlyPolicy) bool {
-	return p == PolicyInspect || p == PolicyShellInspect
+	return p == PolicyInspect || p == PolicyShellInspect || p == PolicyGoalInterview
+}
+
+const goalInterviewExit = " — finish discovery and call update_goal with status='active', spec_markdown, and criteria to begin execution"
+
+// goalInterviewAllow gates tools during `/goal --interview` discovery:
+// read-only exploration plus ask_user, get_goal, and update_goal are allowed,
+// while direct workspace edits and mutating shell/MCP calls are blocked.
+func goalInterviewAllow(name string, args map[string]any, tool Tool) (bool, string) {
+	switch name {
+	case AskUserToolName, "get_goal", "update_goal":
+		return true, ""
+	}
+	if name == ProjectChecksToolName && projectChecksFixRequested(args) {
+		return false, "goal interview: run_project_checks fix mode is disabled during discovery" + goalInterviewExit
+	}
+	if readOnlyBuiltinTools[name] {
+		return true, ""
+	}
+	switch name {
+	case WriteFileToolName, EditToolName:
+		return false, "goal interview: direct file edits are disabled during discovery" + goalInterviewExit
+	case SaveMemoryToolName:
+		return false, "goal interview: modifying memory is disabled during discovery" + goalInterviewExit
+	case ShellToolName:
+		return readOnlyShellAllow("goal interview", args, goalInterviewExit)
+	default:
+		if strings.HasPrefix(name, "mcp_") {
+			if toolIsReadOnly(tool) {
+				return true, ""
+			}
+			return false, "goal interview: MCP tool " + name + " is not marked read-only" + mcpDenyHint + goalInterviewExit
+		}
+		return false, fmt.Sprintf("goal interview: tool %q is not allowed during discovery", name) + goalInterviewExit
+	}
 }
 
 // shellInspectAllow is the PolicyShellInspect gate. Only run_shell_command is

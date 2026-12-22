@@ -1,94 +1,135 @@
 package goal
 
 import (
-	"context"
-	"fmt"
-	"os/exec"
 	"regexp"
 	"strings"
-
-	"golang.org/x/sync/errgroup"
 )
 
-// runDeterministicChecks parses the objective for commands enclosed in backticks
-// and runs them, returning their output to inform the evaluator.
-func runDeterministicChecks(ctx context.Context, objective, workDir string) (string, error) {
-	commands := extractCommands(objective)
-	if len(commands) == 0 {
-		return "", nil
-	}
+var backtickCommandRE = regexp.MustCompile("`([^`]+)`")
 
-	var g errgroup.Group
-	results := make([]string, len(commands))
-
-	for i, cmdStr := range commands {
-		i, cmdStr := i, cmdStr
-		g.Go(func() error {
-			out, err := runCommand(ctx, cmdStr, workDir)
-			if err != nil {
-				// We don't return err here because a failing command (e.g. failing test)
-				// is valid ground truth, not an infrastructure error.
-				results[i] = fmt.Sprintf("Command: %s\nError: %v\nOutput:\n%s", cmdStr, err, out)
-			} else {
-				results[i] = fmt.Sprintf("Command: %s\nSuccess\nOutput:\n%s", cmdStr, out)
-			}
-			return nil
-		})
-	}
-
-	if err := g.Wait(); err != nil {
-		return "", err
-	}
-
-	return strings.Join(results, "\n\n"), nil
-}
-
-func extractCommands(text string) []string {
+// ExtractCheckCommands parses objective for backtick-enclosed verification
+// commands that match a strict read-only/test allowlist with zero shell,
+// PowerShell, quote, or redirection metacharacters. Callers execute the
+// parsed argv directly via ParseCheckCommandArgv without invoking a shell.
+func ExtractCheckCommands(objective string) []string {
+	matches := backtickCommandRE.FindAllStringSubmatch(objective, -1)
 	var cmds []string
-	re := regexp.MustCompile("`([^`]+)`")
-	matches := re.FindAllStringSubmatch(text, -1)
 	for _, m := range matches {
-		cmd := strings.TrimSpace(m[1])
-		if isSafeDeterministicCheck(cmd) {
-			cmds = append(cmds, cmd)
+		if argv, ok := ParseCheckCommandArgv(m[1]); ok {
+			cmds = append(cmds, strings.Join(argv, " "))
 		}
 	}
 	return cmds
 }
 
-func isSafeDeterministicCheck(cmd string) bool {
-	// Only allow known read-only verification commands to avoid arbitrary execution
-	// from backticks in the prompt.
-	allowedPrefixes := []string{
-		"npm test",
-		"yarn test",
-		"pnpm test",
-		"go test",
-		"make test",
-		"make build",
-		"cargo test",
-		"cargo check",
-		"pytest",
-		"run_project_checks",
-		"git status",
-		"git diff",
+// ParseCheckCommandArgv validates cmd against the deterministic check allowlist
+// and returns a plain executable+arguments slice suitable for direct process
+// execution (no `sh -c` or `powershell -Command`). Any shell/PowerShell
+// metacharacter, quote, variable/subexpression syntax, or mutating/exec flag
+// is rejected.
+func ParseCheckCommandArgv(cmd string) ([]string, bool) {
+	trimmed := strings.TrimSpace(cmd)
+	if trimmed == "" || containsUnsafeCheckChars(trimmed) {
+		return nil, false
 	}
-	for _, p := range allowedPrefixes {
-		if strings.HasPrefix(cmd, p) {
+	argv := strings.Fields(trimmed)
+	if len(argv) == 0 || !hasAllowedCheckPrefix(argv) {
+		return nil, false
+	}
+	if hasUnsafeCheckFlag(argv) {
+		return nil, false
+	}
+	return argv, true
+}
+
+func containsUnsafeCheckChars(cmd string) bool {
+	return strings.ContainsAny(cmd, ";|&><`$\n\r'\"\\()@{}!*?[]~")
+}
+
+func hasAllowedCheckPrefix(argv []string) bool {
+	allowed := [][]string{
+		{"npm", "test"},
+		{"yarn", "test"},
+		{"pnpm", "test"},
+		{"go", "test"},
+		{"make", "test"},
+		{"make", "build"},
+		{"cargo", "test"},
+		{"cargo", "check"},
+		{"pytest"},
+		{"git", "status"},
+		{"git", "diff"},
+	}
+	for _, prefix := range allowed {
+		if len(argv) < len(prefix) {
+			continue
+		}
+		match := true
+		for i, tok := range prefix {
+			if argv[i] != tok {
+				match = false
+				break
+			}
+		}
+		if match {
 			return true
 		}
 	}
 	return false
 }
 
-func runCommand(ctx context.Context, cmdStr, workDir string) (string, error) {
-	cmd := exec.CommandContext(ctx, "sh", "-c", cmdStr)
-	cmd.Dir = workDir
-	out, err := cmd.CombinedOutput()
-	// Truncate output to avoid blowing up context
-	outStr := string(out)
-	if len(outStr) > 4000 {
-		outStr = outStr[len(outStr)-4000:] + "\n... (truncated)"
+func hasUnsafeCheckFlag(argv []string) bool {
+	switch argv[0] {
+	case "go":
+		for _, a := range argv[2:] {
+			low := strings.ToLower(a)
+			if low == "-exec" || low == "--exec" || strings.HasPrefix(low, "-exec=") || strings.HasPrefix(low, "--exec=") ||
+				low == "-o" || low == "--o" || strings.HasPrefix(low, "-o=") || strings.HasPrefix(low, "--o=") ||
+				strings.Contains(low, "profile") || strings.Contains(low, "outputdir") || strings.Contains(low, "trace") {
+				return true
+			}
+		}
+	case "git":
+		for _, a := range argv[2:] {
+			low := strings.ToLower(a)
+			if low == "--output" || strings.HasPrefix(low, "--output=") || low == "--ext-diff" || low == "-c" {
+				return true
+			}
+		}
+	case "make":
+		for _, a := range argv[2:] {
+			low := strings.ToLower(a)
+			if strings.Contains(a, "=") || low == "-f" || low == "--file" || low == "--makefile" ||
+				low == "-c" || low == "--directory" || low == "-e" || low == "--eval" || low == "-o" || low == "-w" {
+				return true
+			}
+		}
+	case "pytest":
+		for _, a := range argv[1:] {
+			low := strings.ToLower(a)
+			if low == "-o" || strings.HasPrefix(low, "--override-ini") || strings.HasPrefix(low, "--basetemp") ||
+				strings.HasPrefix(low, "--junitxml") || strings.HasPrefix(low, "--result-log") {
+				return true
+			}
+		}
+	case "cargo":
+		for _, a := range argv[2:] {
+			low := strings.ToLower(a)
+			if low == "--target-dir" || strings.HasPrefix(low, "--target-dir=") ||
+				low == "--out-dir" || strings.HasPrefix(low, "--out-dir=") ||
+				low == "--config" || strings.HasPrefix(low, "--config=") {
+				return true
+			}
+		}
+	case "npm", "yarn", "pnpm":
+		for _, a := range argv[2:] {
+			low := strings.ToLower(a)
+			if low == "--prefix" || strings.HasPrefix(low, "--prefix=") ||
+				low == "--dir" || strings.HasPrefix(low, "--dir=") ||
+				strings.HasPrefix(low, "--script-shell") {
+				return true
+			}
+		}
 	}
-	return outStr, err
+	return false
 }

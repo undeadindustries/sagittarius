@@ -10,6 +10,7 @@ import (
 
 	"github.com/undeadindustries/sagittarius/internal/config"
 	"github.com/undeadindustries/sagittarius/internal/customprompt"
+	"github.com/undeadindustries/sagittarius/internal/goal"
 	"github.com/undeadindustries/sagittarius/internal/grill"
 	"github.com/undeadindustries/sagittarius/internal/modes"
 	"github.com/undeadindustries/sagittarius/internal/prompt"
@@ -249,6 +250,10 @@ func (r *Runner) applyModeSystemSuffix() {
 	// summarizing/complete sessions are past the interview phase.
 	if g := r.Grill(); g != nil && g.Status == grill.StatusActive {
 		suffix = appendDirective(suffix, grill.Directive(g.Topic, r.grillDirectiveConfig()))
+	}
+	if ag := r.Goal(); ag != nil && ag.Status == goal.StatusInterviewing {
+		grillCfg := r.grillDirectiveConfig()
+		suffix = appendDirective(suffix, goal.InterviewDirective(ag.Objective, grillCfg.MaxQuestions, grillCfg.Recommend))
 	}
 	// A subagent's charter tells it what it is and what it may touch. It comes
 	// before constraints so a standing constraint still has the last word.

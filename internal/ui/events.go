@@ -79,6 +79,10 @@ const (
 	// cleanly and run `sudo -- <Text> --self-update --skip-daemon-notify` so
 	// sudo prompts the user directly for their password on the real TTY.
 	StreamExecSudoUpdate
+	// StreamStatusSync notifies daemon-attached UIs that live session status
+	// (such as /goal or /grill state, spec path, or turn/criteria progress)
+	// changed mid-turn; optional Paths announce workspace file mutations.
+	StreamStatusSync
 )
 
 // AskOption is one selectable answer for a StreamAskUser prompt.
@@ -201,6 +205,19 @@ type StreamEvent struct {
 	OneShotOnly bool
 	// UpdateVersion carries the target release tag for StreamExecSudoUpdate.
 	UpdateVersion string
+	// Images carries validated tool-returned image metadata (and bounded inline
+	// preview bytes for live Desktop cards) on StreamToolResult.
+	Images []ToolImage
+}
+
+// ToolImage describes one image returned by a multimodal tool invocation.
+type ToolImage struct {
+	MIMEType string
+	Width    int
+	Height   int
+	Bytes    int
+	Path     string
+	Data     []byte
 }
 
 // SidebarAsker answers a question without disturbing the in-flight turn.

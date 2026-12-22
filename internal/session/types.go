@@ -47,11 +47,22 @@ type FunctionCallPart struct {
 	Args map[string]interface{} `json:"args,omitempty"`
 }
 
+// ToolImageMeta records compact metadata for a tool-returned image in session
+// JSONL without persisting multi-megabyte raw base64 blobs on disk.
+type ToolImageMeta struct {
+	MIMEType string `json:"mimeType"`
+	Bytes    int    `json:"bytes"`
+	Width    int    `json:"width,omitempty"`
+	Height   int    `json:"height,omitempty"`
+	SHA256   string `json:"sha256,omitempty"`
+}
+
 // FuncResponsePart carries a tool result.
 type FuncResponsePart struct {
-	ID       string      `json:"id,omitempty"`
-	Name     string      `json:"name"`
-	Response interface{} `json:"response,omitempty"`
+	ID       string          `json:"id,omitempty"`
+	Name     string          `json:"name"`
+	Response interface{}     `json:"response,omitempty"`
+	Images   []ToolImageMeta `json:"images,omitempty"`
 }
 
 // ToolCallRecord records a single tool execution inside a model message.

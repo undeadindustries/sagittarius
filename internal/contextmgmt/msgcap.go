@@ -79,7 +79,7 @@ func capPartForSummarizer(p Part, maxChars, headChars, tailChars int) Part {
 	if p.FunctionCall != nil && len(p.FunctionCall.Args) > 0 {
 		res.FunctionCall = capToolCallArgs(p.FunctionCall)
 	}
-	if p.FunctionResponse != nil && len(p.FunctionResponse.Response) > 0 {
+	if p.FunctionResponse != nil && (len(p.FunctionResponse.Response) > 0 || len(p.FunctionResponse.Images) > 0) {
 		res.FunctionResponse = capFunctionResponse(p.FunctionResponse, maxChars, headChars, tailChars)
 	}
 	return res
@@ -112,10 +112,10 @@ func capToolCallArgs(tc *ToolCall) *ToolCall {
 }
 
 func capFunctionResponse(fr *FunctionResponse, maxChars, headChars, tailChars int) *FunctionResponse {
-	if fr == nil || len(fr.Response) == 0 {
+	if fr == nil || (len(fr.Response) == 0 && len(fr.Images) == 0) {
 		return fr
 	}
-	newResp := make(map[string]any, len(fr.Response))
+	newResp := make(map[string]any, len(fr.Response)+1)
 	changed := false
 	for k, v := range fr.Response {
 		if s, ok := v.(string); ok {
@@ -126,6 +126,10 @@ func capFunctionResponse(fr *FunctionResponse, maxChars, headChars, tailChars in
 			}
 		}
 		newResp[k] = v
+	}
+	if len(fr.Images) > 0 {
+		newResp["images_omitted"] = fmt.Sprintf("[%d tool image(s) omitted for summarizer]", len(fr.Images))
+		changed = true
 	}
 	if !changed {
 		return fr
@@ -234,6 +238,22 @@ func CapOversizedMessages(history []Message, targetTokens int, estimate Estimate
 						msgCapped = true
 						continue
 					}
+				} else if len(p.FunctionResponse.Images) > 0 {
+					newResp := make(map[string]any, len(p.FunctionResponse.Response)+1)
+					for k, v := range p.FunctionResponse.Response {
+						newResp[k] = v
+					}
+					newResp["images_masked"] = fmt.Sprintf("[%d image(s) evicted to fit context budget]", len(p.FunctionResponse.Images))
+					newParts[j] = Part{
+						FunctionResponse: &FunctionResponse{
+							Name:     p.FunctionResponse.Name,
+							CallID:   p.FunctionResponse.CallID,
+							Response: newResp,
+						},
+						ThoughtSignature: p.ThoughtSignature,
+					}
+					msgCapped = true
+					continue
 				}
 			}
 			newParts[j] = p

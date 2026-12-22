@@ -2,6 +2,7 @@ package slash
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/undeadindustries/sagittarius/internal/goal"
 )
@@ -10,12 +11,12 @@ func goalCommand() Command {
 	return Command{
 		Name:        "goal",
 		Description: "Autonomous run-until-done mode",
-		Args:        "[<objective>|status|pause|resume|complete|block|clear]",
+		Args:        "[--interview] [<objective>|status|pause|resume|complete|block|clear]",
 		Handler:     handleGoal,
 		SubCommands: []Command{
-			{Name: "start", Description: "Start a new goal", Args: "<objective>", Handler: handleGoalStart},
-			{Name: "set", Description: "Alias for start", Args: "<objective>", Handler: handleGoalStart},
-			{Name: "create", Description: "Alias for start", Args: "<objective>", Handler: handleGoalStart},
+			{Name: "start", Description: "Start a new goal", Args: "[--interview] <objective>", Handler: handleGoalStart},
+			{Name: "set", Description: "Alias for start", Args: "[--interview] <objective>", Handler: handleGoalStart},
+			{Name: "create", Description: "Alias for start", Args: "[--interview] <objective>", Handler: handleGoalStart},
 			{Name: "status", Description: "Show the current goal", MidTurn: true, Handler: handleGoalStatus},
 			{Name: "pause", Description: "Pause the active goal", Args: "[<note>]", MidTurn: true, Handler: handleGoalPause},
 			{Name: "resume", Description: "Resume a paused or blocked goal", Args: "[<note>]", Handler: handleGoalResume},
@@ -37,10 +38,36 @@ func handleGoal(ctx *Context) Result {
 	return handleGoalStart(ctx)
 }
 
+func parseGoalStartArgs(raw string) (objective string, interview bool) {
+	rest := strings.TrimSpace(raw)
+	for rest != "" {
+		tok := rest
+		tail := ""
+		if idx := strings.IndexFunc(rest, func(r rune) bool {
+			return r == ' ' || r == '\t' || r == '\n' || r == '\r'
+		}); idx >= 0 {
+			tok = rest[:idx]
+			tail = strings.TrimSpace(rest[idx:])
+		}
+		switch tok {
+		case "--interview", "--clarify", "-i":
+			interview = true
+			rest = tail
+		default:
+			return rest, interview
+		}
+	}
+	return "", interview
+}
+
 func handleGoalStart(ctx *Context) Result {
 	g := ctx.Deps.Hooks.GoalStatus()
 	if g != nil && g.Status != goal.StatusComplete {
 		return ErrorResult(fmt.Errorf("goal error: a goal already exists; clear it before starting a new one"))
+	}
+
+	if ctx.Deps.Hooks.ReadOnlyActive() {
+		return ErrorResult(fmt.Errorf("goal error: read-only mode (/readonly on) is active; run /readonly off before starting a goal"))
 	}
 
 	mode, _ := ctx.Deps.Hooks.InteractionMode()
@@ -48,11 +75,27 @@ func handleGoalStart(ctx *Context) Result {
 		return ErrorResult(fmt.Errorf("goal error: agent mode is required for goals (current mode is %s)", mode.String()))
 	}
 
-	if ctx.Args == "" {
-		return ErrorResult(fmt.Errorf("usage: /goal <objective>"))
+	objective, interview := parseGoalStartArgs(ctx.Args)
+	if objective == "" {
+		return ErrorResult(fmt.Errorf("usage: /goal [--interview] <objective>"))
 	}
 
-	if err := ctx.Deps.Hooks.SetGoal(ctx.Args, nil); err != nil {
+	if interview {
+		if err := ctx.Deps.Hooks.StartGoalInterview(objective, nil); err != nil {
+			return ErrorResult(err)
+		}
+		msgs := []string{"Goal discovery interview started. Clarifying requirements before autonomous execution..."}
+		if label := ctx.Deps.Hooks.GoalEvaluatorLabel(); label != "" {
+			msgs = append(msgs, "Evaluator: "+label)
+		}
+		return Result{
+			Handled:      true,
+			Messages:     msgs,
+			SubmitPrompt: fmt.Sprintf("Begin the discovery interview for the autonomous goal: %s", objective),
+		}
+	}
+
+	if err := ctx.Deps.Hooks.SetGoal(objective, nil); err != nil {
 		return ErrorResult(err)
 	}
 
@@ -64,7 +107,7 @@ func handleGoalStart(ctx *Context) Result {
 	return Result{
 		Handled:      true,
 		Messages:     msgs,
-		SubmitPrompt: ctx.Args,
+		SubmitPrompt: objective,
 	}
 }
 
@@ -76,6 +119,15 @@ func handleGoalStatus(ctx *Context) Result {
 
 	statusStr := string(g.Status)
 	msg := fmt.Sprintf("Goal\nStatus: %s\nObjective: %s\nTurns: %d/%d\n", statusStr, g.Objective, g.TurnCount, g.MaxTurns)
+	if g.Status == goal.StatusInterviewing {
+		msg += fmt.Sprintf("Interview questions answered: %d\n", g.QuestionCount)
+	}
+	if g.SpecPath != "" {
+		msg += fmt.Sprintf("Spec: %s\n", g.SpecPath)
+	}
+	if passed, total := g.CriteriaProgress(); total > 0 {
+		msg += fmt.Sprintf("Criteria: %d/%d passed\n", passed, total)
+	}
 	if label := ctx.Deps.Hooks.GoalEvaluatorLabel(); label != "" {
 		msg += fmt.Sprintf("Evaluator: %s\n", label)
 	}

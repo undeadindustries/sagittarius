@@ -30,6 +30,13 @@ const (
 	maxCharsForFullHeuristic = 100_000
 	// maxASCII is the highest code point treated as single-byte/ASCII.
 	maxASCII = 127
+
+	// Vision token estimation heuristics (768px tile grid, matching Gemini /
+	// OpenAI / Anthropic conservative bounds without pulling in a tokenizer).
+	imageTileSizePx         = 768
+	imageTokensPerTile      = 258
+	imageDefaultTokens      = 1200
+	imageMaxEstimatedTokens = 4096
 )
 
 // EstimateFn estimates the token count of a slice of parts. It matches the
@@ -67,6 +74,8 @@ func estimatePartTokens(part provider.Part) float64 {
 		return estimateFunctionResponseTokens(part.FunctionResponse)
 	case part.FunctionCall != nil:
 		return jsonLen(part) / defaultCharsPerToken
+	case part.InlineData != nil && len(part.InlineData.Data) > 0:
+		return float64(EstimateImageTokens(*part.InlineData))
 	case part.Text != "" || part.Reasoning != "":
 		var total float64
 		if part.Text != "" {
@@ -101,6 +110,32 @@ func estimateFunctionResponseTokens(fr *provider.FunctionResponse) float64 {
 	tokens := float64(len(fr.Name)) / defaultCharsPerToken
 	if len(fr.Response) > 0 {
 		tokens += jsonLen(fr.Response) / defaultCharsPerToken
+	}
+	for _, img := range fr.Images {
+		if len(img.Data) > 0 {
+			tokens += float64(EstimateImageTokens(img))
+		}
+	}
+	return tokens
+}
+
+// EstimateImageTokens estimates the vision token cost of one inline image using
+// a 768px tile grid (falling back to 1200 tokens when dimensions are unknown).
+func EstimateImageTokens(img provider.InlineData) int {
+	if len(img.Data) == 0 {
+		return 0
+	}
+	if img.Width <= 0 || img.Height <= 0 {
+		return imageDefaultTokens
+	}
+	tilesX := (img.Width + imageTileSizePx - 1) / imageTileSizePx
+	tilesY := (img.Height + imageTileSizePx - 1) / imageTileSizePx
+	tokens := tilesX * tilesY * imageTokensPerTile
+	if tokens < imageTokensPerTile {
+		return imageTokensPerTile
+	}
+	if tokens > imageMaxEstimatedTokens {
+		return imageMaxEstimatedTokens
 	}
 	return tokens
 }

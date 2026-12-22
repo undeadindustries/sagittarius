@@ -58,6 +58,11 @@ type toolCard struct {
 	// planCard is set for present_plan invocations once StreamPlanReady lands,
 	// switching the card body to the bordered plan presentation view.
 	planCard *planflow.Card
+
+	// images carries compact metadata for images attached by a multimodal tool
+	// call so the TUI renders clean dimension/size lines without raw terminal
+	// graphics escape sequences.
+	images []ui.ToolImage
 }
 
 // toolCardMaxBodyLines caps the live-output / result body height inside a card
@@ -324,6 +329,9 @@ func (m *model) toolResultBody(c *toolCard, inner int) []string {
 			lines = append([]string{m.th.Dim.Render(fmt.Sprintf("… %d more lines", hidden))}, lines[len(lines)-toolCardMaxBodyLines:]...)
 		}
 	}
+	for _, img := range c.images {
+		lines = append(lines, m.th.Accent.Render(formatToolImageSummary(img)))
+	}
 	if c.exitCode != nil {
 		style := m.th.Success
 		if *c.exitCode != 0 {
@@ -332,6 +340,32 @@ func (m *model) toolResultBody(c *toolCard, inner int) []string {
 		lines = append(lines, style.Render(fmt.Sprintf("exit %d", *c.exitCode)))
 	}
 	return m.withBangHint(c, lines)
+}
+
+func formatToolImageSummary(img ui.ToolImage) string {
+	mime := img.MIMEType
+	if mime == "" {
+		mime = "image"
+	}
+	var size string
+	switch {
+	case img.Bytes >= 1024*1024:
+		size = fmt.Sprintf("%.1f MiB", float64(img.Bytes)/(1024*1024))
+	case img.Bytes >= 1024:
+		size = fmt.Sprintf("%.1f KiB", float64(img.Bytes)/1024)
+	default:
+		size = fmt.Sprintf("%d B", img.Bytes)
+	}
+	parts := []string{"Image -> context: " + mime}
+	if img.Width > 0 && img.Height > 0 {
+		parts = append(parts, fmt.Sprintf("%dx%d", img.Width, img.Height))
+	}
+	parts = append(parts, size)
+	out := strings.Join(parts, " · ")
+	if img.Path != "" {
+		out += " (" + img.Path + ")"
+	}
+	return out
 }
 
 func (m *model) withBangHint(c *toolCard, lines []string) []string {

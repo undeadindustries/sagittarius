@@ -10,14 +10,57 @@ import (
 )
 
 // responsesInputItem is one element of the Responses API input array.
+// For function_call_output items, Output stays a JSON string when text-only
+// and switches to OutputContent (an array of input_text/input_image items) when
+// multimodal images are attached, matching OpenAI's Responses API wire schema.
 type responsesInputItem struct {
+	Type          string                  `json:"type"`
+	Role          string                  `json:"role,omitempty"`
+	Content       []responsesInputContent `json:"content,omitempty"`
+	CallID        string                  `json:"call_id,omitempty"`
+	Name          string                  `json:"name,omitempty"`
+	Arguments     string                  `json:"arguments,omitempty"`
+	Output        string                  `json:"output,omitempty"`
+	OutputContent []responsesInputContent `json:"-"`
+}
+
+type responsesInputItemWire struct {
 	Type      string                  `json:"type"`
 	Role      string                  `json:"role,omitempty"`
 	Content   []responsesInputContent `json:"content,omitempty"`
 	CallID    string                  `json:"call_id,omitempty"`
 	Name      string                  `json:"name,omitempty"`
 	Arguments string                  `json:"arguments,omitempty"`
-	Output    string                  `json:"output,omitempty"`
+	Output    json.RawMessage         `json:"output,omitempty"`
+}
+
+// MarshalJSON encodes Output as a string for text-only function_call_output
+// items and as a structured content-item array when OutputContent is populated.
+func (it responsesInputItem) MarshalJSON() ([]byte, error) {
+	var rawOut json.RawMessage
+	switch {
+	case len(it.OutputContent) > 0:
+		encoded, err := json.Marshal(it.OutputContent)
+		if err != nil {
+			return nil, err
+		}
+		rawOut = encoded
+	case it.Output != "":
+		encoded, err := json.Marshal(it.Output)
+		if err != nil {
+			return nil, err
+		}
+		rawOut = encoded
+	}
+	return json.Marshal(responsesInputItemWire{
+		Type:      it.Type,
+		Role:      it.Role,
+		Content:   it.Content,
+		CallID:    it.CallID,
+		Name:      it.Name,
+		Arguments: it.Arguments,
+		Output:    rawOut,
+	})
 }
 
 type responsesInputContent struct {
@@ -211,11 +254,37 @@ func messageToResponsesInput(msg Message, legacyCounter *int, pairer *toolCallPa
 		case part.FunctionResponse != nil:
 			fr := part.FunctionResponse
 			rawID := pairer.resolve(fr.Name, fr.CallID, "call_"+fr.Name)
-			items = append(items, responsesInputItem{
+			outputText := marshalFunctionResponse(fr.Response)
+			item := responsesInputItem{
 				Type:   "function_call_output",
 				CallID: safeResponsesCallID(rawID),
-				Output: marshalFunctionResponse(part.FunctionResponse.Response),
-			})
+			}
+			if len(fr.Images) > 0 {
+				outContent := make([]responsesInputContent, 0, len(fr.Images)+1)
+				if outputText != "" {
+					outContent = append(outContent, responsesInputContent{
+						Type: "input_text",
+						Text: outputText,
+					})
+				}
+				for _, img := range fr.Images {
+					if len(img.Data) == 0 {
+						continue
+					}
+					mimeType := img.MIMEType
+					if mimeType == "" {
+						mimeType = "image/png"
+					}
+					outContent = append(outContent, responsesInputContent{
+						Type:     "input_image",
+						ImageURL: dataURL(mimeType, img.Data),
+					})
+				}
+				item.OutputContent = outContent
+			} else {
+				item.Output = outputText
+			}
+			items = append(items, item)
 		case part.FunctionCall != nil:
 			rawID := part.FunctionCall.ID
 			if rawID == "" {

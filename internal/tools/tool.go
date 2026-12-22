@@ -54,3 +54,18 @@ type BatchTool interface {
 	Tool
 	ExecuteBatch(ctx context.Context, args map[string]any, run NestedToolRunner) (map[string]any, error)
 }
+
+// ToolResult bundles structured JSON data with optional validated multimodal
+// inline image payloads returned by a MultimodalTool.
+type ToolResult struct {
+	Data   map[string]any
+	Images []provider.InlineData
+}
+
+// MultimodalTool is an optional interface for tools that can return inline
+// images alongside structured JSON data (e.g., MCP screenshot tools and
+// read_file on image files).
+type MultimodalTool interface {
+	Tool
+	ExecuteMultimodal(ctx context.Context, args map[string]any) (ToolResult, error)
+}

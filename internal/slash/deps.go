@@ -171,6 +171,7 @@ type Hooks interface {
 	// plainly when the worker is grading its own work.
 	GoalEvaluatorLabel() string
 	SetGoal(objective string, tokenBudget *int) error
+	StartGoalInterview(objective string, tokenBudget *int) error
 	PauseGoal(note string) error
 	ResumeGoal(note string) error
 	CompleteGoal(note string) error

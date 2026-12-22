@@ -23,6 +23,9 @@ func TestSettingsSchemaConstantsMatchSiblingPackages(t *testing.T) {
 	if config.DefaultGoalEvaluatorTimeoutSeconds != goal.DefaultEvaluatorTimeoutSeconds {
 		t.Fatalf("DefaultGoalEvaluatorTimeoutSeconds = %d, want %d", config.DefaultGoalEvaluatorTimeoutSeconds, goal.DefaultEvaluatorTimeoutSeconds)
 	}
+	if config.DefaultGoalEvaluatorMaxToolRounds != goal.EvaluatorMaxToolRounds {
+		t.Fatalf("DefaultGoalEvaluatorMaxToolRounds = %d, want %d", config.DefaultGoalEvaluatorMaxToolRounds, goal.EvaluatorMaxToolRounds)
+	}
 	if config.EnvBraveAPIKey != credentials.EnvBraveAPIKey {
 		t.Fatalf("EnvBraveAPIKey = %q, want %q", config.EnvBraveAPIKey, credentials.EnvBraveAPIKey)
 	}

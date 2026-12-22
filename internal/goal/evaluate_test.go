@@ -9,6 +9,7 @@ import (
 )
 
 func TestParseDecision(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name    string
 		raw     string
@@ -16,9 +17,19 @@ func TestParseDecision(t *testing.T) {
 		wantErr bool
 	}{
 		{
-			name: "clean JSON",
+			name: "clean legacy JSON",
 			raw:  `{"done": true, "reason": "all tests pass"}`,
 			want: Decision{Done: true, Reason: "all tests pass"},
+		},
+		{
+			name: "evidence-before-verdict JSON with criteria",
+			raw:  `{"evidence":["read main.go","inspected shot.png"],"criteria":[{"id":"c1","passed":true,"evidence":"verified"}],"reason":"all criteria met","done":true}`,
+			want: Decision{
+				Evidence: []string{"read main.go", "inspected shot.png"},
+				Criteria: []CriterionVerdict{{ID: "c1", Passed: true, Evidence: "verified"}},
+				Reason:   "all criteria met",
+				Done:     true,
+			},
 		},
 		{
 			name: "markdown wrapped",
@@ -34,18 +45,66 @@ func TestParseDecision(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			got, err := ParseDecision(tt.raw)
 			if (err != nil) != tt.wantErr {
-				t.Fatalf("parseDecision() error = %v, wantErr %v", err, tt.wantErr)
+				t.Fatalf("ParseDecision() error = %v, wantErr %v", err, tt.wantErr)
 			}
-			if !tt.wantErr && (got.Done != tt.want.Done || got.Reason != tt.want.Reason) {
+			if !tt.wantErr && (got.Done != tt.want.Done || got.Reason != tt.want.Reason || len(got.Criteria) != len(tt.want.Criteria)) {
 				t.Errorf("got %+v, want %+v", got, tt.want)
 			}
 		})
 	}
 }
 
+func TestReconcileCriteriaDeterministicallyOverridesPrematureDone(t *testing.T) {
+	t.Parallel()
+	g := &Goal{
+		Objective: "Build UI",
+		Criteria: []Criterion{
+			{ID: "c1", Category: CategoryCheck, Description: "tests pass", Verification: "go test"},
+			{ID: "c2", Category: CategoryVisual, Description: "button visible", Verification: "inspect screenshot"},
+		},
+	}
+
+	// Judge hallucinates done=true while c2 is false.
+	dec, progressed := ReconcileCriteria(g, Decision{
+		Criteria: []CriterionVerdict{
+			{ID: "c1", Passed: true, Evidence: "go test passed"},
+			{ID: "c2", Passed: false, Evidence: "button clipped"},
+		},
+		Reason: "mostly done",
+		Done:   true,
+	})
+	if dec.Done {
+		t.Fatal("ReconcileCriteria must override Done=false when any criterion fails")
+	}
+	if !progressed {
+		t.Fatal("expected progressed=true after c1 flipped from false to true")
+	}
+	if !strings.Contains(dec.Reason, "c2") {
+		t.Fatalf("expected failing criterion ID c2 in reason, got %q", dec.Reason)
+	}
+	if !g.Criteria[0].Passed || g.Criteria[1].Passed {
+		t.Fatalf("unexpected criteria state: %+v", g.Criteria)
+	}
+
+	// Once c2 also passes, Done=true is preserved.
+	dec2, progressed2 := ReconcileCriteria(g, Decision{
+		Criteria: []CriterionVerdict{
+			{ID: "c1", Passed: true, Evidence: "go test passed"},
+			{ID: "c2", Passed: true, Evidence: "button clearly centered"},
+		},
+		Reason: "all verified",
+		Done:   true,
+	})
+	if !dec2.Done || !progressed2 {
+		t.Fatalf("expected Done=true and progressed=true, got done=%v progressed=%v", dec2.Done, progressed2)
+	}
+}
+
 func TestWithinCaps(t *testing.T) {
+	t.Parallel()
 	g := &Goal{MaxTurns: 5, TurnCount: 5}
 	ok, status := withinCaps(g)
 	if ok {
@@ -83,14 +142,17 @@ func (f *fakeGenerator) GenerateContentStream(ctx context.Context, req *provider
 }
 
 func TestEvaluatorPromptStance(t *testing.T) {
+	t.Parallel()
 	needles := []string{
 		"You did not do this work",
 		"read-only tools",
 		"working tree as it is now",
 		"do not rely on git history",
-		"Do not withhold completion solely because no test covers it",
+		"visually inspect",
 		"Do not do the work",
-		`{"done": bool, "reason": "short explanation"}`,
+		`"evidence"`,
+		`"criteria"`,
+		`"done": bool`,
 	}
 	for _, n := range needles {
 		if !strings.Contains(EvaluatorPrompt, n) {
@@ -99,24 +161,36 @@ func TestEvaluatorPromptStance(t *testing.T) {
 	}
 }
 
-func TestEvaluatorUserPromptIncludesChecks(t *testing.T) {
-	got := EvaluatorUserPrompt("fix auth", "Assistant:\nwrote file\n", "go test\nSuccess")
-	if !strings.Contains(got, "Objective: fix auth") {
-		t.Errorf("missing objective:\n%s", got)
+func TestEvaluatorUserPromptIncludesSpecCriteriaAndImages(t *testing.T) {
+	t.Parallel()
+	g := &Goal{
+		Objective: "build neon obby",
+		SpecPath:  "docs/plans/build-neon-obby-goal.md",
+		Criteria: []Criterion{
+			{ID: "c1", Category: CategoryVisual, Description: "5 neon platforms", Verification: "viewport screenshot"},
+		},
 	}
-	if !strings.Contains(got, "wrote file") {
-		t.Errorf("missing transcript:\n%s", got)
-	}
-	if !strings.Contains(got, "Deterministic checks ground truth") || !strings.Contains(got, "go test") {
-		t.Errorf("missing checks:\n%s", got)
+	got := EvaluatorUserPromptForGoal(g, "Assistant:\nwrote file\n", "go test\nSuccess", 2)
+	for _, want := range []string{
+		"Objective: build neon obby",
+		"docs/plans/build-neon-obby-goal.md",
+		`id="c1"`,
+		"2 image(s) captured by the worker",
+		"wrote file",
+		"Deterministic checks ground truth",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in:\n%s", want, got)
+		}
 	}
 }
 
 func TestRunModelEvaluator(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
-	gen := &fakeGenerator{text: `{"done": true, "reason": "looks good"}`}
+	gen := &fakeGenerator{text: `{"evidence":["checked"],"reason":"looks good","done":true}`}
 
-	dec, err := runModelEvaluator(ctx, "fix stuff", gen, "transcript", "checks")
+	dec, err := runModelEvaluator(ctx, &Goal{Objective: "fix stuff"}, gen, "transcript", "checks")
 	if err != nil {
 		t.Fatal(err)
 	}

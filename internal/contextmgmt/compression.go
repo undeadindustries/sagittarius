@@ -364,10 +364,29 @@ func (c *Compressor) truncateHistoryToBudget(history []Message) ([]Message, erro
 				continue
 			}
 			contentStr := functionResponseString(part.FunctionResponse)
-			tokens := estimate([]Part{{Text: contentStr}})
+			tokens := estimate([]Part{part})
 			if counter+tokens <= compressionFunctionResponseTokenBudget {
 				counter += tokens
 				newParts = prepend(newParts, part)
+				continue
+			}
+			if len(part.FunctionResponse.Images) > 0 && len(contentStr) <= c.truncateThreshold() {
+				newResp := make(map[string]any, len(part.FunctionResponse.Response)+1)
+				for k, v := range part.FunctionResponse.Response {
+					newResp[k] = v
+				}
+				newResp["images_masked"] = fmt.Sprintf("[%d image(s) evicted during budget truncation]", len(part.FunctionResponse.Images))
+				stripped := Part{
+					FunctionResponse: &FunctionResponse{
+						Name:     part.FunctionResponse.Name,
+						CallID:   part.FunctionResponse.CallID,
+						Response: newResp,
+					},
+					ThoughtSignature: part.ThoughtSignature,
+				}
+				addTokens := estimate([]Part{stripped})
+				newParts = prepend(newParts, stripped)
+				counter += addTokens
 				continue
 			}
 			truncatedPart, addTokens, err := c.truncatePart(part, contentStr, estimate)

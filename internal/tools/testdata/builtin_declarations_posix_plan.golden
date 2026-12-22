@@ -1,7 +1,7 @@
 [
   {
     "Name": "read_file",
-    "Description": "Reads and returns the content of a specified file. If the file is large, the content will be truncated. The tool's response will clearly indicate if truncation has occurred and will provide details on how to read more of the file using the 'start_line' and 'end_line' parameters.",
+    "Description": "Reads and returns the content of a specified file. If the file is large, the content will be truncated. The tool's response will clearly indicate if truncation has occurred and will provide details on how to read more of the file using the 'start_line' and 'end_line' parameters. Also reads .png, .jpg/.jpeg, .webp, and .gif image files as visual attachments (start_line/end_line apply to text files only).",
     "Parameters": {
       "properties": {
         "end_line": {

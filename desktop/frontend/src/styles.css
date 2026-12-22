@@ -875,6 +875,73 @@ body {
   border-left-color: #fa5252;
 }
 
+.sag-tool-images {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-top: 0.5rem;
+}
+
+.sag-tool-image-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  padding: 0.35rem;
+  background-color: var(--sag-bg-elevated, rgba(255, 255, 255, 0.03));
+  border: 1px solid var(--sag-border);
+  border-radius: 0.4rem;
+  max-width: 260px;
+}
+
+.sag-tool-image-thumb-btn {
+  display: block;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  line-height: 0;
+}
+
+.sag-tool-image-thumb {
+  display: block;
+  max-width: 248px;
+  max-height: 180px;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  border-radius: 0.25rem;
+}
+
+.sag-tool-image-meta {
+  font-size: 0.72rem;
+  color: var(--bs-secondary-color);
+  font-family: var(--sag-mono-font, monospace);
+}
+
+.sag-image-lightbox {
+  padding: 0.75rem;
+  background: var(--sag-bg-surface);
+  color: var(--bs-body-color);
+  border: 1px solid var(--sag-border);
+  border-radius: 0.6rem;
+  max-width: 90vw;
+  max-height: 90vh;
+}
+
+.sag-image-lightbox::backdrop {
+  background: rgba(0, 0, 0, 0.72);
+}
+
+.sag-image-lightbox-img {
+  display: block;
+  max-width: 84vw;
+  max-height: 78vh;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  border-radius: 0.35rem;
+}
+
 .sag-pty-screen {
   background-color: #080a0d;
   color: #e6edf3;

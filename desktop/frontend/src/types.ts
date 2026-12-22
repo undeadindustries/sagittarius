@@ -154,6 +154,7 @@ export interface StatusSnapshot {
   temporary?: boolean;
   warmingUp?: boolean;
   goalStatus?: string;
+  goalSpecPath?: string;
   grillStatus?: string;
   titleNotice?: string;
   hostId?: string;
@@ -784,6 +785,15 @@ export interface ComposerDraftRecord {
   savedAt: string;
 }
 
+export interface ToolImagePreview {
+  mimeType: string;
+  width?: number;
+  height?: number;
+  bytes: number;
+  path?: string;
+  data?: string;
+}
+
 export interface DaemonEvent {
   sessionId?: string;
   seq?: number;
@@ -811,6 +821,7 @@ export interface DaemonEvent {
   hostState?: string;
   plan?: PlanCard | undefined;
   paths?: string[] | undefined;
+  images?: ToolImagePreview[] | undefined;
   gitChanged?: boolean | undefined;
   overflow?: boolean | undefined;
   changesRev?: number | undefined;

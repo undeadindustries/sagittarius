@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"path"
@@ -10,7 +11,9 @@ import (
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/undeadindustries/sagittarius/internal/promptimg"
 	"github.com/undeadindustries/sagittarius/internal/provider"
+	"github.com/undeadindustries/sagittarius/internal/tools"
 )
 
 // DiscoveredTool is an MCP tool ready for registration in the tool registry.
@@ -73,13 +76,24 @@ func (t *DiscoveredTool) Declaration() provider.ToolDeclaration {
 	}
 }
 
-// Execute calls the remote MCP tool.
+// Execute calls the remote MCP tool and returns its structured JSON payload.
 func (t *DiscoveredTool) Execute(ctx context.Context, args map[string]any) (map[string]any, error) {
+	res, err := t.ExecuteMultimodal(ctx, args)
+	if err != nil {
+		return nil, err
+	}
+	return res.Data, nil
+}
+
+// ExecuteMultimodal calls the remote MCP tool, preserving text output in Data
+// while extracting validated ImageContent and image-typed EmbeddedResource
+// blocks into Images so raw base64 is never dumped into prompt text.
+func (t *DiscoveredTool) ExecuteMultimodal(ctx context.Context, args map[string]any) (tools.ToolResult, error) {
 	result, err := t.client.CallTool(ctx, t.toolName, args)
 	if err != nil {
-		return map[string]any{"error": err.Error()}, nil
+		return tools.ToolResult{Data: map[string]any{"error": err.Error()}}, nil
 	}
-	return formatCallResult(result), nil
+	return formatCallResultMultimodal(result), nil
 }
 
 // withoutPropertyDescriptions returns a shallow copy of the schema with each
@@ -206,32 +220,125 @@ func normalizeSchema(raw any) (map[string]any, bool) {
 	}
 }
 
-func formatCallResult(result *sdkmcp.CallToolResult) map[string]any {
+func formatCallResultMultimodal(result *sdkmcp.CallToolResult) tools.ToolResult {
 	if result == nil {
-		return map[string]any{"result": ""}
+		return tools.ToolResult{Data: map[string]any{"result": ""}}
 	}
 	if result.IsError {
-		return map[string]any{"error": contentToText(result.Content)}
+		text, _, _ := extractMCPContent(result.Content)
+		return tools.ToolResult{Data: map[string]any{"error": text}}
 	}
+	text, images, warnings := extractMCPContent(result.Content)
+	var data map[string]any
 	if result.StructuredContent != nil {
-		return map[string]any{"result": result.StructuredContent}
+		data = map[string]any{"result": result.StructuredContent}
+	} else {
+		data = map[string]any{"result": text}
 	}
-	return map[string]any{"result": contentToText(result.Content)}
+	if len(warnings) > 0 {
+		data["image_warnings"] = warnings
+	}
+	return tools.ToolResult{Data: data, Images: images}
 }
 
-func contentToText(blocks []sdkmcp.Content) string {
+func extractMCPContent(blocks []sdkmcp.Content) (text string, images []provider.InlineData, warnings []string) {
 	if len(blocks) == 0 {
-		return ""
+		return "", nil, nil
 	}
-	var parts []string
+	var textParts []string
+	var otherBlocks []sdkmcp.Content
+	sawMediaBlock := false
+
 	for _, block := range blocks {
-		if text, ok := block.(*sdkmcp.TextContent); ok {
-			parts = append(parts, text.Text)
+		switch b := block.(type) {
+		case *sdkmcp.TextContent:
+			if b != nil {
+				textParts = append(textParts, b.Text)
+			}
+		case *sdkmcp.ImageContent:
+			if b == nil {
+				continue
+			}
+			sawMediaBlock = true
+			img, warn := decodeAndValidateMCPImage(b.MIMEType, b.Data)
+			if warn != "" {
+				warnings = append(warnings, warn)
+				continue
+			}
+			images = append(images, img)
+		case *sdkmcp.EmbeddedResource:
+			if b == nil || b.Resource == nil {
+				continue
+			}
+			if b.Resource.Text != "" {
+				textParts = append(textParts, b.Resource.Text)
+				continue
+			}
+			if len(b.Resource.Blob) > 0 {
+				normMIME := promptimg.NormalizeMIME(b.Resource.MIMEType)
+				if promptimg.Allowed(normMIME) || ((normMIME == "" || normMIME == "application/octet-stream") && promptimg.SniffMIME(b.Resource.Blob) != "") {
+					sawMediaBlock = true
+					img, warn := decodeAndValidateMCPImage(b.Resource.MIMEType, b.Resource.Blob)
+					if warn != "" {
+						warnings = append(warnings, warn)
+						continue
+					}
+					images = append(images, img)
+					continue
+				}
+				mimeLabel := b.Resource.MIMEType
+				if strings.TrimSpace(mimeLabel) == "" {
+					mimeLabel = "application/octet-stream"
+				}
+				textParts = append(textParts, fmt.Sprintf("[Binary resource omitted: %s, %d bytes]", mimeLabel, len(b.Resource.Blob)))
+				continue
+			}
+			otherBlocks = append(otherBlocks, block)
+		default:
+			otherBlocks = append(otherBlocks, block)
 		}
 	}
-	if len(parts) == 0 {
-		data, _ := json.Marshal(blocks)
-		return string(data)
+
+	if len(textParts) > 0 {
+		return strings.Join(textParts, "\n"), images, warnings
 	}
-	return strings.Join(parts, "\n")
+	if len(images) > 0 {
+		descs := make([]string, 0, len(images))
+		for _, img := range images {
+			if img.Width > 0 && img.Height > 0 {
+				descs = append(descs, fmt.Sprintf("%s %dx%d", img.MIMEType, img.Width, img.Height))
+			} else {
+				descs = append(descs, img.MIMEType)
+			}
+		}
+		return fmt.Sprintf("[Attached %d image(s): %s]", len(images), strings.Join(descs, ", ")), images, warnings
+	}
+	if sawMediaBlock && len(warnings) > 0 {
+		return fmt.Sprintf("[Image attachment skipped: %s]", strings.Join(warnings, "; ")), nil, warnings
+	}
+	if len(otherBlocks) > 0 {
+		data, _ := json.Marshal(otherBlocks)
+		return string(data), nil, warnings
+	}
+	return "", nil, warnings
+}
+
+// decodeAndValidateMCPImage validates raw bytes from go-sdk/mcp ImageContent
+// (encoding/json already base64-decodes []byte on unmarshal). If a server
+// double-encoded ASCII base64, a single fallback decode is attempted before
+// rejecting the payload.
+func decodeAndValidateMCPImage(declaredMIME string, raw []byte) (provider.InlineData, string) {
+	if mime, w, h, err := promptimg.SniffAndValidate(declaredMIME, raw); err == nil {
+		return provider.InlineData{MIMEType: mime, Data: raw, Width: w, Height: h}, ""
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	if len(trimmed) > 0 && len(trimmed) <= promptimg.DefaultMaxBytes*2 {
+		if decoded, err := base64.StdEncoding.DecodeString(trimmed); err == nil && len(decoded) > 0 {
+			if mime, w, h, vErr := promptimg.SniffAndValidate(declaredMIME, decoded); vErr == nil {
+				return provider.InlineData{MIMEType: mime, Data: decoded, Width: w, Height: h}, ""
+			}
+		}
+	}
+	_, _, _, err := promptimg.SniffAndValidate(declaredMIME, raw)
+	return provider.InlineData{}, fmt.Sprintf("MCP image rejected: %v", err)
 }

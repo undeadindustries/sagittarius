@@ -18,19 +18,29 @@ func dataURL(mime string, data []byte) string {
 	return "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data)
 }
 
-// MessagesToGenaiContents converts provider messages to Gemini Content values.
+// MessagesToGenaiContents converts provider messages to Gemini Content values
+// using the conservative sibling-part fallback for multimodal tool responses.
 func MessagesToGenaiContents(messages []Message) []*genai.Content {
+	return MessagesToGenaiContentsForModel(messages, "")
+}
+
+// MessagesToGenaiContentsForModel converts provider messages to Gemini Content
+// values tailored to the target model's multimodal function-response support
+// (Gemini 3+/4 nest inline images inside FunctionResponse.Parts; earlier models
+// receive trailing sibling InlineData parts in the same RoleUser Content).
+func MessagesToGenaiContentsForModel(messages []Message, model string) []*genai.Content {
+	multimodalFR := isGeminiLevelModel(model)
 	out := make([]*genai.Content, 0, len(messages))
 	for _, msg := range messages {
-		if content := messageToGenaiContent(msg); content != nil {
+		if content := messageToGenaiContent(msg, multimodalFR); content != nil {
 			out = append(out, content)
 		}
 	}
 	return out
 }
 
-func messageToGenaiContent(msg Message) *genai.Content {
-	parts := partsToGenai(msg.Parts)
+func messageToGenaiContent(msg Message, multimodalFR bool) *genai.Content {
+	parts := partsToGenaiWithMode(msg.Parts, multimodalFR)
 	if len(parts) == 0 {
 		return nil
 	}
@@ -41,7 +51,12 @@ func messageToGenaiContent(msg Message) *genai.Content {
 }
 
 func partsToGenai(parts []Part) []*genai.Part {
+	return partsToGenaiWithMode(parts, false)
+}
+
+func partsToGenaiWithMode(parts []Part, multimodalFR bool) []*genai.Part {
 	out := make([]*genai.Part, 0, len(parts))
+	var trailingToolImages []*genai.Part
 	for _, part := range parts {
 		var gp *genai.Part
 		switch {
@@ -58,12 +73,36 @@ func partsToGenai(parts []Part) []*genai.Part {
 				gp.FunctionCall.ID = part.FunctionCall.ID
 			}
 		case part.FunctionResponse != nil:
+			fr := part.FunctionResponse
 			gp = genai.NewPartFromFunctionResponse(
-				part.FunctionResponse.Name,
-				part.FunctionResponse.Response,
+				fr.Name,
+				fr.Response,
 			)
-			if part.FunctionResponse.CallID != "" && gp.FunctionResponse != nil {
-				gp.FunctionResponse.ID = part.FunctionResponse.CallID
+			if fr.CallID != "" && gp.FunctionResponse != nil {
+				gp.FunctionResponse.ID = fr.CallID
+			}
+			if len(fr.Images) > 0 && gp.FunctionResponse != nil {
+				for _, img := range fr.Images {
+					if len(img.Data) == 0 {
+						continue
+					}
+					mimeType := img.MIMEType
+					if mimeType == "" {
+						mimeType = "image/png"
+					}
+					if multimodalFR {
+						gp.FunctionResponse.Parts = append(
+							gp.FunctionResponse.Parts,
+							genai.NewFunctionResponsePartFromBytes(img.Data, mimeType),
+						)
+					} else {
+						trailingToolImages = append(
+							trailingToolImages,
+							genai.NewPartFromText("[Tool '"+fr.Name+"' returned image ("+mimeType+")]"),
+							genai.NewPartFromBytes(img.Data, mimeType),
+						)
+					}
+				}
 			}
 		default:
 			continue
@@ -75,6 +114,9 @@ func partsToGenai(parts []Part) []*genai.Part {
 			gp.ThoughtSignature = part.ThoughtSignature
 		}
 		out = append(out, gp)
+	}
+	if len(trailingToolImages) > 0 {
+		out = append(out, trailingToolImages...)
 	}
 	return out
 }
@@ -529,6 +571,7 @@ func messageToOpenAIMessages(msg Message, legacyCounter *int, pairer *toolCallPa
 
 	var textParts []string
 	var imageParts []openAIContentPart
+	var toolImageParts []openAIContentPart
 	var reasoningParts []string
 	var toolCalls []openAIToolCall
 	var out []OpenAIMessage
@@ -556,13 +599,35 @@ func messageToOpenAIMessages(msg Message, legacyCounter *int, pairer *toolCallPa
 		case part.FunctionResponse != nil:
 			fr := part.FunctionResponse
 			rawID := pairer.resolve(fr.Name, fr.CallID, "call_"+fr.Name)
-			content, _ := json.Marshal(part.FunctionResponse.Response)
+			content, _ := json.Marshal(fr.Response)
 			s := string(content)
 			out = append(out, OpenAIMessage{
 				Role:       OpenAIRoleTool,
 				ToolCallID: rawID,
 				Content:    &s,
 			})
+			// Defer tool images until after every RoleTool message in this batch
+			// so repairToolCallIntegrity keeps all tool results contiguous under
+			// the preceding assistant tool_calls turn.
+			for _, img := range fr.Images {
+				if len(img.Data) == 0 {
+					continue
+				}
+				mimeType := img.MIMEType
+				if mimeType == "" {
+					mimeType = "image/png"
+				}
+				toolImageParts = append(toolImageParts,
+					openAIContentPart{
+						Type: "text",
+						Text: "[Tool '" + fr.Name + "' returned image (" + mimeType + ")]",
+					},
+					openAIContentPart{
+						Type:     "image_url",
+						ImageURL: &openAIImageURL{URL: dataURL(mimeType, img.Data)},
+					},
+				)
+			}
 		case part.FunctionCall != nil:
 			rawID := part.FunctionCall.ID
 			if rawID == "" {
@@ -602,6 +667,13 @@ func messageToOpenAIMessages(msg Message, legacyCounter *int, pairer *toolCallPa
 			ToolCalls:        toolCalls,
 		})
 		return out
+	}
+
+	if len(toolImageParts) > 0 {
+		out = append(out, OpenAIMessage{
+			Role:  OpenAIRoleUser,
+			Parts: toolImageParts,
+		})
 	}
 
 	if len(textParts) > 0 || len(imageParts) > 0 || reasoningContent != nil {

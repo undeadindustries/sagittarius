@@ -310,6 +310,9 @@ func (m *model) handleStreamGen(gen uint64, ev ui.StreamEvent) (tea.Model, tea.C
 				}
 			}
 			c.exitCode = ev.ExitCode
+			if len(ev.Images) > 0 {
+				c.images = append([]ui.ToolImage(nil), ev.Images...)
+			}
 			if ev.IsError {
 				c.phase = toolError
 			} else {

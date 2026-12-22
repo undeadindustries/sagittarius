@@ -487,6 +487,7 @@ func (r *Recorder) RecordFunctionResponses(responses []provider.FunctionResponse
 			ID:       resp.CallID,
 			Name:     resp.Name,
 			Response: resp.Response,
+			Images:   toolImageMetaFromInline(resp.Images),
 		}})
 	}
 	var results []ToolResultTelemetry

@@ -43,6 +43,15 @@ func clonePart(p Part) Part {
 	if p.FunctionResponse != nil {
 		fr := *p.FunctionResponse
 		fr.Response = cloneMap(fr.Response)
+		if len(p.FunctionResponse.Images) > 0 {
+			fr.Images = make([]InlineData, len(p.FunctionResponse.Images))
+			for i, img := range p.FunctionResponse.Images {
+				img.Data = slices.Clone(img.Data)
+				fr.Images[i] = img
+			}
+		} else if p.FunctionResponse.Images != nil {
+			fr.Images = []InlineData{}
+		}
 		cp.FunctionResponse = &fr
 	}
 	if p.InlineData != nil {

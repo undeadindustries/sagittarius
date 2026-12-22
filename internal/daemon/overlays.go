@@ -161,6 +161,7 @@ func (ms *managedSession) statusSnapshot() protocol.StatusSnapshot {
 	}
 	if cs.GoalActive {
 		snap.GoalStatus = cs.GoalStatusText
+		snap.GoalSpecPath = cs.GoalSpecPath
 	}
 	if cs.GrillActive {
 		snap.GrillStatus = cs.GrillStatusText

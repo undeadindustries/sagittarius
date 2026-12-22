@@ -33,97 +33,112 @@ func (h *appHooks) GoalEvaluatorLabel() string {
 }
 
 func (h *appHooks) SetGoal(objective string, tokenBudget *int) error {
+	return h.startGoal(objective, tokenBudget, goal.StatusActive)
+}
+
+func (h *appHooks) StartGoalInterview(objective string, tokenBudget *int) error {
+	return h.startGoal(objective, tokenBudget, goal.StatusInterviewing)
+}
+
+func (h *appHooks) startGoal(objective string, tokenBudget *int, initialStatus goal.Status) error {
 	if h.app == nil || h.app.runner == nil {
 		return fmt.Errorf("runner not available")
 	}
-	maxTurns := 25
+	maxTurns := h.configuredGoalMaxTurns()
 	settings := h.app.effectiveSettings()
 	if settings != nil && settings.Sagittarius != nil && settings.Sagittarius.Goal != nil {
-		if settings.Sagittarius.Goal.MaxTurns != nil {
-			maxTurns = *settings.Sagittarius.Goal.MaxTurns
-		}
 		if tokenBudget == nil && settings.Sagittarius.Goal.DefaultBudget != nil {
 			tokenBudget = settings.Sagittarius.Goal.DefaultBudget
 		}
 	}
 
 	g := &goal.Goal{
-		Objective:      objective,
-		Status:         goal.StatusActive,
-		StartedAt:      time.Now(),
-		TurnCount:      0,
-		MaxTurns:       maxTurns,
-		TokenBudget:    tokenBudget,
-		TokensBaseline: h.app.runner.TotalSessionTokens(),
+		Objective:        objective,
+		Status:           initialStatus,
+		StartedAt:        time.Now(),
+		TurnCount:        0,
+		MaxTurns:         maxTurns,
+		TokenBudget:      tokenBudget,
+		TokensBaseline:   h.app.runner.TotalSessionTokens(),
+		InterviewPending: initialStatus == goal.StatusInterviewing,
 	}
 	h.app.runner.SetGoal(g)
 	return nil
+}
+
+func (h *appHooks) configuredGoalMaxTurns() int {
+	maxTurns := 25
+	settings := h.app.effectiveSettings()
+	if settings != nil && settings.Sagittarius != nil && settings.Sagittarius.Goal != nil && settings.Sagittarius.Goal.MaxTurns != nil && *settings.Sagittarius.Goal.MaxTurns > 0 {
+		maxTurns = *settings.Sagittarius.Goal.MaxTurns
+	}
+	return maxTurns
 }
 
 func (h *appHooks) PauseGoal(note string) error {
 	if h.app == nil || h.app.runner == nil {
 		return fmt.Errorf("runner not available")
 	}
-	g := h.app.runner.Goal()
-	if g == nil {
-		return fmt.Errorf("no active goal")
-	}
-	if g.Status == goal.StatusComplete {
-		return fmt.Errorf("goal already complete")
-	}
-	g.Status = goal.StatusPaused
-	g.Note = note
-	h.app.runner.SetGoal(g)
-	return nil
+	return h.app.runner.UpdateGoal(func(g *goal.Goal) error {
+		if g.Status == goal.StatusComplete {
+			return fmt.Errorf("goal already complete")
+		}
+		g.Status = goal.StatusPaused
+		g.Note = note
+		return nil
+	})
 }
 
 func (h *appHooks) ResumeGoal(note string) error {
 	if h.app == nil || h.app.runner == nil {
 		return fmt.Errorf("runner not available")
 	}
-	g := h.app.runner.Goal()
-	if g == nil {
-		return fmt.Errorf("no active goal")
-	}
-	if g.Status == goal.StatusComplete {
-		return fmt.Errorf("goal already complete")
-	}
-	g.Status = goal.StatusActive
-	g.Note = note
-	g.TokensBaseline = h.app.runner.TotalSessionTokens()
-	h.app.runner.SetGoal(g)
-	return nil
+	stepTurns := h.configuredGoalMaxTurns()
+	baseline := h.app.runner.TotalSessionTokens()
+	return h.app.runner.UpdateGoal(func(g *goal.Goal) error {
+		if g.Status == goal.StatusComplete {
+			return fmt.Errorf("goal already complete")
+		}
+		if g.TurnCount >= g.MaxTurns {
+			g.MaxTurns = g.TurnCount + stepTurns
+		}
+		g.TokensBaseline = baseline
+		g.StallCount = 0
+		g.Note = note
+		if g.InterviewPending {
+			g.Status = goal.StatusInterviewing
+		} else {
+			g.Status = goal.StatusActive
+		}
+		return nil
+	})
 }
 
 func (h *appHooks) CompleteGoal(note string) error {
 	if h.app == nil || h.app.runner == nil {
 		return fmt.Errorf("runner not available")
 	}
-	g := h.app.runner.Goal()
-	if g == nil {
-		return fmt.Errorf("no active goal")
-	}
-	g.Status = goal.StatusComplete
-	g.Note = note
-	h.app.runner.SetGoal(g)
-	return nil
+	return h.app.runner.UpdateGoal(func(g *goal.Goal) error {
+		g.Status = goal.StatusComplete
+		g.InterviewPending = false
+		g.StallCount = 0
+		g.Note = note
+		return nil
+	})
 }
 
 func (h *appHooks) BlockGoal(note string) error {
 	if h.app == nil || h.app.runner == nil {
 		return fmt.Errorf("runner not available")
 	}
-	g := h.app.runner.Goal()
-	if g == nil {
-		return fmt.Errorf("no active goal")
-	}
-	if g.Status == goal.StatusComplete {
-		return fmt.Errorf("goal already complete")
-	}
-	g.Status = goal.StatusBlocked
-	g.Note = note
-	h.app.runner.SetGoal(g)
-	return nil
+	return h.app.runner.UpdateGoal(func(g *goal.Goal) error {
+		if g.Status == goal.StatusComplete {
+			return fmt.Errorf("goal already complete")
+		}
+		g.Status = goal.StatusBlocked
+		g.Note = note
+		return nil
+	})
 }
 
 func (h *appHooks) ClearGoal(note string) error {
@@ -138,13 +153,11 @@ func (h *appHooks) SetGoalBudget(tokens int) error {
 	if h.app == nil || h.app.runner == nil {
 		return fmt.Errorf("runner not available")
 	}
-	g := h.app.runner.Goal()
-	if g == nil {
-		return fmt.Errorf("no active goal")
-	}
-	g.TokenBudget = &tokens
-	h.app.runner.SetGoal(g)
-	return nil
+	return h.app.runner.UpdateGoal(func(g *goal.Goal) error {
+		b := tokens
+		g.TokenBudget = &b
+		return nil
+	})
 }
 
 func (h *appHooks) GrillStatus() *grill.Session {

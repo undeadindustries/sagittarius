@@ -158,6 +158,9 @@ func scriptAllow(name string, tool Tool, args map[string]any) error {
 	if tool.RequiresConfirmation() {
 		return fmt.Errorf("tool %q requires confirmation and cannot run inside run_script", name)
 	}
+	if _, ok := tool.(InteractiveTool); ok {
+		return fmt.Errorf("tool %q is interactive and cannot run inside run_script", name)
+	}
 	return nil
 }
 

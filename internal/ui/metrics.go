@@ -150,8 +150,11 @@ type ComposerStatus struct {
 	EscapeAtOnPaste bool
 	// GoalActive is true if there is an autonomous goal currently active or paused.
 	GoalActive bool
-	// GoalStatusText summarizes the goal state (e.g. "Pursuing goal (3/25) — active").
+	// GoalStatusText summarizes the goal state (e.g. "Goal 3/25 (2/5✓) — active").
 	GoalStatusText string
+	// GoalSpecPath holds the workspace-relative spec path when a goal has a
+	// generated specification document (e.g. docs/plans/<slug>-goal.md).
+	GoalSpecPath string
 	// GrillActive is true if there is a grill-me session currently active or paused.
 	GrillActive bool
 	// GrillStatusText summarizes the grill state (e.g. "Grill: 3 questions").

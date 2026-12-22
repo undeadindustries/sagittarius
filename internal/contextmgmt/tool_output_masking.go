@@ -3,6 +3,7 @@ package contextmgmt
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"regexp"
 	"strings"
 )
@@ -96,13 +97,30 @@ func (m *Masker) Mask(history []Message, cfg ToolOutputMaskingConfig) (MaskingRe
 		estimate = EstimateTokens
 	}
 
-	prunable, totalPrunable := m.scanPrunable(history, cfg, estimate)
+	keepImageTurns := cfg.MaxUnmaskedImageTurns
+	if keepImageTurns <= 0 {
+		keepImageTurns = DefaultMaxUnmaskedImageTurns
+	}
+	imgHistory, imgMasked, imgSaved := m.evictAgedToolImages(history, keepImageTurns, estimate)
+
+	prunable, totalPrunable := m.scanPrunable(imgHistory, cfg, estimate)
 	if totalPrunable < cfg.MinPrunableThresholdTokens {
-		return MaskingResult{NewHistory: history}, nil
+		return MaskingResult{
+			NewHistory:  imgHistory,
+			MaskedCount: imgMasked,
+			TokensSaved: imgSaved,
+		}, nil
 	}
 
-	newHistory := cloneHistory(history)
-	result := MaskingResult{NewHistory: newHistory}
+	newHistory := imgHistory
+	if imgMasked == 0 {
+		newHistory = cloneHistory(imgHistory)
+	}
+	result := MaskingResult{
+		NewHistory:  newHistory,
+		MaskedCount: imgMasked,
+		TokensSaved: imgSaved,
+	}
 	for _, item := range prunable {
 		saved := m.maskPart(newHistory, item, estimate)
 		if saved > 0 {
@@ -111,6 +129,104 @@ func (m *Masker) Mask(history []Message, cfg ToolOutputMaskingConfig) (MaskingRe
 		}
 	}
 	return result, nil
+}
+
+// evictAgedToolImages strips FunctionResponse.Images from tool-result turns
+// older than the newest keepTurns image-bearing turns, replacing each evicted
+// image with a compact text note inside a cloned Response map. This runs
+// independently of MinPrunableThresholdTokens so long visual loops (e.g.
+// Blender/Studio/browser screenshots) never accumulate dozens of megabytes of
+// vision payloads across turns.
+func (m *Masker) evictAgedToolImages(
+	history []Message,
+	keepTurns int,
+	estimate EstimateFn,
+) ([]Message, int, int) {
+	if len(history) == 0 || keepTurns < 0 {
+		return history, 0, 0
+	}
+
+	var out []Message
+	seenImageTurns := 0
+	maskedCount := 0
+	tokensSaved := 0
+
+	for i := len(history) - 1; i >= 0; i-- {
+		msg := history[i]
+		msgHasToolImages := false
+		for _, p := range msg.Parts {
+			if p.FunctionResponse != nil && len(p.FunctionResponse.Images) > 0 {
+				msgHasToolImages = true
+				break
+			}
+		}
+		if !msgHasToolImages {
+			continue
+		}
+		seenImageTurns++
+		if seenImageTurns <= keepTurns {
+			continue
+		}
+		age := seenImageTurns - keepTurns
+
+		if out == nil {
+			out = cloneHistory(history)
+		}
+		newParts := make([]Part, len(msg.Parts))
+		copy(newParts, msg.Parts)
+		changed := false
+		for j, p := range newParts {
+			fr := p.FunctionResponse
+			if fr == nil || len(fr.Images) == 0 {
+				continue
+			}
+			if m.ExemptTools[fr.Name] {
+				continue
+			}
+			beforeTokens := estimate([]Part{p})
+			var stubs []string
+			for _, img := range fr.Images {
+				mime := img.MIMEType
+				if mime == "" {
+					mime = "image"
+				}
+				if img.Width > 0 && img.Height > 0 {
+					stubs = append(stubs, fmt.Sprintf("[image masked after %d turns: %s %dx%d]", age, mime, img.Width, img.Height))
+				} else {
+					stubs = append(stubs, fmt.Sprintf("[image masked after %d turns: %s]", age, mime))
+				}
+			}
+			clonedResp := make(map[string]any, len(fr.Response)+1)
+			maps.Copy(clonedResp, fr.Response)
+			clonedResp["images_masked"] = strings.Join(stubs, "; ")
+			maskedFR := &FunctionResponse{
+				Name:     fr.Name,
+				CallID:   fr.CallID,
+				Response: clonedResp,
+				Duration: fr.Duration,
+			}
+			newParts[j] = Part{FunctionResponse: maskedFR}
+			afterTokens := estimate([]Part{newParts[j]})
+			if diff := beforeTokens - afterTokens; diff > 0 {
+				tokensSaved += diff
+			}
+			maskedCount++
+			changed = true
+		}
+		if changed {
+			out[i] = Message{
+				Role:     msg.Role,
+				Parts:    newParts,
+				Provider: msg.Provider,
+				Model:    msg.Model,
+				Wire:     msg.Wire,
+			}
+		}
+	}
+	if out == nil {
+		return history, 0, 0
+	}
+	return out, maskedCount, tokensSaved
 }
 
 func (m *Masker) scanPrunable(history []Message, cfg ToolOutputMaskingConfig, estimate EstimateFn) ([]prunablePart, int) {

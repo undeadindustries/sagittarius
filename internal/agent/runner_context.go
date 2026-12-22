@@ -44,6 +44,9 @@ func (r *Runner) prepareContext(ctx context.Context, out chan<- ui.StreamEvent) 
 	r.historyMu.Lock()
 	r.turnCounter++
 	if prepared != nil {
+		if delta := len(current) - len(prepared); delta > 0 {
+			r.turnStartHistoryIdx = max(0, r.turnStartHistoryIdx-delta)
+		}
 		r.history = prepared
 	}
 	r.historyMu.Unlock()

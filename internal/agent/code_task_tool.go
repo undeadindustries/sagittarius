@@ -48,8 +48,11 @@ func (r *Runner) isSubagent() bool {
 	if r == nil {
 		return false
 	}
-	if r.sessionRecorder != nil && r.sessionRecorder.Kind() == sessionKindSubagent {
-		return true
+	if r.sessionRecorder != nil {
+		switch r.sessionRecorder.Kind() {
+		case sessionKindSubagent, sessionKindEvaluator:
+			return true
+		}
 	}
 	return r.agentID != "" && r.agentID != parentAgentID
 }

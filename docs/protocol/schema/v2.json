@@ -985,6 +985,12 @@
         "hostState": {
           "type": "string"
         },
+        "images": {
+          "items": {
+            "$ref": "#/$defs/ToolImagePreview"
+          },
+          "type": "array"
+        },
         "interaction": {
           "$ref": "#/$defs/InteractionPayload"
         },
@@ -6579,6 +6585,9 @@
         "detail": {
           "type": "string"
         },
+        "goalSpecPath": {
+          "type": "string"
+        },
         "goalStatus": {
           "type": "string"
         },
@@ -6988,6 +6997,34 @@
         "data",
         "ref",
         "termId"
+      ],
+      "type": "object"
+    },
+    "ToolImagePreview": {
+      "additionalProperties": false,
+      "properties": {
+        "bytes": {
+          "type": "integer"
+        },
+        "data": {
+          "type": "string"
+        },
+        "height": {
+          "type": "integer"
+        },
+        "mimeType": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "width": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "bytes",
+        "mimeType"
       ],
       "type": "object"
     },
