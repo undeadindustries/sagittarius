@@ -277,6 +277,7 @@ export const rpc = {
     yolo?: boolean;
     readOnly?: boolean;
     temporary?: boolean;
+    general?: boolean;
   }): Promise<SessionHandle> {
     return invoke<SessionHandle>("SessionNew", params);
   },

@@ -38,9 +38,10 @@ type SettingEntry struct {
 	DefinedHere  bool   // true if this key is explicitly set in the selected scope
 	MergedValue  string // other-scope or merged raw value; empty if unset everywhere
 	Kind         SettingKind
-	Choices      []string // for KindEnum only
-	ReadOnly     bool     // show but do not allow editing
-	GlobalOnly   bool     // key is global-only and cannot be set in project scope
+	Choices      []string              // for KindEnum only
+	ReadOnly     bool                  // show but do not allow editing
+	GlobalOnly   bool                  // key is global-only and cannot be set in project scope
+	Surface      config.SettingSurface // empty (SurfaceAll), SurfaceTUI, or SurfaceGUI
 	// StatusText describes a KindSecret row's state, e.g. "stored in keychain".
 	// It is filled in asynchronously by SecretStatus, because probing the
 	// keychain can block; until it arrives the row renders as checking.

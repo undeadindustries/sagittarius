@@ -702,3 +702,93 @@ test("Edit Remote Host Browse normalizes Default Remote Path and picker offers B
   chooseBtn.click();
   assert.equal(picked, "/home/dev");
 });
+
+test("New Project and Open Project modals expose Temporary checkbox and General Chat", async (t) => {
+  const body = installFakeDOM(t);
+  const prevCreate = rpc.projectCreate;
+  const prevListLocal = rpc.listLocalDirs;
+  const opened = [];
+  const generalCalls = [];
+  t.after(() => {
+    rpc.projectCreate = prevCreate;
+    rpc.listLocalDirs = prevListLocal;
+  });
+
+  rpc.projectCreate = async (path, gitInit, hostId) => ({
+    root: path,
+    hostId,
+    slug: "new-proj",
+    sessions: 0,
+  });
+  rpc.listLocalDirs = async () => ({ path: "/Users/dev", home: "/Users/dev", entries: [] });
+
+  const ws = {
+    getActiveSession: () => undefined,
+    getRemoteHosts: () => [],
+    getSelectedRemoteHostId: () => "",
+    getSSHAliases: () => [],
+    isHostWindows: () => false,
+    consumePendingOpenTemporary: () => false,
+    showToast: () => {},
+    refreshLists: async () => {},
+    openRunAsModal: () => {},
+    openAndSelectProject: async (root, hostId, opts) => {
+      opened.push({ root, hostId, opts });
+    },
+    createGeneralSession: async (temporary) => {
+      generalCalls.push(Boolean(temporary));
+    },
+  };
+
+  const dc = new DialogController();
+  dc.bindWorkspace(ws);
+
+  // 1. New Project modal with Temporary checkbox checked.
+  dc.open("new-project");
+  const newDlg = body.findAll((n) => n.tagName === "DIALOG").at(-1);
+  const newPath = newDlg.findAll((n) => n.id === "new-proj-path").at(0);
+  const newTemp = newDlg.findAll((n) => n.id === "new-proj-temp").at(0);
+  assert.ok(newTemp, "expected #new-proj-temp checkbox in New Project modal");
+  newPath.value = "/tmp/my-temp-proj";
+  newTemp.checked = true;
+  newDlg
+    .findAll((n) => n.tagName === "BUTTON" && n.textContent === "Create & Open Workspace")
+    .at(0)
+    .click();
+  await flushMicrotasks();
+  assert.deepEqual(opened[0], {
+    root: "/tmp/my-temp-proj",
+    hostId: "",
+    opts: { temporary: true },
+  });
+
+  // 2. Open Project modal with Temporary checkbox checked.
+  dc.open("open-project");
+  const openDlg = body.findAll((n) => n.tagName === "DIALOG").at(-1);
+  const openPath = openDlg.findAll((n) => n.id === "open-proj-path").at(0);
+  const openTemp = openDlg.findAll((n) => n.id === "open-proj-temp").at(0);
+  assert.ok(openTemp, "expected #open-proj-temp checkbox in Open Project modal");
+  openPath.value = "/tmp/existing-proj";
+  openTemp.checked = true;
+  openDlg
+    .findAll((n) => n.tagName === "BUTTON" && n.textContent === "Open Workspace")
+    .at(0)
+    .click();
+  await flushMicrotasks();
+  assert.deepEqual(opened[1], {
+    root: "/tmp/existing-proj",
+    hostId: "",
+    opts: { temporary: true },
+  });
+
+  // 3. Open Project modal -> General Chat (No Project) honors Temporary checkbox.
+  dc.open("open-project");
+  const openDlg2 = body.findAll((n) => n.tagName === "DIALOG").at(-1);
+  openDlg2.findAll((n) => n.id === "open-proj-temp").at(0).checked = true;
+  openDlg2
+    .findAll((n) => n.tagName === "BUTTON" && n.textContent === "General Chat (No Project)")
+    .at(0)
+    .click();
+  await flushMicrotasks();
+  assert.deepEqual(generalCalls, [true]);
+});

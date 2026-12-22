@@ -44,6 +44,7 @@ export interface ProjectRef {
   slug?: string;
   sessions: number;
   runAsUser?: string;
+  general?: boolean;
 }
 
 export interface ProjectSetRunAsParams {
@@ -91,6 +92,7 @@ export interface SessionSummary {
   branchedFromPreview?: string;
   branchedDuringTurn?: boolean;
   runAsUser?: string;
+  general?: boolean;
 }
 
 export interface SessionListParams {
@@ -199,6 +201,7 @@ export interface SessionHandle {
   branchedFromPreview?: string;
   branchedDuringTurn?: boolean;
   runAsUser?: string;
+  general?: boolean;
 }
 
 export interface SessionForkParams {
@@ -393,6 +396,7 @@ export interface SettingValueRow {
   choices?: string[];
   readOnly?: boolean;
   globalOnly?: boolean;
+  surface?: "tui" | "gui" | "";
   statusText?: string;
 }
 

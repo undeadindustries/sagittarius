@@ -13,6 +13,7 @@ import (
 const (
 	tmpDirName     = "tmp"
 	historyDirName = "history"
+	generalDirName = "general"
 )
 
 // EnsureGlobalHome creates ~/.sagittarius (or $SAGITTARIUS_HOME/.sagittarius)
@@ -45,6 +46,59 @@ func HistoryDir() (string, error) {
 		return "", err
 	}
 	return filepath.Join(dir, historyDirName), nil
+}
+
+// GeneralWorkspaceRoot returns the canonicalized managed scratch directory
+// (~/.sagittarius/general) used for "No Project" (General) chats, creating it
+// with 0700 permissions on first use.
+func GeneralWorkspaceRoot() (string, error) {
+	home, err := EnsureGlobalHome()
+	if err != nil {
+		return "", err
+	}
+	dir := filepath.Join(home, generalDirName)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", fmt.Errorf("create general workspace %q: %w", dir, err)
+	}
+	return CanonicalRoot(dir)
+}
+
+// IsGeneralWorkspace reports whether root points to the managed General
+// workspace (~/.sagittarius/general) without creating the directory.
+func IsGeneralWorkspace(root string) bool {
+	trimmed := strings.TrimSpace(root)
+	if trimmed == "" || IsRemoteWorkspaceKey(trimmed) {
+		return false
+	}
+	sagDir, err := config.ResolveSagittariusDir()
+	if err != nil {
+		return false
+	}
+	generalPath := filepath.Join(sagDir, generalDirName)
+	want := canonicalPathAllowMissingLeaf(generalPath)
+	got := canonicalPathAllowMissingLeaf(trimmed)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(got, want)
+	}
+	return got == want
+}
+
+// canonicalPathAllowMissingLeaf resolves symlinks on path, falling back to
+// resolving symlinks on its existing parent directory when the leaf does not
+// exist yet (for example on macOS where /var -> /private/var).
+func canonicalPathAllowMissingLeaf(path string) string {
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		return filepath.Clean(resolved)
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		abs = filepath.Clean(path)
+	}
+	parent := filepath.Dir(abs)
+	if resolvedParent, err := filepath.EvalSymlinks(parent); err == nil {
+		return filepath.Join(filepath.Clean(resolvedParent), filepath.Base(abs))
+	}
+	return filepath.Clean(abs)
 }
 
 // ProjectSlug resolves the stable short identifier for projectRoot, creating

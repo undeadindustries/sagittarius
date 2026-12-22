@@ -4589,6 +4589,9 @@
     "ProjectRef": {
       "additionalProperties": false,
       "properties": {
+        "general": {
+          "type": "boolean"
+        },
         "hostId": {
           "type": "string"
         },
@@ -5821,6 +5824,9 @@
         "created": {
           "type": "boolean"
         },
+        "general": {
+          "type": "boolean"
+        },
         "hostId": {
           "type": "string"
         },
@@ -6039,6 +6045,9 @@
         "approval": {
           "type": "string"
         },
+        "general": {
+          "type": "boolean"
+        },
         "hostId": {
           "type": "string"
         },
@@ -6195,6 +6204,9 @@
         "branchedFromPreview": {
           "type": "string"
         },
+        "general": {
+          "type": "boolean"
+        },
         "hostId": {
           "type": "string"
         },
@@ -6290,6 +6302,9 @@
         },
         "readOnly": {
           "type": "boolean"
+        },
+        "surface": {
+          "type": "string"
         }
       },
       "required": [
@@ -6338,6 +6353,9 @@
           "type": "boolean"
         },
         "statusText": {
+          "type": "string"
+        },
+        "surface": {
           "type": "string"
         },
         "value": {

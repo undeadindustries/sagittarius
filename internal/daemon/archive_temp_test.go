@@ -327,3 +327,196 @@ func TestTemporarySessionOrphanGraceAndReattach(t *testing.T) {
 		t.Fatalf("expected temp chat file deleted after orphan close, remaining: %d", len(entries))
 	}
 }
+
+func TestDaemonHidesIsolatedSessionsAndIsolatedOnlyProjects(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("SAGITTARIUS_HOME", home)
+	t.Setenv("SAGITTARIUS_FORCE_FILE_STORAGE", "true")
+	t.Setenv("DAEMON_TEST_KEY", "test-secret")
+	seedDaemonSettings(t, home)
+
+	srv, err := daemon.NewServer(daemon.ServerOptions{
+		SkipLoginShellEnv: true,
+		CoalesceWindow:    5 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cli := dialInMemoryServer(t, ctx, srv)
+	if err := cli.Call(ctx, protocol.MethodInitialize, protocol.InitializeParams{
+		ProtocolVersions: []int{protocol.ProtocolVersion},
+		Client:           protocol.PeerInfo{Name: "test", Version: "1"},
+	}, &protocol.InitializeResult{}); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+
+	// Workspace 1: mixed (normal + isolated session) -> project stays visible, only normal session listed.
+	mixedRepo, err := storage.CanonicalRoot(t.TempDir())
+	if err != nil {
+		t.Fatalf("CanonicalRoot mixed: %v", err)
+	}
+	mixedChats, err := session.ChatsDir(mixedRepo)
+	if err != nil {
+		t.Fatalf("ChatsDir mixed: %v", err)
+	}
+	normalRec := session.NewRecorder(mixedChats, "mixed-normal-1", session.ProjectHash(mixedRepo), "main")
+	normalRec.RecordUserMessage("hello normal")
+	mixedIsoRec := session.NewRecorderWithConfig(mixedChats, "mixed-iso-1", session.ProjectHash(mixedRepo), "main", session.RecorderConfig{Isolated: true})
+	mixedIsoRec.RecordUserMessage("hello isolated")
+
+	// Workspace 2: isolated-only benchmark workspace -> hidden from both session/list and project/list.
+	isoRepo, err := storage.CanonicalRoot(t.TempDir())
+	if err != nil {
+		t.Fatalf("CanonicalRoot iso: %v", err)
+	}
+	isoChats, err := session.ChatsDir(isoRepo)
+	if err != nil {
+		t.Fatalf("ChatsDir iso: %v", err)
+	}
+	isoOnlyRec := session.NewRecorderWithConfig(isoChats, "iso-only-1", session.ProjectHash(isoRepo), "main", session.RecorderConfig{Isolated: true})
+	isoOnlyRec.RecordUserMessage("benchmark run")
+
+	// Workspace 3: freshly opened empty workspace (0 sessions) -> stays visible in project/list.
+	emptyRepo, err := storage.CanonicalRoot(t.TempDir())
+	if err != nil {
+		t.Fatalf("CanonicalRoot empty: %v", err)
+	}
+	var opened protocol.ProjectRef
+	if err := cli.Call(ctx, protocol.MethodProjectOpen, protocol.ProjectOpenParams{Root: emptyRepo}, &opened); err != nil {
+		t.Fatalf("ProjectOpen empty: %v", err)
+	}
+
+	var projList protocol.ProjectListResult
+	if err := cli.Call(ctx, protocol.MethodProjectList, struct{}{}, &projList); err != nil {
+		t.Fatalf("ProjectList: %v", err)
+	}
+	projByRoot := make(map[string]protocol.ProjectRef, len(projList.Projects))
+	for _, p := range projList.Projects {
+		projByRoot[p.Root] = p
+	}
+	if p, ok := projByRoot[mixedRepo]; !ok || p.Sessions != 1 {
+		t.Fatalf("mixedRepo in project/list = (%+v, %v), want present with Sessions=1", p, ok)
+	}
+	if _, ok := projByRoot[isoRepo]; ok {
+		t.Fatalf("isolated-only workspace %s leaked into project/list", isoRepo)
+	}
+	if _, ok := projByRoot[emptyRepo]; !ok {
+		t.Fatalf("freshly opened empty workspace %s missing from project/list", emptyRepo)
+	}
+
+	var sessList protocol.SessionListResult
+	if err := cli.Call(ctx, protocol.MethodSessionList, protocol.SessionListParams{IncludeArchived: true}, &sessList); err != nil {
+		t.Fatalf("SessionList: %v", err)
+	}
+	for _, s := range sessList.Sessions {
+		if s.SessionID == "mixed-iso-1" || s.SessionID == "iso-only-1" {
+			t.Fatalf("isolated session %s leaked into session/list", s.SessionID)
+		}
+	}
+	if len(sessList.Sessions) != 1 || sessList.Sessions[0].SessionID != "mixed-normal-1" {
+		t.Fatalf("session/list = %+v, want [mixed-normal-1]", sessList.Sessions)
+	}
+}
+
+func TestDaemonGeneralChatPersistentAndTemporary(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("SAGITTARIUS_HOME", home)
+	t.Setenv("SAGITTARIUS_FORCE_FILE_STORAGE", "true")
+	t.Setenv("DAEMON_TEST_KEY", "test-secret")
+	seedDaemonSettings(t, home)
+
+	srv, err := daemon.NewServer(daemon.ServerOptions{
+		SkipLoginShellEnv: true,
+		CoalesceWindow:    5 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cli := dialInMemoryServer(t, ctx, srv)
+	if err := cli.Call(ctx, protocol.MethodInitialize, protocol.InitializeParams{
+		ProtocolVersions: []int{protocol.ProtocolVersion},
+		Client:           protocol.PeerInfo{Name: "test", Version: "1"},
+	}, &protocol.InitializeResult{}); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+
+	// Remote general chat and general chat with non-general root are rejected.
+	var bad protocol.SessionHandle
+	if err := cli.Call(ctx, protocol.MethodSessionNew, protocol.SessionNewParams{General: true, HostID: "devbox"}, &bad); err == nil {
+		t.Fatal("expected error for remote general chat, got nil")
+	}
+	if err := cli.Call(ctx, protocol.MethodSessionNew, protocol.SessionNewParams{General: true, Root: t.TempDir()}, &bad); err == nil {
+		t.Fatal("expected error for general chat with non-general root, got nil")
+	}
+
+	// 1. Temporary general chat: visible while live, disappears from project/list when closed.
+	var tempH protocol.SessionHandle
+	if err := cli.Call(ctx, protocol.MethodSessionNew, protocol.SessionNewParams{General: true, Temporary: true}, &tempH); err != nil {
+		t.Fatalf("SessionNew temporary general: %v", err)
+	}
+	if !tempH.General || !tempH.Status.Temporary {
+		t.Fatalf("tempH = (general=%v temp=%v), want (true, true)", tempH.General, tempH.Status.Temporary)
+	}
+	if !storage.IsGeneralWorkspace(tempH.Root) {
+		t.Fatalf("tempH.Root = %q, want general workspace", tempH.Root)
+	}
+
+	var projList protocol.ProjectListResult
+	if err := cli.Call(ctx, protocol.MethodProjectList, struct{}{}, &projList); err != nil {
+		t.Fatalf("ProjectList while temp live: %v", err)
+	}
+	foundGeneral := false
+	for _, p := range projList.Projects {
+		if p.General {
+			foundGeneral = true
+		}
+	}
+	if !foundGeneral {
+		t.Fatalf("General project missing while live temp general session open: %+v", projList.Projects)
+	}
+
+	var ok protocol.OKResult
+	if err := cli.Call(ctx, protocol.MethodSessionClose, protocol.SessionIDParams{SessionID: tempH.SessionID}, &ok); err != nil {
+		t.Fatalf("SessionClose temp general: %v", err)
+	}
+
+	projList = protocol.ProjectListResult{}
+	if err := cli.Call(ctx, protocol.MethodProjectList, struct{}{}, &projList); err != nil {
+		t.Fatalf("ProjectList after temp close: %v", err)
+	}
+	for _, p := range projList.Projects {
+		if p.General {
+			t.Fatalf("empty General project leaked into project/list after temp close: %+v", p)
+		}
+	}
+
+	// 2. Persistent general chat: marked General=true in handle, session/list, and project/list.
+	var permH protocol.SessionHandle
+	if err := cli.Call(ctx, protocol.MethodSessionNew, protocol.SessionNewParams{General: true}, &permH); err != nil {
+		t.Fatalf("SessionNew persistent general: %v", err)
+	}
+	if !permH.General || permH.Status.Temporary {
+		t.Fatalf("permH = (general=%v temp=%v), want (true, false)", permH.General, permH.Status.Temporary)
+	}
+	var sessList protocol.SessionListResult
+	if err := cli.Call(ctx, protocol.MethodSessionList, protocol.SessionListParams{}, &sessList); err != nil {
+		t.Fatalf("SessionList: %v", err)
+	}
+	foundSess := false
+	for _, s := range sessList.Sessions {
+		if s.SessionID == permH.SessionID && s.General {
+			foundSess = true
+		}
+	}
+	if !foundSess {
+		t.Fatalf("persistent general session missing or General=false in session/list: %+v", sessList.Sessions)
+	}
+}

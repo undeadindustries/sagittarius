@@ -974,6 +974,15 @@ func (s *Server) handleProjectList(_ context.Context, _ json.RawMessage) (any, e
 		keys = append(keys, key)
 	}
 	sort.Strings(keys)
+	s.mu.Lock()
+	liveProjects := make(map[string]bool, len(s.sessions))
+	for _, ms := range s.sessions {
+		if ms.eng != nil {
+			liveProjects[ms.eng.Workspace.Key()] = true
+		}
+	}
+	s.mu.Unlock()
+
 	out := make([]protocol.ProjectRef, 0, len(keys))
 	for _, key := range keys {
 		ws, pErr := storage.ParseWorkspace(key)
@@ -981,10 +990,24 @@ func (s *Server) handleProjectList(_ context.Context, _ json.RawMessage) (any, e
 			ws = storage.Workspace{Root: key}
 		}
 		count := 0
+		hasIsolated := false
 		if chatsDir, cErr := session.ChatsDir(key); cErr == nil {
 			if infos, lErr := session.ListSessions(chatsDir, ""); lErr == nil {
 				count = len(session.FilterSessions(infos, session.ListFilter{IncludeArchived: true}))
+				for _, info := range infos {
+					if info.Isolated {
+						hasIsolated = true
+						break
+					}
+				}
 			}
+		}
+		if count == 0 && hasIsolated && !liveProjects[key] {
+			continue
+		}
+		isGeneral := ws.HostID == "" && storage.IsGeneralWorkspace(ws.Root)
+		if isGeneral && count == 0 && !liveProjects[key] {
+			continue
 		}
 		out = append(out, protocol.ProjectRef{
 			Root:      ws.Root,
@@ -992,6 +1015,7 @@ func (s *Server) handleProjectList(_ context.Context, _ json.RawMessage) (any, e
 			Slug:      projects[key],
 			Sessions:  count,
 			RunAsUser: s.resolveRunAsUser(key),
+			General:   isGeneral,
 		})
 	}
 	return protocol.ProjectListResult{Projects: out}, nil
@@ -1082,6 +1106,7 @@ func (s *Server) handleProjectOpen(ctx context.Context, raw json.RawMessage) (an
 		Slug:      slug,
 		Sessions:  count,
 		RunAsUser: s.resolveRunAsUser(wsKey),
+		General:   ws.HostID == "" && storage.IsGeneralWorkspace(ws.Root),
 	}, nil
 }
 
@@ -1594,7 +1619,7 @@ func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (an
 					continue
 				}
 			} else {
-				if isSideQ || (info.Kind != "" && info.Kind != "main") {
+				if isSideQ || info.Isolated || (info.Kind != "" && info.Kind != "main") {
 					continue
 				}
 			}
@@ -1625,6 +1650,7 @@ func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (an
 				BranchedFromPreview: preview,
 				BranchedDuringTurn:  duringTurn,
 				RunAsUser:           s.resolveRunAsUser(projKey),
+				General:             ws.HostID == "" && storage.IsGeneralWorkspace(ws.Root),
 			})
 		}
 	}
@@ -1685,6 +1711,7 @@ func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (an
 			BranchedFromPreview: preview,
 			BranchedDuringTurn:  duringTurn,
 			RunAsUser:           s.resolveRunAsUser(msKey),
+			General:             ms.eng.Workspace.HostID == "" && storage.IsGeneralWorkspace(ms.eng.Root),
 		})
 	}
 	for id, ps := range proxiedLive {
@@ -1759,6 +1786,19 @@ func (s *Server) handleSessionNew(ctx context.Context, raw json.RawMessage) (any
 	var in protocol.SessionNewParams
 	if err := json.Unmarshal(raw, &in); err != nil {
 		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	if in.General {
+		if strings.TrimSpace(in.HostID) != "" {
+			return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: "general chat cannot target a remote host"}
+		}
+		if trimmedRoot := strings.TrimSpace(in.Root); trimmedRoot != "" && !storage.IsGeneralWorkspace(trimmedRoot) {
+			return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: "general chat cannot specify a project root"}
+		}
+		generalRoot, gErr := storage.GeneralWorkspaceRoot()
+		if gErr != nil {
+			return nil, fmt.Errorf("resolve general workspace: %w", gErr)
+		}
+		in.Root = generalRoot
 	}
 	p := openManagedParams{
 		root:      in.Root,
@@ -2585,6 +2625,7 @@ func (s *Server) handleSettingsSchema(_ context.Context, _ json.RawMessage) (any
 			Kind:         d.Kind.String(),
 			Choices:      d.Choices,
 			ReadOnly:     d.ReadOnly,
+			Surface:      string(d.Surface),
 		})
 	}
 	return protocol.SettingsSchemaResult{Rows: rows}, nil
@@ -2630,6 +2671,7 @@ func (s *Server) handleSettingsGet(ctx context.Context, raw json.RawMessage) (an
 			Choices:      e.Choices,
 			ReadOnly:     e.ReadOnly,
 			GlobalOnly:   e.GlobalOnly,
+			Surface:      string(e.Surface),
 			StatusText:   e.StatusText,
 		})
 	}

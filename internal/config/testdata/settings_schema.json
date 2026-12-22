@@ -91,13 +91,15 @@
     "key": "ui.fontSize",
     "label": "Font size (px)",
     "kind": "int",
-    "defaultValue": "13"
+    "defaultValue": "13",
+    "surface": "gui"
   },
   {
     "key": "ui.codeFontSize",
     "label": "Code font size (px)",
     "kind": "int",
-    "defaultValue": "12"
+    "defaultValue": "12",
+    "surface": "gui"
   },
   {
     "key": "ui.screen",
@@ -108,13 +110,15 @@
       "fullscreen",
       "inline",
       "auto"
-    ]
+    ],
+    "surface": "tui"
   },
   {
     "key": "ui.mouse",
     "label": "Mouse selection",
     "kind": "bool",
-    "defaultValue": "true"
+    "defaultValue": "true",
+    "surface": "tui"
   },
   {
     "key": "ui.showThinking",
@@ -126,13 +130,15 @@
     "key": "ui.hideBanner",
     "label": "Hide launch banner",
     "kind": "bool",
-    "defaultValue": "false"
+    "defaultValue": "false",
+    "surface": "tui"
   },
   {
     "key": "ui.toolkitChecklistDismissed",
     "label": "Dismiss toolkit checklist",
     "kind": "bool",
-    "defaultValue": "false"
+    "defaultValue": "false",
+    "surface": "tui"
   },
   {
     "key": "ui.escapeAtOnPaste",
@@ -148,25 +154,29 @@
     "key": "files.undoSteps",
     "label": "File undo history steps",
     "kind": "int",
-    "defaultValue": "50"
+    "defaultValue": "50",
+    "surface": "gui"
   },
   {
     "key": "files.trashRetentionDays",
     "label": "Trash retention (days)",
     "kind": "int",
-    "defaultValue": "7"
+    "defaultValue": "7",
+    "surface": "gui"
   },
   {
     "key": "files.trashMaxMB",
     "label": "Trash size cap (MB)",
     "kind": "int",
-    "defaultValue": "2048"
+    "defaultValue": "2048",
+    "surface": "gui"
   },
   {
     "key": "files.exclude",
     "label": "Excluded file globs",
     "kind": "string",
-    "defaultValue": ".git, .DS_Store, Thumbs.db"
+    "defaultValue": ".git, .DS_Store, Thumbs.db",
+    "surface": "gui"
   },
   {
     "key": "files.hotExit",
@@ -188,13 +198,15 @@
       "afterDelay",
       "onFocusChange",
       "onWindowChange"
-    ]
+    ],
+    "surface": "gui"
   },
   {
     "key": "files.autoSaveDelay",
     "label": "Auto save delay (ms)",
     "kind": "int",
-    "defaultValue": "1000"
+    "defaultValue": "1000",
+    "surface": "gui"
   },
   {
     "label": "Paths",
@@ -654,7 +666,8 @@
     "key": "sagittarius.editorLsp.enabled",
     "label": "Editor language features",
     "kind": "bool",
-    "defaultValue": "true"
+    "defaultValue": "true",
+    "surface": "gui"
   },
   {
     "key": "editor.minimap",
@@ -665,7 +678,8 @@
       "never",
       "auto",
       "always"
-    ]
+    ],
+    "surface": "gui"
   },
   {
     "label": "MCP",

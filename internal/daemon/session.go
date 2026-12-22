@@ -406,6 +406,7 @@ func (ms *managedSession) Handle() protocol.SessionHandle {
 		BranchedFromPreview: preview,
 		BranchedDuringTurn:  duringTurn,
 		RunAsUser:           ms.runAsUser,
+		General:             ms.eng.Workspace.HostID == "" && storage.IsGeneralWorkspace(ms.eng.Root),
 	}
 }
 

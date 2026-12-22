@@ -321,6 +321,10 @@ export class DialogController {
         this.titleEl.textContent = "Resume or Switch Session";
         runAsync((pane) => this.renderSessions(pane, ws, seq));
         break;
+      case "open-project":
+        this.titleEl.textContent = "Open Project";
+        this.renderOpenProject(ws, ws.consumePendingOpenTemporary());
+        break;
       case "new-project":
         this.titleEl.textContent = "Create New Workspace";
         this.renderNewProject(ws);
@@ -497,6 +501,22 @@ export class DialogController {
         run: () => {
           this.close();
           void ws.createNewSession(undefined, undefined, true);
+        },
+      },
+      {
+        label: "New General Chat (No Project)",
+        desc: "Start a chat without opening a project folder",
+        run: () => {
+          this.close();
+          void ws.createGeneralSession(false);
+        },
+      },
+      {
+        label: "New Temporary General Chat",
+        desc: "Start a temporary no-project chat deleted when closed",
+        run: () => {
+          this.close();
+          void ws.createGeneralSession(true);
         },
       },
       {
@@ -1758,6 +1778,12 @@ export class DialogController {
       attrs: { type: "checkbox" },
     });
     gitCb.checked = true;
+
+    const tempCb = el("input", {
+      id: "new-proj-temp",
+      className: "form-check-input me-2",
+      attrs: { type: "checkbox" },
+    });
     const errBox = el("div");
     const showNotice = (msg: string): void => {
       clearNode(errBox);
@@ -1857,7 +1883,11 @@ export class DialogController {
             )
           : await rpc.projectCreate(resolvedTarget, gitCb.checked, chosenHost);
         this.close();
-        await ws.openAndSelectProject(proj.root, proj.hostId ?? chosenHost);
+        await ws.openAndSelectProject(
+          proj.root,
+          proj.hostId ?? chosenHost,
+          tempCb.checked ? { temporary: true } : undefined,
+        );
       } catch (e) {
         if (e instanceof RemoteSkewCancelled) return;
         showError(formatError(e), e, resolvedTarget, chosenHost);
@@ -1885,11 +1915,262 @@ export class DialogController {
       el("label", { className: "form-label small", text: "Workspace Directory Path", attrs: { for: "new-proj-path" } }),
       el("div", { className: "d-flex gap-2 mb-2" }, [pathAc.wrapper, browseBtn]),
       pickerSlot,
-      el("div", { className: "form-check mb-3" }, [
+      el("div", { className: "form-check mb-2" }, [
         gitCb,
         el("label", { className: "form-check-label small", text: "Initialize Git repository (git init)", attrs: { for: "new-proj-git" } }),
       ]),
+      el("div", { className: "form-check mb-3" }, [
+        tempCb,
+        el("label", { className: "form-check-label small", text: "Temporary chat (deleted when closed)", attrs: { for: "new-proj-temp" } }),
+      ]),
       createBtn,
+    );
+    pathInp.focus();
+  }
+
+  /**
+   * Unified Open Project modal supporting both local folders and remote SSH
+   * workspaces, with an optional Temporary chat checkbox and a quick General
+   * (no-project) chat button.
+   */
+  private renderOpenProject(ws: WorkspaceController, initialTemporary = false): void {
+    clearNode(this.bodyEl);
+    const isMac = clientIsMac(navigator.userAgent);
+    const isWindows = /Windows/.test(navigator.userAgent);
+    const localSep = isWindows ? "\\" : "/";
+    const localSource: PathSource = {
+      key: "local",
+      listDirs: (dir) => rpc.listLocalDirs(dir),
+      separator: localSep,
+      windows: isWindows,
+      debounceMs: LOCAL_DEBOUNCE_MS,
+    };
+    let hosts = ws.getRemoteHosts();
+    const preferred = ws.getSelectedRemoteHostId();
+    let activeHost = hosts.some((h) => h.id === preferred) ? preferred : "";
+    const sourceFor = (hostId: string): PathSource =>
+      hostId ? remotePathSource(hostId) : localSource;
+    const sepFor = (hostId: string): string => (hostId ? "/" : localSep);
+
+    const hostSel = el("select", {
+      id: "open-proj-host",
+      className: "form-select form-select-sm bg-black text-light border-secondary mb-2",
+    });
+    const fillHostOptions = (): void => {
+      clearNode(hostSel);
+      hostSel.append(
+        el("option", { text: isMac ? "Local (this Mac)" : "Local (this computer)", attrs: { value: "" } }),
+        ...hosts.map((h) =>
+          el("option", {
+            text: `${h.transport === "gcp-iap" ? "IAP" : "SSH"}: ${h.label || h.id} (${formatRemoteHostTarget(h)})`,
+            attrs: { value: h.id },
+          }),
+        ),
+        addSshHostOption(),
+      );
+      hostSel.value = activeHost;
+    };
+    fillHostOptions();
+    const addHostSlot = el("div");
+    const pickerSlot = el("div");
+
+    const pathInp = el("input", {
+      id: "open-proj-path",
+      className: "form-control form-control-sm bg-black text-light border-secondary font-monospace",
+      attrs: {
+        type: "text",
+        placeholder: isWindows ? "C:\\path\\to\\project" : "~/path/to/project",
+      },
+    });
+    const pathAc = attachPathAutocomplete(pathInp, sourceFor(activeHost));
+
+    let seeded = "";
+    const seedDefaultRoot = (): void => {
+      if (pathInp.value !== "" && pathInp.value !== seeded) return;
+      const root = hosts.find((h) => h.id === activeHost)?.defaultRoot ?? "";
+      seeded = root;
+      pathInp.value = seeded;
+    };
+    seedDefaultRoot();
+
+    const selectHost = (hostId: string): void => {
+      activeHost = hostId;
+      hostSel.value = hostId;
+      clearNode(pickerSlot);
+      pathAc.setSource(sourceFor(hostId));
+      seedDefaultRoot();
+    };
+
+    const errBox = el("div");
+    const showError = (msg: string): void => {
+      clearNode(errBox);
+      errBox.appendChild(
+        el("div", {
+          className: "alert alert-danger py-2 small",
+          attrs: { role: "alert" },
+          text: msg,
+        }),
+      );
+    };
+
+    hostSel.addEventListener("change", () => {
+      if (hostSel.value !== ADD_SSH_HOST_VALUE) {
+        clearNode(addHostSlot);
+        selectHost(hostSel.value);
+        return;
+      }
+      clearNode(addHostSlot);
+      clearNode(pickerSlot);
+      addHostSlot.appendChild(
+        renderInlineAddHostForm({
+          aliases: ws.getSSHAliases(),
+          existingHosts: hosts,
+          onSelectExisting: (id) => {
+            clearNode(addHostSlot);
+            selectHost(id);
+            pathInp.focus();
+          },
+          onNotice: (msg) => {
+            ws.showToast?.(msg);
+          },
+          onSaved: async (saved) => {
+            await ws.refreshLists();
+            hosts = ws.getRemoteHosts();
+            if (!hosts.some((h) => h.id === saved.id)) hosts = [...hosts, saved];
+            clearNode(addHostSlot);
+            activeHost = saved.id;
+            fillHostOptions();
+            selectHost(saved.id);
+            pathInp.focus();
+          },
+          onCancel: () => {
+            clearNode(addHostSlot);
+            hostSel.value = activeHost;
+          },
+        }),
+      );
+    });
+
+    const pickerStart = (): string => {
+      const parts = splitPathForCompletion(pathInp.value.trim());
+      return parts ? parts.dir : "";
+    };
+    const browseBtn = btn("Browse…", "btn btn-sm btn-outline-light flex-shrink-0", () => {
+      if (!activeHost) {
+        void rpc
+          .pickProjectFolder()
+          .then((folder) => {
+            if (folder) {
+              pathInp.value = folder;
+              pathInp.focus();
+            }
+          })
+          .catch((e) => showError(formatError(e)));
+        return;
+      }
+      if (pickerSlot.firstChild) {
+        clearNode(pickerSlot);
+        return;
+      }
+      pickerSlot.appendChild(
+        renderInlineRemoteFolderPicker({
+          hostId: activeHost,
+          initialPath: pickerStart(),
+          onPick: (folder) => {
+            clearNode(pickerSlot);
+            pathInp.value = folder;
+            pathInp.focus();
+          },
+          onClose: () => clearNode(pickerSlot),
+        }),
+      );
+    });
+
+    const tempCb = el("input", {
+      id: "open-proj-temp",
+      className: "form-check-input me-2",
+      attrs: { type: "checkbox" },
+    });
+    tempCb.checked = initialTemporary;
+
+    const resolvePath = async (raw: string, hostId: string): Promise<string> => {
+      const sep = sepFor(hostId);
+      const src = sourceFor(hostId);
+      let home = pathAc.homeFor(src.key);
+      if (raw.startsWith("~") && !home) {
+        home = (await src.listDirs("~")).home ?? "";
+      }
+      let out = expandLeadingTilde(raw, home, sep);
+      while (out.length > 1 && (out.endsWith("/") || (sep === "\\" && out.endsWith("\\")))) {
+        out = out.slice(0, -1);
+      }
+      return out;
+    };
+
+    let opening = false;
+    const openBtn = btn("Open Workspace", "btn btn-sm btn-primary", () => {
+      void submit();
+    });
+    const submit = async (): Promise<void> => {
+      const raw = pathInp.value.trim();
+      if (opening) return;
+      if (!raw) {
+        showError("Enter or browse for a project directory.");
+        pathInp.focus();
+        return;
+      }
+      const chosenHost = activeHost;
+      opening = true;
+      openBtn.disabled = true;
+      try {
+        const resolved = await resolvePath(raw, chosenHost);
+        const isTemp = tempCb.checked;
+        this.close();
+        await ws.openAndSelectProject(resolved, chosenHost, isTemp ? { temporary: true } : undefined);
+      } catch (e) {
+        if (e instanceof RemoteSkewCancelled) return;
+        showError(formatError(e));
+      } finally {
+        opening = false;
+        openBtn.disabled = false;
+      }
+    };
+
+    pathInp.addEventListener("keydown", (ev) => {
+      if (isIMEComposing(ev)) return;
+      if (ev.key === "Enter" && !ev.defaultPrevented) {
+        ev.preventDefault();
+        void submit();
+      }
+    });
+
+    const generalBtn = btn(
+      "General Chat (No Project)",
+      "btn btn-sm btn-outline-secondary",
+      () => {
+        const isTemp = tempCb.checked;
+        this.close();
+        void ws.createGeneralSession(isTemp);
+      },
+      { title: "Start a chat without opening a project folder" },
+    );
+
+    this.bodyEl.append(
+      errBox,
+      el("label", { className: "form-label small", text: "Target Host", attrs: { for: "open-proj-host" } }),
+      hostSel,
+      addHostSlot,
+      el("label", { className: "form-label small", text: "Project Directory Path", attrs: { for: "open-proj-path" } }),
+      el("div", { className: "d-flex gap-2 mb-2" }, [pathAc.wrapper, browseBtn]),
+      pickerSlot,
+      el("div", { className: "form-check mb-3" }, [
+        tempCb,
+        el("label", { className: "form-check-label small", text: "Temporary chat (deleted when closed)", attrs: { for: "open-proj-temp" } }),
+      ]),
+      el("div", { className: "d-flex justify-content-between align-items-center gap-2" }, [
+        generalBtn,
+        openBtn,
+      ]),
     );
     pathInp.focus();
   }

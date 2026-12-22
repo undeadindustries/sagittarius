@@ -51,6 +51,7 @@ func TestListSettingsMatchesSettingsSchemaParity(t *testing.T) {
 				got.DefaultValue != want.DefaultValue ||
 				got.Kind != want.Kind ||
 				got.ReadOnly != wantReadOnly ||
+				got.Surface != want.Surface ||
 				!reflect.DeepEqual(got.Choices, want.Choices) {
 				t.Fatalf("scope %s row[%d] mismatch:\ngot  %+v\nwant %+v", scope, i, got, want)
 			}

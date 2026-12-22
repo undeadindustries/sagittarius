@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   confirmDirectoryOverrideChange,
   filterGeneralSettings,
+  filterRowsForSurface,
   groupSettingsByCategory,
   renderGeneralSettingsTab,
   resolveGeneralProvenance,
@@ -1181,6 +1182,112 @@ test("General Settings restores focus after in-place row re-render without steal
   gate.resolve({ version: ver, projectAvailable: false, rows: makeRows() });
   await flushMicrotasks();
   assert.equal(globalThis.document.activeElement, rebuiltStr);
+});
+
+test("filterRowsForSurface hides off-surface rows and drops empty categories when grouped", () => {
+  const mixed = [
+    { label: "TUI Only Section", kind: "header" },
+    { key: "ui.screen", label: "Screen layout", kind: "enum", surface: "tui" },
+    { label: "UI", kind: "header" },
+    { key: "ui.theme", label: "Theme", kind: "enum" },
+    { key: "ui.mouse", label: "Mouse selection", kind: "bool", surface: "tui" },
+    { key: "ui.fontSize", label: "Font size (px)", kind: "int", surface: "gui" },
+    { key: "ui.launch", label: "Launch surface", kind: "enum", surface: "" },
+  ];
+
+  const guiRows = filterRowsForSurface(mixed, "gui");
+  const guiGroups = groupSettingsByCategory(guiRows);
+  assert.deepEqual(
+    guiGroups.map((g) => ({ category: g.category, keys: g.rows.map((r) => r.key) })),
+    [
+      {
+        category: "UI",
+        keys: ["ui.theme", "ui.fontSize", "ui.launch"],
+      },
+    ],
+  );
+});
+
+test("renderGeneralSettingsTab hides modified TUI-only rows from list, Modified count, and search", async (t) => {
+  const prevDoc = globalThis.document;
+  const prevSettingsGet = rpc.settingsGet;
+
+  const body = new FakeElement("body");
+  globalThis.document = {
+    body,
+    activeElement: null,
+    createElement: (tag) => new FakeElement(tag),
+    createTextNode: (txt) => ({ nodeType: 3, textContent: txt }),
+  };
+
+  rpc.settingsGet = async () => ({
+    version: 1,
+    projectAvailable: false,
+    rows: [
+      { label: "UI", kind: "header" },
+      {
+        key: "ui.screen",
+        label: "Screen layout",
+        description: "Terminal screen layout",
+        kind: "enum",
+        choices: ["fullscreen", "inline", "auto"],
+        value: "inline",
+        defaultValue: "fullscreen",
+        mergedValue: "inline",
+        definedHere: true,
+        surface: "tui",
+      },
+      {
+        key: "ui.fontSize",
+        label: "Font size (px)",
+        description: "Desktop UI text size",
+        kind: "int",
+        value: "14",
+        defaultValue: "13",
+        mergedValue: "14",
+        definedHere: true,
+        surface: "gui",
+      },
+      {
+        key: "ui.theme",
+        label: "Theme",
+        kind: "enum",
+        choices: ["default", "greyscale"],
+        defaultValue: "default",
+        surface: "",
+      },
+    ],
+  });
+
+  t.after(() => {
+    globalThis.document = prevDoc;
+    rpc.settingsGet = prevSettingsGet;
+  });
+
+  const container = new FakeElement("div");
+  body.appendChild(container);
+  await renderGeneralSettingsTab(container, "sess-1");
+
+  const hasText = (needle) =>
+    container.findAll((n) => typeof n.textContent === "string" && n.textContent.includes(needle))
+      .length > 0;
+  assert.ok(!hasText("ui.screen"), "TUI-only key must not be rendered in GUI");
+  assert.ok(!hasText("Screen layout"), "TUI-only label must not be rendered in GUI");
+  assert.ok(hasText("ui.fontSize"), "GUI-only key must remain rendered");
+  assert.ok(hasText("ui.theme"), "shared key must remain rendered");
+  assert.ok(
+    hasText("Modified (1)"),
+    "Modified count must exclude hidden TUI-only setting",
+  );
+
+  // Search for the hidden TUI-only key should yield zero matches.
+  const searchInput = container.findAll((n) => n.id === "settings-search").at(0);
+  searchInput.value = "ui.screen";
+  searchInput.dispatchEvent({ type: "input" });
+  assert.ok(
+    hasText("No settings match 'ui.screen'"),
+    "search must not match hidden TUI-only setting",
+  );
 });
 
 test("dialogs_settings_general.ts adheres to CSP, em-dash, and safe-DOM rules", () => {

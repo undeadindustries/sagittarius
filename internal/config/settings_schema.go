@@ -56,17 +56,37 @@ const (
 	BraveAPIKeySettingKey              = "secrets.braveApiKey"
 )
 
+// SettingSurface identifies which interactive UI surface displays a curated
+// setting. The empty value (SurfaceAll) means the setting is shown on all
+// surfaces.
+type SettingSurface string
+
+const (
+	// SurfaceAll marks a setting visible in both TUI and Desktop GUI.
+	SurfaceAll SettingSurface = ""
+	// SurfaceTUI marks a terminal-UI-only setting hidden from Desktop GUI.
+	SurfaceTUI SettingSurface = "tui"
+	// SurfaceGUI marks a Desktop-GUI-only setting hidden from TUI /settings.
+	SurfaceGUI SettingSurface = "gui"
+)
+
+// VisibleOn reports whether a setting scoped to s should appear on target.
+func (s SettingSurface) VisibleOn(target SettingSurface) bool {
+	return s == SurfaceAll || target == SurfaceAll || s == target
+}
+
 // SettingDescriptor holds the static schema metadata for one curated row in
 // /settings and protocol settings forms.
 type SettingDescriptor struct {
-	Key          string      `json:"key,omitempty"`
-	Label        string      `json:"label"`
-	Description  string      `json:"description,omitempty"`
-	DefaultValue string      `json:"defaultValue,omitempty"`
-	Kind         SettingKind `json:"kind"`
-	Choices      []string    `json:"choices,omitempty"`
-	ReadOnly     bool        `json:"readOnly,omitempty"`
-	GlobalOnly   bool        `json:"globalOnly,omitempty"`
+	Key          string         `json:"key,omitempty"`
+	Label        string         `json:"label"`
+	Description  string         `json:"description,omitempty"`
+	DefaultValue string         `json:"defaultValue,omitempty"`
+	Kind         SettingKind    `json:"kind"`
+	Choices      []string       `json:"choices,omitempty"`
+	ReadOnly     bool           `json:"readOnly,omitempty"`
+	GlobalOnly   bool           `json:"globalOnly,omitempty"`
+	Surface      SettingSurface `json:"surface,omitempty"`
 }
 
 // ActiveProviderIDForSettings returns the normalized active provider id in
@@ -180,6 +200,7 @@ func SettingsSchema(docs *Documents) []SettingDescriptor {
 			Description:  "Desktop UI and chat text size in pixels (10-22, default 13). Use Cmd/Ctrl + / - / 0 to zoom.",
 			DefaultValue: strconv.Itoa(DefaultUIFontSize),
 			Kind:         KindInt,
+			Surface:      SurfaceGUI,
 		},
 		{
 			Key:          "ui.codeFontSize",
@@ -187,6 +208,7 @@ func SettingsSchema(docs *Documents) []SettingDescriptor {
 			Description:  "Desktop code block, diff, and terminal output text size in pixels (10-22, default 12).",
 			DefaultValue: strconv.Itoa(DefaultUICodeFontSize),
 			Kind:         KindInt,
+			Surface:      SurfaceGUI,
 		},
 		{
 			Key:          "ui.screen",
@@ -195,6 +217,7 @@ func SettingsSchema(docs *Documents) []SettingDescriptor {
 			DefaultValue: UIScreenFullscreen,
 			Kind:         KindEnum,
 			Choices:      slices.Clone(ValidUIScreens),
+			Surface:      SurfaceTUI,
 		},
 		{
 			Key:          "ui.mouse",
@@ -202,6 +225,7 @@ func SettingsSchema(docs *Documents) []SettingDescriptor {
 			Description:  "Start full-screen sessions with in-app drag selection. Off uses the terminal's own selection. Applies on next launch.",
 			DefaultValue: "true",
 			Kind:         KindBool,
+			Surface:      SurfaceTUI,
 		},
 		{
 			Key:          "ui.showThinking",
@@ -216,6 +240,7 @@ func SettingsSchema(docs *Documents) []SettingDescriptor {
 			Description:  "Suppress the ASCII art banner at startup",
 			DefaultValue: "false",
 			Kind:         KindBool,
+			Surface:      SurfaceTUI,
 		},
 		{
 			Key:          "ui.toolkitChecklistDismissed",
@@ -223,6 +248,7 @@ func SettingsSchema(docs *Documents) []SettingDescriptor {
 			Description:  "Never show the host toolkit checklist on startup",
 			DefaultValue: "false",
 			Kind:         KindBool,
+			Surface:      SurfaceTUI,
 		},
 		{
 			Key:          "ui.escapeAtOnPaste",
@@ -239,6 +265,7 @@ func SettingsSchema(docs *Documents) []SettingDescriptor {
 			Description:  "Maximum number of file explorer undo steps kept per workspace until the app quits (1-500)",
 			DefaultValue: strconv.Itoa(DefaultFilesUndoSteps),
 			Kind:         KindInt,
+			Surface:      SurfaceGUI,
 		},
 		{
 			Key:          FilesTrashRetentionDaysKey,
@@ -246,6 +273,7 @@ func SettingsSchema(docs *Documents) []SettingDescriptor {
 			Description:  "Days deleted items stay in .sagittarius/trash before local OS-trash hand-off or remote purge (1-90)",
 			DefaultValue: strconv.Itoa(DefaultFilesTrashRetentionDays),
 			Kind:         KindInt,
+			Surface:      SurfaceGUI,
 		},
 		{
 			Key:          FilesTrashMaxMBKey,
@@ -253,6 +281,7 @@ func SettingsSchema(docs *Documents) []SettingDescriptor {
 			Description:  "Maximum per-project trash size in MiB before oldest items are swept (64-65536)",
 			DefaultValue: strconv.Itoa(DefaultFilesTrashMaxMB),
 			Kind:         KindInt,
+			Surface:      SurfaceGUI,
 		},
 		{
 			Key:          FilesExcludeKey,
@@ -260,6 +289,7 @@ func SettingsSchema(docs *Documents) []SettingDescriptor {
 			Description:  "Comma-separated names or globs hidden from the file tree and Quick Open",
 			DefaultValue: DefaultFilesExcludeCSV,
 			Kind:         KindString,
+			Surface:      SurfaceGUI,
 		},
 		{
 			Key:          FilesHotExitKey,
@@ -277,6 +307,7 @@ func SettingsSchema(docs *Documents) []SettingDescriptor {
 			DefaultValue: DefaultFilesAutoSave,
 			Kind:         KindEnum,
 			Choices:      []string{FilesAutoSaveOff, FilesAutoSaveAfterDelay, FilesAutoSaveOnFocusChange, FilesAutoSaveOnWindowChange},
+			Surface:      SurfaceGUI,
 		},
 		{
 			Key:          FilesAutoSaveDelayKey,
@@ -284,6 +315,7 @@ func SettingsSchema(docs *Documents) []SettingDescriptor {
 			Description:  "Delay in milliseconds before saving when files.autoSave is afterDelay (1000-60000)",
 			DefaultValue: strconv.Itoa(DefaultFilesAutoSaveDelay),
 			Kind:         KindInt,
+			Surface:      SurfaceGUI,
 		},
 
 		{Label: "Paths", Kind: KindHeader},
@@ -726,6 +758,7 @@ func SettingsSchema(docs *Documents) []SettingDescriptor {
 			Description:  "Start language servers for hover, completion, and diagnostics in the desktop editor (default on)",
 			DefaultValue: fmtSchemaBool(EditorLSPEnabled(nil)),
 			Kind:         KindBool,
+			Surface:      SurfaceGUI,
 		},
 		{
 			Key:          EditorMinimapKey,
@@ -735,6 +768,7 @@ func SettingsSchema(docs *Documents) []SettingDescriptor {
 			Kind:         KindEnum,
 			Choices:      []string{EditorMinimapNever, EditorMinimapAuto, EditorMinimapAlways},
 			GlobalOnly:   true,
+			Surface:      SurfaceGUI,
 		},
 
 		{Label: "MCP", Kind: KindHeader},

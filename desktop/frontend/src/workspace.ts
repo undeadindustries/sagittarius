@@ -302,6 +302,7 @@ export type DialogName =
   | "hooks"
   | "bgproc"
   | "sessions"
+  | "open-project"
   | "new-project"
   | "remote-hosts"
   | "remote-browse";
@@ -397,6 +398,7 @@ export class WorkspaceController {
   private selectedHostFilter = "";
   private pendingBrowseHostId = "";
   private pendingBrowseTemporary = false;
+  private pendingOpenTemporary = false;
   /** Monotonic counter so only the newest attachAndActivate commits focus. */
   private attachGeneration = 0;
   private operations: OperationDescriptor[] = [];
@@ -709,7 +711,10 @@ export class WorkspaceController {
   }
 
   public getSelectedRemoteHostId(): string {
-    if (this.selectedHostFilter && this.selectedHostFilter !== "local") {
+    if (this.selectedHostFilter === "local") {
+      return "";
+    }
+    if (this.selectedHostFilter) {
       return this.selectedHostFilter;
     }
     return this.getActiveHostId();
@@ -728,6 +733,12 @@ export class WorkspaceController {
   public consumePendingBrowseTemporary(): boolean {
     const tmp = this.pendingBrowseTemporary;
     this.pendingBrowseTemporary = false;
+    return tmp;
+  }
+
+  public consumePendingOpenTemporary(): boolean {
+    const tmp = this.pendingOpenTemporary;
+    this.pendingOpenTemporary = false;
     return tmp;
   }
 
@@ -1170,13 +1181,19 @@ export class WorkspaceController {
     }, 100);
   }
 
-  private async openProjectInNewWindow(root: string, hostId: string, label: string): Promise<void> {
+  private async openProjectInNewWindow(
+    root: string,
+    hostId: string,
+    label: string,
+    temporary = false,
+  ): Promise<void> {
     try {
       await rpc.openWindow({
         kind: "project",
         root,
         ...(hostId ? { hostId } : {}),
         title: `${label} — Sagittarius`,
+        ...(temporary ? { action: "new-temp-session" } : {}),
       });
     } catch (err) {
       this.showToast(`Open project window failed: ${formatError(err)}`, true);
@@ -1345,8 +1362,10 @@ export class WorkspaceController {
         this.windowSpec.root &&
         (proj.root !== this.windowSpec.root || effHost !== (this.windowSpec.hostId ?? ""))
       ) {
-        const label = formatProjectLabel(proj.root, effHost ? "" : this.userHome);
-        await this.openProjectInNewWindow(proj.root, effHost, label);
+        const label = proj.general
+          ? "General"
+          : formatProjectLabel(proj.root, effHost ? "" : this.userHome);
+        await this.openProjectInNewWindow(proj.root, effHost, label, Boolean(opts?.temporary));
         return;
       }
       this.activeRoot = proj.root;
@@ -1419,6 +1438,39 @@ export class WorkspaceController {
           reopenOnSuccess: true,
         });
       }
+    } finally {
+      done();
+    }
+    if (activated) {
+      void this.refreshLists();
+    }
+  }
+
+  /** Starts a workspace-less General chat backed by ~/.sagittarius/general. */
+  public async createGeneralSession(temporary = false): Promise<void> {
+    if (this.windowSpec.kind !== "all") {
+      await rpc
+        .openWindow({
+          kind: "all",
+          action: temporary ? "new-temp-general-session" : "new-general-session",
+        })
+        .catch((e) => this.showToast(`Open window failed: ${formatError(e)}`, true));
+      return;
+    }
+    const done = this.beginLoading(
+      temporary ? "Starting temporary general chat…" : "Starting general chat…",
+    );
+    let activated = false;
+    try {
+      const handle = await rpc.sessionNew({
+        root: "",
+        general: true,
+        ...(temporary ? { temporary: true } : {}),
+      });
+      await this.attachAndActivate(handle);
+      activated = true;
+    } catch (err) {
+      this.showToast(`General chat failed: ${formatError(err)}`, true);
     } finally {
       done();
     }
@@ -1985,20 +2037,8 @@ export class WorkspaceController {
   }
 
   public async pickAndOpenProject(opts?: { temporary?: boolean }): Promise<void> {
-    if (this.selectedHostFilter && this.selectedHostFilter !== "local") {
-      this.openRemoteBrowseDialog(this.selectedHostFilter, opts);
-      return;
-    }
-    let folder: string;
-    try {
-      folder = await rpc.pickProjectFolder();
-    } catch (err) {
-      if (err instanceof RemoteSkewCancelled) return;
-      this.showToast(`Open project failed: ${formatError(err)}`, true);
-      return;
-    }
-    if (!folder) return; // the user cancelled the chooser
-    await this.openAndSelectProject(folder, "", opts);
+    this.pendingOpenTemporary = Boolean(opts?.temporary);
+    this.callbacks.openDialog("open-project");
   }
 
   public async toggleYolo(): Promise<void> {
@@ -2820,6 +2860,12 @@ export class WorkspaceController {
           true,
         );
         break;
+      case "new-general-session":
+        await this.createGeneralSession(false);
+        break;
+      case "new-temp-general-session":
+        await this.createGeneralSession(true);
+        break;
       case "open-project":
         await this.pickAndOpenProject();
         break;
@@ -2830,7 +2876,11 @@ export class WorkspaceController {
           this.showToast("Open a project first to launch it in a new window.", true);
           break;
         }
-        const label = formatProjectLabel(root, hostId ? "" : this.userHome);
+        const isGen = Boolean(
+          this.getActiveSession()?.handle.general ||
+            this.projects.find((p) => p.root === root && (p.hostId ?? "") === hostId)?.general,
+        );
+        const label = isGen ? "General" : formatProjectLabel(root, hostId ? "" : this.userHome);
         await this.openProjectInNewWindow(root, hostId, label);
         break;
       }
@@ -2841,7 +2891,9 @@ export class WorkspaceController {
           break;
         }
         const hostId = cur.handle.hostId ?? cur.handle.status.hostId ?? "";
-        const label = formatProjectLabel(cur.handle.root, hostId ? "" : this.userHome);
+        const label = cur.handle.general
+          ? "General"
+          : formatProjectLabel(cur.handle.root, hostId ? "" : this.userHome);
         const title =
           this.sessionSummaries.find((s) => s.sessionId === cur.handle.sessionId)?.title || "Chat";
         await this.openChatInNewWindow(cur.handle.root, hostId, cur.handle.sessionId, title, label);
@@ -4307,6 +4359,14 @@ export class WorkspaceController {
               },
               { title: "Create a new workspace folder" },
             ),
+            btn(
+              "General",
+              "btn btn-sm btn-outline-info",
+              () => {
+                void this.createGeneralSession(false);
+              },
+              { title: "Start a General chat without opening a project" },
+            ),
           ]),
         );
       }
@@ -4395,6 +4455,9 @@ export class WorkspaceController {
         if (!ha) return -1;
         if (!hb) return 1;
         return ha.localeCompare(hb);
+      }
+      if (Boolean(a.general) !== Boolean(b.general)) {
+        return a.general ? -1 : 1;
       }
       return a.root.localeCompare(b.root);
     });
@@ -4568,14 +4631,17 @@ export class WorkspaceController {
         this.activeSessionId,
       );
       const collapsed = !isProjectScopedWindow && this.collapsedProjects.has(projKey);
-      const projLabel = formatProjectLabel(proj.root, projHostId ? "" : this.userHome);
+      const projLabel = proj.general
+        ? "General"
+        : formatProjectLabel(proj.root, projHostId ? "" : this.userHome);
+      const projTooltip = proj.general ? "General chats (no project)" : projKey;
 
       const headerLabelNode: HTMLElement = isProjectScopedWindow
         ? el(
             "div",
             {
               className: "sag-project-toggle",
-              title: projKey,
+              title: projTooltip,
             },
             [
               el("span", {
@@ -4593,7 +4659,7 @@ export class WorkspaceController {
               "button",
               {
                 className: "sag-project-toggle",
-                title: projKey,
+                title: projTooltip,
                 attrs: {
                   type: "button",
                   "aria-expanded": collapsed ? "false" : "true",
@@ -7293,13 +7359,18 @@ export class WorkspaceController {
   private renderTopbarAndBanners(): void {
     const cur = this.getActiveSession();
     const curHostId = cur?.handle.hostId ?? cur?.handle.status.hostId ?? "";
+    const curIsGeneral = Boolean(cur?.handle.general);
     const subtitleText = cur
-      ? projectWorkspaceKey(curHostId, cur.handle.root)
+      ? curIsGeneral
+        ? "No project (General chat)"
+        : projectWorkspaceKey(curHostId, cur.handle.root)
       : "Open a project to start a session";
 
     const curWsKey = cur ? projectWorkspaceKey(curHostId, cur.handle.root) : "";
     const curProjLabel = cur
-      ? formatProjectLabel(cur.handle.root, curHostId ? "" : this.userHome)
+      ? curIsGeneral
+        ? "General"
+        : formatProjectLabel(cur.handle.root, curHostId ? "" : this.userHome)
       : "Sagittarius";
     if (cur && cur.handle.status.branch) {
       this.workspaceBranchCache.set(curWsKey, {
@@ -7521,9 +7592,14 @@ export class WorkspaceController {
             className: "mb-3",
             text: "Open a local project directory or resume an existing session from the sidebar.",
           }),
-          btn(`Open Project (${primaryShortcutLabel("O", this.isMac)})`, "btn btn-primary", () => {
-            void this.pickAndOpenProject();
-          }),
+          el("div", { className: "d-flex justify-content-center gap-2" }, [
+            btn(`Open Project (${primaryShortcutLabel("O", this.isMac)})`, "btn btn-primary", () => {
+              void this.pickAndOpenProject();
+            }),
+            btn("General Chat", "btn btn-outline-info", () => {
+              void this.createGeneralSession(false);
+            }),
+          ]),
         ]),
       );
       return;

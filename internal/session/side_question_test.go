@@ -219,3 +219,67 @@ func TestFilterSessionsExcludesSideQuestionsAndNonMainKinds(t *testing.T) {
 		})
 	}
 }
+
+func TestIsolatedSessionMetadataAndFiltering(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	hash := session.ProjectHash("/tmp/bench/workspace")
+
+	normalRec := session.NewRecorder(dir, "normal-1", hash, "main")
+	normalRec.RecordUserMessage("regular session")
+
+	isoRec := session.NewRecorderWithConfig(dir, "iso-1", hash, "main", session.RecorderConfig{
+		Isolated: true,
+	})
+	isoRec.RecordUserMessage("benchmark prompt")
+
+	loaded, err := session.LoadSession(isoRec.FilePath())
+	if err != nil {
+		t.Fatalf("LoadSession: %v", err)
+	}
+	if !loaded.Isolated {
+		t.Fatal("loaded.Isolated = false, want true")
+	}
+
+	// Rotate inside an isolated session must preserve Isolated=true.
+	isoRec.Rotate()
+	isoRec.RecordUserMessage("after clear")
+	rotated, err := session.LoadSession(isoRec.FilePath())
+	if err != nil {
+		t.Fatalf("LoadSession rotated: %v", err)
+	}
+	if !rotated.Isolated {
+		t.Fatal("rotated.Isolated = false, want true")
+	}
+
+	listed, err := session.ListSessions(dir, "")
+	if err != nil {
+		t.Fatalf("ListSessions: %v", err)
+	}
+	if len(listed) != 3 {
+		t.Fatalf("len(ListSessions) = %d, want 3", len(listed))
+	}
+
+	for _, f := range []session.ListFilter{{}, {IncludeArchived: true}} {
+		filtered := session.FilterSessions(listed, f)
+		if len(filtered) != 1 || filtered[0].ID != "normal-1" {
+			t.Fatalf("FilterSessions(%+v) = %+v, want [normal-1]", f, filtered)
+		}
+	}
+
+	sel := session.NewSelector(dir, "")
+	latest, err := sel.ResolveSession(session.ResumeLatest)
+	if err != nil {
+		t.Fatalf("ResolveSession(latest): %v", err)
+	}
+	if latest.Record.SessionID != "normal-1" {
+		t.Fatalf("latest = %q, want normal-1", latest.Record.SessionID)
+	}
+	byID, err := sel.ResolveSession("iso-1")
+	if err != nil {
+		t.Fatalf("ResolveSession(iso-1): %v", err)
+	}
+	if !byID.Record.Isolated {
+		t.Fatal("explicit resume by ID did not preserve Isolated=true")
+	}
+}

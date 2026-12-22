@@ -82,6 +82,7 @@ func loadSessionWithLimit(filePath string, maxLineBytes int) (*ConversationRecor
 		Archived:            derefBool(meta.Archived),
 		Temporary:           derefBool(meta.Temporary),
 		SideQuestion:        derefBool(meta.SideQuestion),
+		Isolated:            meta.Isolated,
 		BranchedFromPreview: meta.BranchedFromPreview,
 		BranchedDuringTurn:  meta.BranchedDuringTurn,
 		LastCompaction:      compaction,
@@ -541,6 +542,7 @@ func loadSessionInfoWithLimit(filePath, currentSessionID string, maxLineBytes in
 			ParentSessionID:     meta.ParentSessionID,
 			Kind:                meta.Kind,
 			SideQuestion:        derefBool(meta.SideQuestion),
+			Isolated:            meta.Isolated,
 			BranchedFromPreview: meta.BranchedFromPreview,
 			BranchedDuringTurn:  meta.BranchedDuringTurn,
 		},
@@ -628,7 +630,7 @@ type ListFilter struct {
 func FilterSessions(infos []SessionInfo, f ListFilter) []SessionInfo {
 	out := make([]SessionInfo, 0, len(infos))
 	for _, info := range infos {
-		if info.SideQuestion || (info.Kind != "" && info.Kind != "main") {
+		if info.SideQuestion || info.Isolated || (info.Kind != "" && info.Kind != "main") {
 			continue
 		}
 		if info.Temporary {
@@ -1033,6 +1035,9 @@ func applyMetaUpdate(dst, src *MetadataRecord) {
 	}
 	if src.SideQuestion != nil {
 		dst.SideQuestion = src.SideQuestion
+	}
+	if src.Isolated {
+		dst.Isolated = true
 	}
 	if src.BranchedFromPreview != "" {
 		dst.BranchedFromPreview = src.BranchedFromPreview

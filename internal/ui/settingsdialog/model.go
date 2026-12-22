@@ -64,6 +64,31 @@ type secretStatusMsg struct {
 	err      error
 }
 
+// filterEntriesForSurface returns entries visible on target and drops any
+// KindHeader whose section ends up with no visible child rows. Leading
+// non-header rows before the first header are preserved if visible.
+func filterEntriesForSurface(entries []SettingEntry, target config.SettingSurface) []SettingEntry {
+	out := make([]SettingEntry, 0, len(entries))
+	var pendingHeader *SettingEntry
+	for i := range entries {
+		e := entries[i]
+		if e.IsHeader() {
+			hdr := e
+			pendingHeader = &hdr
+			continue
+		}
+		if !e.Surface.VisibleOn(target) {
+			continue
+		}
+		if pendingHeader != nil {
+			out = append(out, *pendingHeader)
+			pendingHeader = nil
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
 // New constructs the settings browser with an initial scope. The returned
 // command probes secret rows off the Update goroutine; it is nil when the
 // curated list has none.
@@ -74,7 +99,8 @@ func New(ctx context.Context, deps Deps) (Model, tea.Cmd) {
 		th:       theme.Default(),
 		scopeSel: scopedialog.NewScopeSelectorFor(config.ScopeGlobal, deps.ProjectAvailable()),
 	}
-	m.entries = deps.ListSettings(m.scopeSel.EffectiveScope())
+	m.entries = filterEntriesForSurface(deps.ListSettings(m.scopeSel.EffectiveScope()), config.SurfaceTUI)
+	m.clampCursor()
 	return m, m.loadSecretStatuses()
 }
 
@@ -174,12 +200,14 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 			}
 		}
 		m.errMsg = ""
-		m.entries = m.deps.ListSettings(m.scopeSel.EffectiveScope())
+		m.entries = filterEntriesForSurface(m.deps.ListSettings(m.scopeSel.EffectiveScope()), config.SurfaceTUI)
+		m.clampCursor()
 		m.restoreSecretStatuses()
 		return m, m.reprobeIfSecret(w.secret)
 	}
 	if _, ok := msg.(scopedialog.ScopeChangedMsg); ok {
-		m.entries = m.deps.ListSettings(m.scopeSel.EffectiveScope())
+		m.entries = filterEntriesForSurface(m.deps.ListSettings(m.scopeSel.EffectiveScope()), config.SurfaceTUI)
+		m.clampCursor()
 		m.restoreSecretStatuses()
 		return m, nil
 	}
@@ -213,12 +241,27 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 	return m, nil
 }
 
+func (m *Model) clampCursor() {
+	if len(m.entries) == 0 {
+		m.cursor = 0
+		return
+	}
+	if m.cursor < 0 {
+		m.cursor = 0
+	} else if m.cursor >= len(m.entries) {
+		m.cursor = len(m.entries) - 1
+	}
+	if m.entries[m.cursor].IsHeader() {
+		m.moveCursor(1)
+	}
+}
+
 func (m *Model) moveCursor(delta int) {
 	n := len(m.entries)
 	if n == 0 {
 		return
 	}
-	for {
+	for range n {
 		m.cursor = (m.cursor + delta + n) % n
 		if !m.entries[m.cursor].IsHeader() {
 			break

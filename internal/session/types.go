@@ -181,6 +181,10 @@ type MetadataRecord struct {
 	// SideQuestion marks a /btw side-question fork. Pointer so session/promote
 	// can write an explicit false to promote it into a standalone main chat.
 	SideQuestion *bool `json:"sideQuestion,omitempty"`
+	// Isolated marks a --isolated clean-room/benchmark session. Kept on disk
+	// for trajectory export and explicit --resume <id>, but excluded from
+	// default session lists and the GUI sidebar.
+	Isolated bool `json:"isolated,omitempty"`
 	// BranchedFromPreview holds a short excerpt of the parent conversation
 	// message at the fork point for origin-banner display.
 	BranchedFromPreview string `json:"branchedFromPreview,omitempty"`
@@ -256,6 +260,8 @@ type ConversationRecord struct {
 	Temporary bool
 	// SideQuestion is true when the session is an isolated /btw side question.
 	SideQuestion bool
+	// Isolated is true when the session was started with --isolated.
+	Isolated bool
 	// BranchedFromPreview is the parent message excerpt captured at fork time.
 	BranchedFromPreview string
 	// BranchedDuringTurn is true when the fork happened during an active parent turn.
@@ -302,6 +308,8 @@ type SessionInfo struct {
 	Kind string
 	// SideQuestion is true when the session is an isolated /btw side question.
 	SideQuestion bool
+	// Isolated is true when the session was started with --isolated.
+	Isolated bool
 	// BranchedFromPreview is the parent message excerpt captured at fork time.
 	BranchedFromPreview string
 	// BranchedDuringTurn is true when the fork happened during an active parent turn.

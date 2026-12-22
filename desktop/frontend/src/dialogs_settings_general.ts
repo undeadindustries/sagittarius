@@ -145,6 +145,20 @@ function isRowModified(row: SettingValueRow): boolean {
 }
 
 /**
+ * Filters setting rows to those visible on the given UI surface. Header rows
+ * are kept so `groupSettingsByCategory` can group children and drop empty sections.
+ */
+export function filterRowsForSurface(
+  rows: SettingValueRow[],
+  surface: "tui" | "gui",
+): SettingValueRow[] {
+  return rows.filter((row) => {
+    if (isHeaderRow(row)) return true;
+    return !row.surface || row.surface === surface;
+  });
+}
+
+/**
  * Filters general setting rows by search query (matching key, label, or
  * description across whitespace-separated tokens) and optional modified-only mode.
  * Category header rows are excluded from the returned list.
@@ -563,7 +577,7 @@ export async function renderGeneralSettingsTab(
       projectAvailable = fresh.projectAvailable;
       globalDirDisplay = fresh.globalDirDisplay?.trim() || DEFAULT_GLOBAL_DIR;
       projectDirName = fresh.projectDirName?.trim() || DEFAULT_PROJECT_DIR;
-      rows = fresh.rows;
+      rows = filterRowsForSurface(fresh.rows, "gui");
     } else {
       rows = rows.map((r) => (r.key === key ? fallbackPatch(r) : r));
     }
@@ -1343,7 +1357,7 @@ export async function renderGeneralSettingsTab(
     if (res.root && !root && !fallbackWarning) root = res.root;
     if (res.hostId && !hostId && !fallbackWarning) hostId = res.hostId;
     if (!projectAvailable) scope = "global";
-    rows = res.rows;
+    rows = filterRowsForSurface(res.rows, "gui");
 
     if (fallbackWarning) {
       loadAlertEl.className = "alert alert-warning py-2 small mb-3";

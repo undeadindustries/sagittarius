@@ -88,6 +88,7 @@ func NewManagerForResumeWithConfig(projectRoot, sessionID string, result *Select
 		agentVersion:  agentVersion,
 		personaPreset: personaPreset,
 		sideQuestion:  result.Record.SideQuestion,
+		isolated:      result.Record.Isolated || cfg.Isolated,
 	}
 	// Seed the in-memory title so auto-titling does not overwrite a title that
 	// already exists on disk.

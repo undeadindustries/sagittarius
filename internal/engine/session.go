@@ -442,6 +442,37 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 	if modelPinned {
 		model = cliModel
 	}
+	if !needsSetup && model != "" && !provider.HasCachedModelContextLimit(effectiveSettings, endpoint.ProviderID, model) {
+		bearer := endpoint.Bearer
+		if bearer == "" {
+			if key, kerr := credentials.ResolveProviderAPIKey(ctx, endpoint.ProviderID); kerr == nil && key != "" {
+				bearer = key
+			}
+		}
+		if info, ok := provider.LookupDiscoveredModel(ctx, endpoint, bearer, model); ok && info.ContextLimit > 0 {
+			if !opts.Isolated && docs != nil {
+				var persisted bool
+				if err := docs.MutateGlobal(func(s *config.Settings) error {
+					persisted = provider.ApplyModelFacts(s, endpoint.ProviderID, model, info)
+					return nil
+				}); err == nil && persisted {
+					// Re-apply overlays and CLI/mode provider pin onto refreshed settings.
+					refreshed := docs.Merged()
+					if settingsOverlay != nil {
+						refreshed = settingsOverlay(refreshed)
+					}
+					settings = refreshed
+					effectiveSettings = refreshed
+					if opts.ModelOverride != "" || endpoint.ProviderID != config.NormalizeProviderID(refreshed.ActiveProvider()) {
+						effectiveSettings = provider.WithActiveProvider(refreshed, endpoint.ProviderID)
+					}
+				}
+			} else if cloned := provider.CloneSettingsForModelFacts(effectiveSettings, endpoint.ProviderID); cloned != nil {
+				provider.ApplyModelFacts(cloned, endpoint.ProviderID, model, info)
+				effectiveSettings = cloned
+			}
+		}
+	}
 
 	gen, genErr := provider.NewContentGenerator(ctx, effectiveSettings)
 	if genErr != nil {
@@ -570,6 +601,7 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 		mgr, mgrErr := session.NewManagerForResumeWithConfig(workspaceKey, sessID, result, session.RecorderConfig{
 			AgentVersion:  version.String(),
 			PersonaPreset: effectivePreset,
+			Isolated:      opts.Isolated,
 		})
 		if mgrErr != nil {
 			slog.Warn("session recording disabled: cannot open recorder for resumed session", "err", mgrErr)
@@ -597,6 +629,7 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 				PersonaPreset:       preset,
 				Temporary:           opts.Temporary,
 				SideQuestion:        initialSideQuestion,
+				Isolated:            opts.Isolated,
 				BranchedFromPreview: branchedFromPreview,
 				BranchedDuringTurn:  branchedDuringTurn,
 			})

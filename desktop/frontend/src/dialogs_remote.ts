@@ -2550,6 +2550,13 @@ export async function renderRemoteBrowseBody(
     }
   });
 
+  const tempCb = el("input", {
+    id: "rem-browse-temp",
+    className: "form-check-input me-2",
+    attrs: { type: "checkbox" },
+  });
+  tempCb.checked = temporary;
+
   // Install / update prompts come from the daemon's binary check, which
   // WorkspaceController.openAndSelectProject turns into a dialog.
   let opening = false;
@@ -2591,7 +2598,7 @@ export async function renderRemoteBrowseBody(
     opening = false;
     openBtn.disabled = false;
     onOpened();
-    await ws.openAndSelectProject(target, reqHostId, temporary ? { temporary: true } : undefined);
+    await ws.openAndSelectProject(target, reqHostId, tempCb.checked ? { temporary: true } : undefined);
   };
 
   bodyEl.append(
@@ -2617,6 +2624,14 @@ export async function renderRemoteBrowseBody(
       }),
     ]),
     entriesList,
+    el("div", { className: "form-check mb-2" }, [
+      tempCb,
+      el("label", {
+        className: "form-check-label small",
+        text: "Temporary chat (deleted when closed)",
+        attrs: { for: "rem-browse-temp" },
+      }),
+    ]),
     el("div", { className: "d-flex justify-content-between gap-2" }, [
       btn("Manage Hosts…", "btn btn-sm btn-outline-secondary", () => {
         ws.openRemoteHostsDialog();

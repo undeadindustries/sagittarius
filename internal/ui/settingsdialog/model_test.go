@@ -305,3 +305,92 @@ func TestScopeChangeKeepsSecretStatus(t *testing.T) {
 		t.Fatalf("StatusText = %q after scope change, want it preserved", got)
 	}
 }
+
+func TestFilterEntriesForSurface(t *testing.T) {
+	t.Parallel()
+	entries := []SettingEntry{
+		{Key: "lead.shared", Label: "Lead Shared", Kind: KindBool},
+		{Label: "UI", Kind: KindHeader},
+		{Key: "ui.theme", Label: "Theme", Kind: KindEnum, Surface: config.SurfaceAll},
+		{Key: "ui.screen", Label: "Screen layout", Kind: KindEnum, Surface: config.SurfaceTUI},
+		{Key: "ui.fontSize", Label: "Font size (px)", Kind: KindInt, Surface: config.SurfaceGUI},
+		{Label: "Files", Kind: KindHeader},
+		{Key: "files.exclude", Label: "Excluded file globs", Kind: KindString, Surface: config.SurfaceGUI},
+		{Key: "files.hotExit", Label: "Hot exit", Kind: KindEnum, Surface: config.SurfaceAll},
+		{Label: "Editor", Kind: KindHeader},
+		{Key: "sagittarius.editorLsp.enabled", Label: "Editor language features", Kind: KindBool, Surface: config.SurfaceGUI},
+		{Key: "editor.minimap", Label: "Code minimap (desktop)", Kind: KindEnum, Surface: config.SurfaceGUI},
+		{Label: "Empty", Kind: KindHeader},
+	}
+
+	got := filterEntriesForSurface(entries, config.SurfaceTUI)
+	wantLabels := []string{
+		"Lead Shared",
+		"UI",
+		"Theme",
+		"Screen layout",
+		"Files",
+		"Hot exit",
+	}
+	if len(got) != len(wantLabels) {
+		t.Fatalf("len(filtered) = %d (%+v), want %d (%v)", len(got), got, len(wantLabels), wantLabels)
+	}
+	for i, w := range wantLabels {
+		if got[i].Label != w {
+			t.Fatalf("row[%d].Label = %q, want %q", i, got[i].Label, w)
+		}
+	}
+}
+
+func TestNewHidesGUIEntriesAndSkipsGUISecretProbe(t *testing.T) {
+	t.Parallel()
+	deps := &fakeSettingsDeps{
+		entries: []SettingEntry{
+			{Label: "Editor", Kind: KindHeader},
+			{Key: "editor.minimap", Label: "Code minimap (desktop)", Kind: KindEnum, Surface: config.SurfaceGUI},
+			{Key: "gui.secret", Label: "GUI secret", Kind: KindSecret, Surface: config.SurfaceGUI},
+			{Label: "UI", Kind: KindHeader},
+			{Key: "ui.screen", Label: "Screen layout", Kind: KindEnum, Surface: config.SurfaceTUI},
+		},
+		statusFor: map[string]string{"gui.secret": "stored securely"},
+	}
+
+	m, cmd := New(context.Background(), deps)
+	if cmd != nil {
+		t.Fatal("expected nil secret probe cmd when only secret row is GUI-only")
+	}
+	if len(m.entries) != 2 || m.entries[0].Label != "UI" || m.entries[1].Key != "ui.screen" {
+		t.Fatalf("entries = %+v, want [UI header, ui.screen]", m.entries)
+	}
+	if m.cursor != 1 {
+		t.Fatalf("cursor = %d, want 1 (advanced off header)", m.cursor)
+	}
+	view := m.View()
+	if strings.Contains(view, "Editor") || strings.Contains(view, "minimap") {
+		t.Fatalf("View() leaked GUI-only content:\n%s", view)
+	}
+	if !strings.Contains(view, "Screen layout") {
+		t.Fatalf("View() missing TUI setting:\n%s", view)
+	}
+}
+
+func TestMoveCursorTerminatesOnAllHeaderList(t *testing.T) {
+	t.Parallel()
+	deps := &fakeSettingsDeps{
+		entries: []SettingEntry{
+			{Label: "Editor", Kind: KindHeader},
+			{Key: "editor.minimap", Label: "Code minimap (desktop)", Kind: KindEnum, Surface: config.SurfaceGUI},
+		},
+	}
+	m, _ := New(context.Background(), deps)
+	if len(m.entries) != 0 || m.cursor != 0 {
+		t.Fatalf("len=%d cursor=%d, want 0/0", len(m.entries), m.cursor)
+	}
+	m.entries = []SettingEntry{
+		{Label: "Header A", Kind: KindHeader},
+		{Label: "Header B", Kind: KindHeader},
+	}
+	m.moveCursor(1)
+	m.moveCursor(-1)
+	m.clampCursor()
+}

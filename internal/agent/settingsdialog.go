@@ -94,6 +94,7 @@ func listSettings(docs *config.Documents, scope config.SettingScope) []settingsd
 			Choices:      desc.Choices,
 			ReadOnly:     desc.ReadOnly,
 			GlobalOnly:   desc.GlobalOnly,
+			Surface:      desc.Surface,
 		}
 		if desc.Kind == settingsdialog.KindHeader || desc.Kind == settingsdialog.KindSecret {
 			entries = append(entries, entry)

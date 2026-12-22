@@ -43,6 +43,7 @@ type Recorder struct {
 	personaPreset string
 	temporary     bool
 	sideQuestion  bool
+	isolated      bool
 	writtenIDs    []string // record IDs created or marked temporary by this recorder
 	tempIDs       []string // subset of writtenIDs still expected to be temporary on close
 	disabled      bool     // set on ENOSPC or init failure
@@ -57,6 +58,7 @@ type RecorderConfig struct {
 	PersonaPreset       string
 	Temporary           bool
 	SideQuestion        bool
+	Isolated            bool
 	BranchedFromPreview string
 	BranchedDuringTurn  bool
 }
@@ -73,6 +75,7 @@ func NewRecorderWithConfig(chatsDir, sessionID, projectHash, kind string, cfg Re
 		personaPreset: cfg.PersonaPreset,
 		temporary:     cfg.Temporary,
 		sideQuestion:  cfg.SideQuestion,
+		isolated:      cfg.Isolated,
 	}
 	if sessionID != "" {
 		r.writtenIDs = []string{sessionID}
@@ -118,6 +121,7 @@ func NewRecorderWithConfig(chatsDir, sessionID, projectHash, kind string, cfg Re
 		PersonaPreset:       cfg.PersonaPreset,
 		Temporary:           tempPtr,
 		SideQuestion:        sideQuestionPtr,
+		Isolated:            cfg.Isolated,
 		BranchedFromPreview: cfg.BranchedFromPreview,
 		BranchedDuringTurn:  cfg.BranchedDuringTurn,
 	}
@@ -354,6 +358,7 @@ func (r *Recorder) AttachToFile(path, sessionID, summary string) error {
 	r.summary = summary
 	r.temporary = false
 	r.sideQuestion = false
+	r.isolated = false
 	r.disabled = false
 	return nil
 }
@@ -390,6 +395,7 @@ func (r *Recorder) rotateLocked(newSessionID, filename string) {
 		AgentVersion:  r.agentVersion,
 		PersonaPreset: r.personaPreset,
 		Temporary:     tempPtr,
+		Isolated:      r.isolated,
 	}
 	if err := r.appendLineLocked(meta); err != nil {
 		slog.Warn("session: cannot write metadata after rotate, recording disabled", "err", err)

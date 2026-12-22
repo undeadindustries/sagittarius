@@ -103,6 +103,7 @@ type ProjectRef struct {
 	Slug      string `json:"slug,omitempty"`
 	Sessions  int    `json:"sessions"`
 	RunAsUser string `json:"runAsUser,omitempty"`
+	General   bool   `json:"general,omitempty"`
 }
 
 // ProjectListResult is the reply to project/list.
@@ -198,6 +199,7 @@ type SessionSummary struct {
 	BranchedFromPreview string `json:"branchedFromPreview,omitempty"`
 	BranchedDuringTurn  bool   `json:"branchedDuringTurn,omitempty"`
 	RunAsUser           string `json:"runAsUser,omitempty"`
+	General             bool   `json:"general,omitempty"`
 }
 
 // CheckpointSummary describes a saved /chat checkpoint in session/list.
@@ -233,6 +235,7 @@ type SessionNewParams struct {
 	Yolo      bool   `json:"yolo,omitempty"`
 	ReadOnly  bool   `json:"readOnly,omitempty"`
 	Temporary bool   `json:"temporary,omitempty"`
+	General   bool   `json:"general,omitempty"`
 }
 
 // SessionResumeParams opens or attaches to a prior session in Root.
@@ -383,6 +386,7 @@ type SessionHandle struct {
 	BranchedFromPreview string `json:"branchedFromPreview,omitempty"`
 	BranchedDuringTurn  bool   `json:"branchedDuringTurn,omitempty"`
 	RunAsUser           string `json:"runAsUser,omitempty"`
+	General             bool   `json:"general,omitempty"`
 }
 
 // SessionAttachParams subscribes the connection to a live session's event
@@ -674,6 +678,7 @@ type SettingSchemaRow struct {
 	Kind         string   `json:"kind"`
 	Choices      []string `json:"choices,omitempty"`
 	ReadOnly     bool     `json:"readOnly,omitempty"`
+	Surface      string   `json:"surface,omitempty"`
 }
 
 // SettingsSchemaResult is the reply to settings/schema.
@@ -703,6 +708,7 @@ type SettingValueRow struct {
 	Choices      []string `json:"choices,omitempty"`
 	ReadOnly     bool     `json:"readOnly,omitempty"`
 	GlobalOnly   bool     `json:"globalOnly,omitempty"`
+	Surface      string   `json:"surface,omitempty"`
 	StatusText   string   `json:"statusText,omitempty"`
 }
 
