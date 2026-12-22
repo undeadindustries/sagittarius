@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/undeadindustries/sagittarius/internal/modes"
@@ -284,4 +285,98 @@ func TestProjectChecksRuffFormatIsAdvisory(t *testing.T) {
 	if lintEntry == nil || lintEntry["ok"] != false || lintEntry["advisory"] != nil {
 		t.Fatalf("lint entry = %#v, want ok=false without advisory=true", lintEntry)
 	}
+}
+
+func TestProjectChecksScopedUnderWriteLease(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses #!/bin/sh check scripts")
+	}
+
+	t.Run("python skips mypy and defaults omitted paths to leased files", func(t *testing.T) {
+		root := t.TempDir()
+		if err := os.WriteFile(filepath.Join(root, "pyproject.toml"), []byte("[project]\nname = \"x\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "leased.py"), []byte("x = 1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "sibling.py"), []byte("bad = (\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		bin := t.TempDir()
+		argsLog := filepath.Join(t.TempDir(), "ruff.args")
+		ruffScript := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"" + argsLog + "\"\ncase \"$*\" in *sibling.py*) exit 1;; esac\nexit 0\n"
+		if err := os.WriteFile(filepath.Join(bin, "ruff"), []byte(ruffScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		// mypy must never be invoked inside a leased subagent.
+		mypyScript := "#!/bin/sh\necho 'sibling.py:1: error: broken' >&2\nexit 1\n"
+		if err := os.WriteFile(filepath.Join(bin, "mypy"), []byte(mypyScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", bin)
+
+		ws, err := NewWorkspace(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lease, err := ParseWriteLease([]string{"leased.py"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := WithContextWriteLease(t.Context(), &lease)
+		tool := newProjectChecksTool(ws, false)
+		res, err := tool.Execute(ctx, map[string]any{})
+		if err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		if res["all_ok"] != true {
+			t.Fatalf("all_ok = %v, want true (%#v)", res["all_ok"], res["checks"])
+		}
+		mypyEntry := checkEntry(t, res, "typecheck")
+		if mypyEntry == nil || mypyEntry["ok"] != true || mypyEntry["advisory"] != true || mypyEntry["skipped"] == nil {
+			t.Fatalf("typecheck (mypy) entry = %#v, want ok=true advisory=true skipped", mypyEntry)
+		}
+		logged, err := os.ReadFile(argsLog)
+		if err != nil {
+			t.Fatalf("read ruff args: %v", err)
+		}
+		if !strings.Contains(string(logged), "leased.py") || strings.Contains(string(logged), "sibling.py") {
+			t.Fatalf("ruff args = %q, want only leased.py", string(logged))
+		}
+	})
+
+	t.Run("go skips non-FileScoped vet/lint/build/test under lease", func(t *testing.T) {
+		root := t.TempDir()
+		if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte("module example.com/test\n\ngo 1.27\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "leased.go"), []byte("package test\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		ws, err := NewWorkspace(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lease, err := ParseWriteLease([]string{"leased.go"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := WithContextWriteLease(t.Context(), &lease)
+		tool := newProjectChecksTool(ws, false)
+		res, err := tool.Execute(ctx, map[string]any{})
+		if err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		if res["all_ok"] != true {
+			t.Fatalf("all_ok = %v, want true (%#v)", res["all_ok"], res["checks"])
+		}
+		for _, name := range []string{"vet", "lint", "build", "test"} {
+			entry := checkEntry(t, res, name)
+			if entry == nil || entry["ok"] != true || entry["advisory"] != true || entry["skipped"] == nil {
+				t.Fatalf("%s entry = %#v, want ok=true advisory=true skipped", name, entry)
+			}
+		}
+	})
 }

@@ -38,6 +38,10 @@ type Check struct {
 	// check list (`ok: false`, `advisory: true`) without flipping `all_ok` to
 	// false on read-only verification runs.
 	Advisory bool
+	// CrossFile is true when a file-scoped check still resolves cross-file
+	// imports into sibling files (for example mypy). Skipped inside write-leased
+	// coding subagents so unleased sibling edits cannot fail a worker's checks.
+	CrossFile bool
 }
 
 // Plan is the ordered set of checks for a detected stack. Stack is empty when
@@ -218,7 +222,7 @@ func pythonPlan(fix bool) Plan {
 		Checks: []Check{
 			lint,
 			format,
-			{Name: "typecheck", Command: "mypy", Args: []string{"."}, FileScoped: true, Extensions: pythonExtensions},
+			{Name: "typecheck", Command: "mypy", Args: []string{"."}, FileScoped: true, Extensions: pythonExtensions, CrossFile: true},
 		},
 	}
 }

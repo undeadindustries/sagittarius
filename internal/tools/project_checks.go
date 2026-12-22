@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -78,6 +79,11 @@ func (t *projectChecksTool) Execute(ctx context.Context, args map[string]any) (m
 		return nil, err
 	}
 
+	lease, leased := ContextWriteLease(ctx)
+	if leased {
+		paths = t.filterLeasedPaths(paths, lease)
+	}
+
 	host := t.ws.Host()
 	plan := checks.DetectWithStat(t.ws.Root(), fix, host.Stat)
 	if plan.Stack == "" {
@@ -129,7 +135,26 @@ func (t *projectChecksTool) Execute(ctx context.Context, args map[string]any) (m
 	allOK := true
 
 	for _, check := range plan.Checks {
+		if leased && (check.CrossFile || !check.FileScoped) {
+			results = append(results, map[string]any{
+				"name":     check.Name,
+				"command":  check.Command,
+				"ok":       true,
+				"advisory": true,
+				"skipped":  "cross-file/module check skipped inside write-leased subagent",
+			})
+			continue
+		}
 		targets := paths
+		if check.FileScoped && leased && len(targets) == 0 {
+			results = append(results, map[string]any{
+				"name":    check.Name,
+				"command": check.Command,
+				"ok":      true,
+				"skipped": "no existing leased paths to check",
+			})
+			continue
+		}
 		if check.FileScoped && len(paths) > 0 {
 			targets = checks.ScopePaths(check, paths, t.isDir)
 			if len(targets) == 0 {
@@ -224,4 +249,41 @@ func (t *projectChecksTool) scopePaths(args map[string]any) ([]string, error) {
 		out = append(out, s)
 	}
 	return out, nil
+}
+
+// filterLeasedPaths restricts check targets to files/directories allowed by the
+// active write lease. When paths is empty, it defaults to existing concrete
+// paths derived from lease patterns so unleased sibling files are never scanned.
+func (t *projectChecksTool) filterLeasedPaths(paths []string, lease *WriteLease) []string {
+	if lease == nil {
+		return paths
+	}
+	if len(paths) == 0 {
+		out := make([]string, 0, len(lease.Patterns))
+		for _, p := range lease.ConcretePaths() {
+			abs, err := t.ws.ResolvePath(p)
+			if err != nil {
+				continue
+			}
+			if _, err := t.ws.Host().Stat(abs); err == nil {
+				out = append(out, p)
+			}
+		}
+		return out
+	}
+	out := make([]string, 0, len(paths))
+	for _, p := range paths {
+		abs, err := t.ws.ResolvePath(p)
+		if err != nil {
+			continue
+		}
+		rel, err := filepath.Rel(t.ws.Root(), abs)
+		if err != nil {
+			continue
+		}
+		if lease.Allows(filepath.ToSlash(rel)) {
+			out = append(out, p)
+		}
+	}
+	return out
 }

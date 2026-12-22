@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"context"
 	"fmt"
 	"path"
 	"path/filepath"
@@ -82,6 +83,59 @@ func (l WriteLease) Allows(relPath string) bool {
 
 // String renders the lease for an error message or a confirmation card.
 func (l WriteLease) String() string { return strings.Join(l.Patterns, ", ") }
+
+// ConcretePaths extracts workspace-relative file or directory targets implied
+// by the lease patterns (for example "pkg/a.py" -> "pkg/a.py", "pkg/**" -> "pkg")
+// so file-scoped tools like run_project_checks default to leased paths rather
+// than scanning the entire workspace. Patterns with leading globs ("*.py") are
+// skipped because they do not identify a single directory or file target.
+func (l WriteLease) ConcretePaths() []string {
+	out := make([]string, 0, len(l.Patterns))
+	seen := make(map[string]bool, len(l.Patterns))
+	for _, pat := range l.Patterns {
+		p := pat
+		for {
+			if strings.HasSuffix(p, "/**") {
+				p = strings.TrimSuffix(p, "/**")
+				continue
+			}
+			if strings.HasSuffix(p, "/*") {
+				p = strings.TrimSuffix(p, "/*")
+				continue
+			}
+			break
+		}
+		if p == "" || strings.ContainsAny(p, "*?[") {
+			continue
+		}
+		if !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+type writeLeaseContextKey struct{}
+
+// WithContextWriteLease attaches lease to ctx so read-only tools invoked
+// through a leased Scheduler (such as run_project_checks) can scope themselves
+// to leased files and skip cross-file checks without mutating shared registries.
+func WithContextWriteLease(ctx context.Context, lease *WriteLease) context.Context {
+	if lease == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, writeLeaseContextKey{}, lease)
+}
+
+// ContextWriteLease returns the active WriteLease attached to ctx, if any.
+func ContextWriteLease(ctx context.Context) (*WriteLease, bool) {
+	if ctx == nil {
+		return nil, false
+	}
+	lease, ok := ctx.Value(writeLeaseContextKey{}).(*WriteLease)
+	return lease, ok && lease != nil
+}
 
 // LeasesOverlap reports whether any path could be matched by both leases,
 // returning the first colliding pattern pair for the error message.

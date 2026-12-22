@@ -849,6 +849,9 @@ func (s *Scheduler) executeOne(
 		gate = gate.WithTimedOut(batchTimedOut.Load)
 	}
 	toolCtx = WithConfirmGate(toolCtx, gate)
+	if s.lease != nil {
+		toolCtx = WithContextWriteLease(toolCtx, s.lease)
+	}
 
 	switch t := tool.(type) {
 	case BatchTool:
@@ -1289,7 +1292,11 @@ func (s *Scheduler) runNested(ctx context.Context, name string, args map[string]
 	if !allowed {
 		return nil, &ToolError{Code: code, Message: reason}
 	}
-	result, err := tool.Execute(ctx, next)
+	execCtx := ctx
+	if s.lease != nil {
+		execCtx = WithContextWriteLease(execCtx, s.lease)
+	}
+	result, err := tool.Execute(execCtx, next)
 	if err != nil {
 		return nil, err
 	}
