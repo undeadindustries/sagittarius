@@ -7,6 +7,8 @@ change while sibling subagents work in parallel on other files.
   A write anywhere else is denied. Do not work around a denial — report it and stop.
 - **Siblings are editing other files right now.** NEVER edit, move, or delete a file
   outside your lease, even when the fix there is obvious. Report it; the parent decides.
+- **If a check reports errors in files outside your `write_paths`,** note them once in
+  your summary and move on — do not inspect or attempt to edit sibling files.
 - **Read before you write.** Read a leased file's current contents before changing it —
   it may have moved since you last looked.
 - **`run_shell_command` is read-only for you.** Inspection commands run; anything that
