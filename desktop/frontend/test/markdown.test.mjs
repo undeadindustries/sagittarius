@@ -278,6 +278,33 @@ test("multi-line inline and display math inside paragraphs renders across line b
   assert.equal(p2.textContent, "Lost Hours = weekdays × 8h");
 });
 
+test("blockquotes and tables attach sub-part copy buttons with clean raw payloads and zero text leakage", (t) => {
+  installFakeDom(t);
+  const copied = [];
+  const onCopy = (text) => {
+    copied.push(text);
+    return true;
+  };
+
+  const bqBlock = parseMarkdownBlocks("> Hi team,\n> Please review the PR.")[0];
+  const bqEl = renderMarkdownBlock(bqBlock, onCopy);
+  const bqBtn = bqEl.childNodes.find((n) => n.tagName === "BUTTON");
+  assert.ok(bqBtn, "blockquote should include a sub-copy button");
+  assert.equal(bqBtn.getAttribute("aria-label"), "Copy quote");
+  assert.equal(bqBtn.textContent, "");
+  bqBtn.listeners.get("click")?.({ stopPropagation() {} });
+  assert.equal(copied[0], "Hi team,\nPlease review the PR.");
+
+  const tblBlock = parseMarkdownBlocks("| Name | Score |\n| --- | --- |\n| Mario | 100 |")[0];
+  const tblEl = renderMarkdownBlock(tblBlock, onCopy);
+  const tblBtn = tblEl.childNodes.find((n) => n.tagName === "BUTTON");
+  assert.ok(tblBtn, "table should include a sub-copy button");
+  assert.equal(tblBtn.getAttribute("aria-label"), "Copy table");
+  assert.equal(tblBtn.textContent, "");
+  tblBtn.listeners.get("click")?.({ stopPropagation() {} });
+  assert.equal(copied[1], "| Name | Score |\n| --- | --- |\n| Mario | 100 |");
+});
+
 test("patchMarkdownInto stays coherent with renderMarkdownInto cache updates", (t) => {
   installFakeDom(t);
   const container = new FakeElement("div");

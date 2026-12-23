@@ -94,7 +94,7 @@ import {
   stepFontSizes,
 } from "./format.ts";
 import { InputHistory } from "./history.ts";
-import { patchMarkdownInto, renderUnifiedDiff } from "./markdown.ts";
+import { createCopyButton, patchMarkdownInto, renderUnifiedDiff } from "./markdown.ts";
 import {
   filterPlanExecModels,
   pendingPlanItem,
@@ -7948,12 +7948,6 @@ export class WorkspaceController {
     );
   }
 
-  private currentAssistantText(sessionId: string, itemId: string): string {
-    const state = this.sessions.get(sessionId);
-    const found = state?.items.find((it) => it.id === itemId && it.kind === "assistant");
-    return found && found.kind === "assistant" ? found.text : "";
-  }
-
   /**
    * Reconciler fast path for rows whose outer shell and buttons must stay
    * mounted across streaming frames:
@@ -8013,9 +8007,9 @@ export class WorkspaceController {
               if (pre) setTextIfChanged(pre, item.reasoning);
             }
           }
-          const copyBtn = node.querySelector<HTMLButtonElement>(".sag-msg-copy");
-          if (copyBtn) {
-            copyBtn.hidden = !item.text;
+          const footer = node.querySelector<HTMLElement>(".sag-msg-footer");
+          if (footer) {
+            footer.hidden = true;
           }
           const mdBody = node.querySelector<HTMLElement>(".sag-msg-md-body");
           if (mdBody) {
@@ -8151,24 +8145,20 @@ export class WorkspaceController {
             patchMarkdownInto(mdBody, item.text, (code) => this.copyCodeToClipboard(code));
           }
           mdBody.hidden = !item.text;
-          const itemId = item.id;
-          const staticText = item.text;
-          const copyBtn = btn(
-            "Copy",
-            "btn btn-sm btn-link sag-msg-copy",
-            () => {
-              const copyPayload = live
-                ? this.currentAssistantText(sessionId, itemId)
-                : staticText;
-              void rpc
-                .copyText(copyPayload)
-                .then(() => this.showToast("Copied to clipboard."))
-                .catch((e) => this.showToast(formatError(e), true));
-            },
-            { title: "Copy this response as Markdown", "aria-label": "Copy response" },
-          );
-          copyBtn.hidden = !item.text;
-          children.push(copyBtn, mdBody);
+          children.push(mdBody);
+          if (!live && item.text) {
+            const staticText = item.text;
+            const copyBtn = createCopyButton({
+              className: "btn btn-sm btn-link sag-copy-btn sag-msg-copy",
+              ariaLabel: "Copy response",
+              title: "Copy this response as Markdown",
+              label: "Copy",
+              copiedLabel: "Copied",
+              onCopy: () => this.copyCodeToClipboard(staticText),
+            });
+            const footer = el("div", { className: "sag-msg-footer" }, [copyBtn]);
+            children.push(footer);
+          }
         }
         return el(
           "article",

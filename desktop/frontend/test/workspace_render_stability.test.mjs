@@ -320,6 +320,8 @@ test("renderMarkdownBlock code Copy only flashes Copied when async onCopy resolv
   installDom(t);
   globalThis.window.setTimeout = () => 1; // keep "Copied" observable without immediate reset
 
+  const btnLabel = (b) => b.findAll((n) => n.tagName === "SPAN")[0]?.textContent || b.textContent;
+
   const okNode = renderMarkdownBlock({ kind: "code", lang: "ts", code: "ok()" }, () =>
     Promise.resolve(true),
   );
@@ -327,7 +329,7 @@ test("renderMarkdownBlock code Copy only flashes Copied when async onCopy resolv
   okBtn.dispatch("click");
   await Promise.resolve();
   await Promise.resolve();
-  assert.equal(okBtn.textContent, "Copied");
+  assert.equal(btnLabel(okBtn), "Copied");
 
   const failNode = renderMarkdownBlock({ kind: "code", lang: "ts", code: "fail()" }, () =>
     Promise.resolve(false),
@@ -336,7 +338,7 @@ test("renderMarkdownBlock code Copy only flashes Copied when async onCopy resolv
   failBtn.dispatch("click");
   await Promise.resolve();
   await Promise.resolve();
-  assert.equal(failBtn.textContent, "Copy");
+  assert.equal(btnLabel(failBtn), "Copy");
 
   const rejectNode = renderMarkdownBlock({ kind: "code", lang: "ts", code: "err()" }, () =>
     Promise.reject(new Error("clipboard denied")),
@@ -345,7 +347,7 @@ test("renderMarkdownBlock code Copy only flashes Copied when async onCopy resolv
   rejectBtn.dispatch("click");
   await Promise.resolve();
   await Promise.resolve();
-  assert.equal(rejectBtn.textContent, "Copy");
+  assert.equal(btnLabel(rejectBtn), "Copy");
 });
 
 test("openAttachModal displays inline alert-danger inside dialog on validation errors", async (t) => {

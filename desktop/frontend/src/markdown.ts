@@ -1402,11 +1402,132 @@ function renderInlineInto(parent: HTMLElement, text: string): void {
   });
 }
 
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+function buildClipboardIcon(copied: boolean): Node | null {
+  if (typeof document.createElementNS !== "function") {
+    return null;
+  }
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("viewBox", "0 0 16 16");
+  svg.setAttribute("width", "14");
+  svg.setAttribute("height", "14");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "1.5");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+  svg.setAttribute("class", "sag-copy-svg");
+  if (copied) {
+    const check = document.createElementNS(SVG_NS, "path");
+    check.setAttribute("d", "M3.2 8.5 6.4 11.7 12.8 4.6");
+    svg.appendChild(check);
+    return svg;
+  }
+  const rect = document.createElementNS(SVG_NS, "rect");
+  rect.setAttribute("x", "5.5");
+  rect.setAttribute("y", "5.5");
+  rect.setAttribute("width", "8");
+  rect.setAttribute("height", "8.5");
+  rect.setAttribute("rx", "1.5");
+  const back = document.createElementNS(SVG_NS, "path");
+  back.setAttribute("d", "M3.5 10.5H3a1.5 1.5 0 0 1-1.5-1.5V3A1.5 1.5 0 0 1 3 1.5h6A1.5 1.5 0 0 1 10.5 3v.5");
+  svg.appendChild(rect);
+  svg.appendChild(back);
+  return svg;
+}
+
+/**
+ * Builds a copy button with a crisp SVG clipboard icon (flashing to a checkmark
+ * on success) and optional text label. Marked user-select: none in CSS so it
+ * never pollutes manual drag-selects or clipboard payloads.
+ */
+export function createCopyButton(opts: {
+  className: string;
+  ariaLabel: string;
+  title?: string;
+  label?: string;
+  copiedLabel?: string;
+  onCopy: () => Promise<boolean> | boolean | void;
+}): HTMLButtonElement {
+  let resetTimer: number | null = null;
+  const labelText = opts.label ?? "";
+  const copiedText = opts.copiedLabel ?? (labelText ? "Copied" : "");
+
+  const renderFace = (copied: boolean): void => {
+    clearNode(button);
+    const icon = buildClipboardIcon(copied);
+    const text = copied ? copiedText : labelText;
+    if (icon) {
+      button.appendChild(icon);
+      if (text) {
+        button.appendChild(el("span", { text }));
+      }
+    } else {
+      button.textContent = text;
+    }
+    button.classList?.toggle("is-copied", copied);
+  };
+
+  const flashCopied = (): void => {
+    renderFace(true);
+    if (resetTimer !== null && typeof window !== "undefined") {
+      window.clearTimeout(resetTimer);
+    }
+    if (typeof window !== "undefined") {
+      resetTimer = window.setTimeout(() => {
+        resetTimer = null;
+        renderFace(false);
+      }, 1400);
+    }
+  };
+
+  const button = btn(
+    "",
+    opts.className,
+    (ev) => {
+      ev?.stopPropagation?.();
+      const result = opts.onCopy();
+      if (result && typeof (result as PromiseLike<boolean>).then === "function") {
+        void Promise.resolve(result).then(
+          (ok) => {
+            if (ok !== false) {
+              flashCopied();
+            }
+          },
+          () => {
+            // Caller reports clipboard errors; do not flash copied state.
+          },
+        );
+      } else if (result !== false) {
+        flashCopied();
+      }
+    },
+    {
+      "aria-label": opts.ariaLabel,
+      title: opts.title ?? opts.ariaLabel,
+    },
+  );
+  renderFace(false);
+  return button;
+}
+
+function formatTableAsMarkdown(headers: readonly string[], rows: readonly (readonly string[])[]): string {
+  const esc = (cell: string): string => cell.replace(/\|/g, "\\|").trim();
+  const headerLine = `| ${headers.map(esc).join(" | ")} |`;
+  const sepLine = `| ${headers.map(() => "---").join(" | ")} |`;
+  const bodyLines = rows.map((row) => `| ${row.map(esc).join(" | ")} |`);
+  return [headerLine, sepLine, ...bodyLines].join("\n");
+}
+
 export interface RenderMarkdownBlockOptions {
   /** Invoked for each rendered list item so document viewers can anchor per-item controls. */
   decorateListItem?: (li: HTMLLIElement, itemIndex: number, itemText: string) => void;
   /** Level offset applied to Markdown headings (defaults to 2 so transcript headings stay h3..h6). */
   headingLevelOffset?: number;
+  /** Internal flag to avoid stacking duplicate copy icons on nested blockquotes. */
+  inBlockquote?: boolean;
 }
 
 /**
@@ -1421,39 +1542,14 @@ export function renderMarkdownBlock(
 ): HTMLElement {
   switch (block.kind) {
     case "code": {
-      let resetTimer: number | null = null;
-      const flashCopied = (): void => {
-        copyButton.textContent = "Copied";
-        if (resetTimer !== null) {
-          window.clearTimeout(resetTimer);
-        }
-        resetTimer = window.setTimeout(() => {
-          resetTimer = null;
-          copyButton.textContent = "Copy";
-        }, 1400);
-      };
-      const copyButton = btn(
-        "Copy",
-        "btn btn-sm btn-outline-secondary py-0 px-2",
-        () => {
-          const result = onCopy(block.code);
-          if (result && typeof (result as PromiseLike<boolean>).then === "function") {
-            void Promise.resolve(result).then(
-              (ok) => {
-                if (ok !== false) {
-                  flashCopied();
-                }
-              },
-              () => {
-                // Caller reports clipboard errors; do not flash "Copied".
-              },
-            );
-          } else {
-            flashCopied();
-          }
-        },
-        { "aria-label": "Copy code block" },
-      );
+      const copyButton = createCopyButton({
+        className: "btn btn-sm btn-outline-secondary py-0 px-2 sag-copy-btn sag-code-copy-btn",
+        ariaLabel: "Copy code block",
+        title: "Copy code block",
+        label: "Copy",
+        copiedLabel: "Copied",
+        onCopy: () => onCopy(block.code),
+      });
       const header = el(
         "div",
         {
@@ -1487,17 +1583,30 @@ export function renderMarkdownBlock(
       const bq = el("blockquote", {
         className: "sag-blockquote ps-3 my-2 text-body-secondary",
       });
-      const nestedOpts =
-        opts?.headingLevelOffset !== undefined
+      const rawQuote = block.lines.join("\n");
+      const nestedOpts: RenderMarkdownBlockOptions = {
+        ...(opts?.headingLevelOffset !== undefined
           ? { headingLevelOffset: opts.headingLevelOffset }
-          : undefined;
-      const innerBlocks = parseMarkdownBlocks(block.lines.join("\n"));
+          : {}),
+        inBlockquote: true,
+      };
+      const innerBlocks = parseMarkdownBlocks(rawQuote);
       if (innerBlocks.length === 0) {
-        renderInlineInto(bq, block.lines.join("\n"));
+        renderInlineInto(bq, rawQuote);
       } else {
         for (const child of innerBlocks) {
           bq.appendChild(renderMarkdownBlock(child, onCopy, nestedOpts));
         }
+      }
+      if (!opts?.inBlockquote && rawQuote.trim() !== "") {
+        bq.appendChild(
+          createCopyButton({
+            className: "btn btn-sm btn-link sag-copy-btn sag-sub-copy-btn",
+            ariaLabel: "Copy quote",
+            title: "Copy quoted text",
+            onCopy: () => onCopy(rawQuote),
+          }),
+        );
       }
       return bq;
     }
@@ -1551,7 +1660,14 @@ export function renderMarkdownBlock(
         { className: "table table-sm table-bordered my-2 align-middle" },
         [el("thead", undefined, [theadRow]), tbody],
       );
-      return el("div", { className: "table-responsive" }, [table]);
+      const mdTable = formatTableAsMarkdown(block.headers, block.rows);
+      const copyTableBtn = createCopyButton({
+        className: "btn btn-sm btn-link sag-copy-btn sag-sub-copy-btn",
+        ariaLabel: "Copy table",
+        title: "Copy table as Markdown",
+        onCopy: () => onCopy(mdTable),
+      });
+      return el("div", { className: "table-responsive sag-table-wrap" }, [table, copyTableBtn]);
     }
     case "paragraph": {
       const p = el("p", { className: "mb-2" });

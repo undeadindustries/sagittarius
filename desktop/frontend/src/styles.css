@@ -1034,7 +1034,13 @@ body {
 }
 
 .sag-blockquote {
+  position: relative;
   border-left: 3px solid var(--sag-border);
+  padding-right: 2rem;
+}
+
+.sag-table-wrap {
+  position: relative;
 }
 
 .sag-diff-view {
@@ -2095,24 +2101,74 @@ dialog.sag-dialog.sag-dialog-wide .sag-dialog-body {
   outline-offset: 1px;
 }
 
-/* Copy button on assistant messages: hidden until hover or keyboard focus. */
+/* Copy buttons on completed assistant responses and copyable sub-blocks. */
 .sag-msg-assistant {
   position: relative;
 }
+.sag-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.sag-copy-btn.is-copied {
+  color: var(--bs-success-text-emphasis, #69db7c);
+}
+.sag-copy-svg {
+  flex: 0 0 auto;
+}
+.sag-msg-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.35rem;
+  margin-top: 0.35rem;
+  padding-top: 0.2rem;
+}
 .sag-msg-copy {
-  position: absolute;
-  top: 0.35rem;
-  right: 0.5rem;
-  padding: 0 0.35rem;
-  font-size: 0.75rem;
+  padding: 0.1rem 0.4rem;
+  font-size: 0.76rem;
   color: var(--bs-secondary-color);
   text-decoration: none;
-  opacity: 0;
-  transition: opacity 120ms ease-in-out;
+  opacity: 0.65;
+  border-radius: 0.3rem;
+  transition: opacity 120ms ease-in-out, color 120ms ease-in-out, background-color 120ms ease-in-out;
 }
-.sag-msg-assistant:hover > .sag-msg-copy,
-.sag-msg-copy:focus-visible {
+.sag-msg-assistant:hover .sag-msg-copy,
+.sag-msg-copy:hover,
+.sag-msg-copy:focus-visible,
+.sag-msg-copy.is-copied {
   opacity: 1;
+}
+.sag-msg-copy:hover,
+.sag-msg-copy:focus-visible {
+  color: var(--bs-body-color);
+  background-color: rgba(255, 255, 255, 0.06);
+}
+.sag-sub-copy-btn {
+  position: absolute;
+  top: 0.3rem;
+  right: 0.35rem;
+  padding: 0.2rem 0.3rem;
+  color: var(--bs-secondary-color);
+  background-color: color-mix(in srgb, var(--sag-bg-surface) 88%, transparent);
+  border: 1px solid var(--sag-border);
+  border-radius: 0.3rem;
+  text-decoration: none;
+  opacity: 0;
+  transition: opacity 120ms ease-in-out, color 120ms ease-in-out;
+  z-index: 2;
+}
+.sag-blockquote:hover > .sag-sub-copy-btn,
+.sag-table-wrap:hover > .sag-sub-copy-btn,
+.sag-sub-copy-btn:focus-visible,
+.sag-sub-copy-btn.is-copied {
+  opacity: 1;
+}
+.sag-sub-copy-btn:hover,
+.sag-sub-copy-btn:focus-visible {
+  color: var(--bs-body-color);
 }
 
 /* Confirm dialog (WKWebView ignores window.confirm). */
