@@ -151,6 +151,37 @@ func TestSwitchSessionClearsDepartingStandingState(t *testing.T) {
 	}
 }
 
+// TestSwitchSessionRestoresAndIsolatesYolo verifies that per-chat YOLO state
+// follows the target session on /chat resume and never leaks into a non-YOLO
+// chat.
+func TestSwitchSessionRestoresAndIsolatesYolo(t *testing.T) {
+	t.Parallel()
+	f := newSwitchFixture(t, t.TempDir())
+
+	yoloTarget := session.NewRecorder(f.chatsDir, "yolo-session", "hash", "main")
+	yoloTarget.RecordUserMessage("yolo prompt")
+	if err := yoloTarget.SetYolo(true); err != nil {
+		t.Fatalf("SetYolo(true): %v", err)
+	}
+
+	plainTarget := session.NewRecorder(f.chatsDir, "plain-session", "hash", "main")
+	plainTarget.RecordUserMessage("plain prompt")
+
+	if err := f.runner.SwitchSession(f.targetSelection(t, "yolo-session")); err != nil {
+		t.Fatalf("SwitchSession(yolo): %v", err)
+	}
+	if got := f.runner.ApprovalMode(); got != ApprovalYolo {
+		t.Fatalf("ApprovalMode after switch to yolo session = %s, want %s", got, ApprovalYolo)
+	}
+
+	if err := f.runner.SwitchSession(f.targetSelection(t, "plain-session")); err != nil {
+		t.Fatalf("SwitchSession(plain): %v", err)
+	}
+	if got := f.runner.ApprovalMode(); got != ApprovalDefault {
+		t.Fatalf("ApprovalMode after switch to plain session = %s, want %s", got, ApprovalDefault)
+	}
+}
+
 // TestSwitchSessionMovesLivenessLock: the target becomes live and the departing
 // session is released and marked clean, so a later launch sees it as abandoned
 // rather than as a crash.

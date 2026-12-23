@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"slices"
 	"strings"
@@ -994,10 +995,9 @@ func (r *Runner) ApprovalMode() ApprovalMode {
 }
 
 // ToggleYolo switches this session between yolo and the approval mode it
-// started with (or default, if it started in yolo), then rebuilds the
-// scheduler so the next tool call sees the new policy. Session grants
-// survive the rebuild. Nothing is persisted: yolo from a key press must not
-// outlive the session.
+// started with (or default, if it started in yolo), persists the per-chat yolo
+// flag to the session JSONL, and rebuilds the scheduler so the next tool call
+// sees the new policy. Session grants survive the rebuild.
 func (r *Runner) ToggleYolo() (mode ApprovalMode, yolo bool) {
 	r.approvalMu.Lock()
 	if r.approval == ApprovalYolo {
@@ -1010,6 +1010,11 @@ func (r *Runner) ToggleYolo() (mode ApprovalMode, yolo bool) {
 	}
 	mode = r.approval
 	r.approvalMu.Unlock()
+	if r.sessionRecorder != nil {
+		if err := r.sessionRecorder.SetYolo(mode == ApprovalYolo); err != nil {
+			slog.Warn("session: failed to persist yolo state", "err", err)
+		}
+	}
 	r.attachInteractionModeGate()
 	return mode, mode == ApprovalYolo
 }

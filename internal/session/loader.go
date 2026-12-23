@@ -78,6 +78,7 @@ func loadSessionWithLimit(filePath string, maxLineBytes int) (*ConversationRecor
 		Grill:               meta.Grill,
 		Constraints:         derefConstraints(meta.Constraints),
 		ReadOnly:            meta.ReadOnly,
+		Yolo:                meta.Yolo,
 		Scratchpad:          derefString(meta.Scratchpad),
 		Archived:            derefBool(meta.Archived),
 		Temporary:           derefBool(meta.Temporary),
@@ -1023,6 +1024,9 @@ func applyMetaUpdate(dst, src *MetadataRecord) {
 	}
 	if src.ReadOnly != nil {
 		dst.ReadOnly = src.ReadOnly
+	}
+	if src.Yolo != nil {
+		dst.Yolo = src.Yolo
 	}
 	if src.Scratchpad != nil {
 		dst.Scratchpad = src.Scratchpad

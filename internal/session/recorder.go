@@ -716,6 +716,22 @@ func (r *Recorder) SetReadOnly(enabled bool) error {
 	return r.appendLineLocked(set)
 }
 
+// SetYolo records a change to the per-chat YOLO approval mode so it survives
+// daemon restarts, disconnects, and session resumes.
+func (r *Recorder) SetYolo(enabled bool) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.disabled {
+		return nil
+	}
+	set := SetRecord{
+		Set: &MetadataRecord{
+			Yolo: &enabled,
+		},
+	}
+	return r.appendLineLocked(set)
+}
+
 // SetTemporary records whether the current session is temporary (/chat temp and
 // /chat keep) and updates the in-memory flag so future rotations and child
 // recorders follow it. Returns ErrRecordingDisabled if recording is disabled so

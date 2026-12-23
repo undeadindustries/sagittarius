@@ -550,6 +550,7 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 	var initialGrill *grill.Snapshot
 	var initialConstraints []string
 	var initialReadOnly *bool
+	var initialYolo *bool
 	var initialScratchpad string
 	var initialSideQuestion bool
 	var parentSessionID string
@@ -583,6 +584,7 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 		initialGrill = result.Record.Grill
 		initialConstraints = result.Record.Constraints
 		initialReadOnly = result.Record.ReadOnly
+		initialYolo = result.Record.Yolo
 		initialScratchpad = result.Record.Scratchpad
 		initialSideQuestion = result.Record.SideQuestion || opts.SideQuestion
 		parentSessionID = strings.TrimSpace(result.Record.ParentSessionID)
@@ -697,6 +699,16 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 	}
 	hooksReg.LoadConfig(globalHooks, projectHooks)
 
+	approvalMode := opts.ApprovalMode
+	if (approvalMode == "" || approvalMode == agent.ApprovalDefault) && initialYolo != nil && *initialYolo {
+		approvalMode = agent.ApprovalYolo
+	}
+	if sessRecorder != nil && resumedRecord == nil && approvalMode == agent.ApprovalYolo {
+		if err := sessRecorder.SetYolo(true); err != nil {
+			slog.Warn("session: failed to record initial yolo state", "err", err)
+		}
+	}
+
 	runnerInteractive := opts.Interactive && !opts.AutoDenyConfirmations
 	runnerCfg := agent.RunnerConfig{
 		Runtime:               runtime,
@@ -706,7 +718,7 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 		ProjectDirName:        projectDir,
 		Host:                  host,
 		Interactive:           runnerInteractive,
-		ApprovalMode:          opts.ApprovalMode,
+		ApprovalMode:          approvalMode,
 		SessionRecorder:       sessRecorder,
 		InitialHistory:        initialHistory,
 		InitialSessionGrants:  initialGrants,

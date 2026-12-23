@@ -214,6 +214,18 @@ func (r *Runner) restoreStandingState(rec *session.ConversationRecord) {
 	r.modelMu.Lock()
 	r.readOnlyPosture = posture
 	r.modelMu.Unlock()
+
+	r.approvalMu.Lock()
+	if rec.Yolo != nil && *rec.Yolo {
+		r.approval = ApprovalYolo
+	} else {
+		r.approval = r.initialApproval
+		if r.approval == ApprovalYolo {
+			r.approval = ApprovalDefault
+		}
+	}
+	r.approvalMu.Unlock()
+	r.attachInteractionModeGate()
 }
 
 // readOnlyForRecord returns the read-only posture a resumed session should run

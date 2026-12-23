@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/undeadindustries/sagittarius/internal/config"
+	"github.com/undeadindustries/sagittarius/internal/session"
 	"github.com/undeadindustries/sagittarius/internal/slash"
 )
 
@@ -281,5 +282,45 @@ func TestRunnerToggleYoloConcurrentReads(t *testing.T) {
 	wg.Wait()
 	if got := r.ApprovalMode(); got != ApprovalDefault {
 		t.Fatalf("after an even number of toggles ApprovalMode = %s, want default", got)
+	}
+}
+
+func TestRunnerToggleYoloPersistsToSession(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	rec := session.NewRecorder(dir, "toggle-yolo-persist", session.ProjectHash(dir), "main")
+	rec.RecordUserMessage("hello")
+
+	r, err := NewRunner(RunnerConfig{
+		Generator:       &fakeGenerator{},
+		Model:           "test-model",
+		WorkDir:         dir,
+		ApprovalMode:    ApprovalDefault,
+		SessionRecorder: rec,
+	})
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+
+	if _, yolo := r.ToggleYolo(); !yolo {
+		t.Fatal("first ToggleYolo = false, want true")
+	}
+	loaded, err := session.LoadSession(rec.FilePath())
+	if err != nil {
+		t.Fatalf("LoadSession after enable: %v", err)
+	}
+	if loaded.Yolo == nil || !*loaded.Yolo {
+		t.Fatalf("persisted Yolo after enable = %v, want true", loaded.Yolo)
+	}
+
+	if _, yolo := r.ToggleYolo(); yolo {
+		t.Fatal("second ToggleYolo = true, want false")
+	}
+	loaded, err = session.LoadSession(rec.FilePath())
+	if err != nil {
+		t.Fatalf("LoadSession after disable: %v", err)
+	}
+	if loaded.Yolo == nil || *loaded.Yolo {
+		t.Fatalf("persisted Yolo after disable = %v, want false", loaded.Yolo)
 	}
 }
