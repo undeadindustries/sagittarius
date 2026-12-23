@@ -89,13 +89,13 @@ func (h *appHooks) PauseGoal(note string) error {
 	})
 }
 
-func (h *appHooks) ResumeGoal(note string) error {
+func (h *appHooks) ResumeGoal(note string) (string, error) {
 	if h.app == nil || h.app.runner == nil {
-		return fmt.Errorf("runner not available")
+		return "", fmt.Errorf("runner not available")
 	}
 	stepTurns := h.configuredGoalMaxTurns()
 	baseline := h.app.runner.TotalSessionTokens()
-	return h.app.runner.UpdateGoal(func(g *goal.Goal) error {
+	if err := h.app.runner.UpdateGoal(func(g *goal.Goal) error {
 		if g.Status == goal.StatusComplete {
 			return fmt.Errorf("goal already complete")
 		}
@@ -111,7 +111,23 @@ func (h *appHooks) ResumeGoal(note string) error {
 			g.Status = goal.StatusActive
 		}
 		return nil
-	})
+	}); err != nil {
+		return "", err
+	}
+
+	resumed := h.app.runner.Goal()
+	if resumed == nil {
+		return "", fmt.Errorf("no goal to resume")
+	}
+	if resumed.Status == goal.StatusInterviewing {
+		prompt := fmt.Sprintf("Continue the discovery interview from where it paused for the autonomous goal: %s", resumed.Objective)
+		if trimmed := strings.TrimSpace(note); trimmed != "" {
+			prompt += "\nUser note: " + trimmed
+		}
+		return prompt, nil
+	}
+	specDrifted := h.app.runner.checkGoalSpecDrift(resumed)
+	return BuildGoalResumePrompt(resumed, note, specDrifted), nil
 }
 
 func (h *appHooks) CompleteGoal(note string) error {

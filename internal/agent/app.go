@@ -419,8 +419,8 @@ func (a *App) ComposerStatus() ui.ComposerStatus {
 	cs := ui.ComposerStatus{}
 	if a.runner != nil {
 		cs.ApprovalMode = string(a.runner.ApprovalMode())
-		if g := a.runner.Goal(); g != nil {
-			cs.GoalActive = g.Status != goal.StatusComplete
+		if g := a.runner.Goal(); g != nil && g.Status != goal.StatusComplete {
+			cs.GoalActive = true
 			cs.GoalSpecPath = g.SpecPath
 			switch {
 			case g.Status == goal.StatusInterviewing:

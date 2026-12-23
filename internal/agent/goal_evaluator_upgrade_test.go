@@ -256,8 +256,12 @@ func TestPauseResumePreservesInterviewPendingAndTokenBudgetStopsLoop(t *testing.
 	if err := hooks.PauseGoal("lunch break"); err != nil {
 		t.Fatalf("PauseGoal: %v", err)
 	}
-	if err := hooks.ResumeGoal("back"); err != nil {
+	resumePrompt, err := hooks.ResumeGoal("back")
+	if err != nil {
 		t.Fatalf("ResumeGoal: %v", err)
+	}
+	if !strings.Contains(resumePrompt, "Continue the discovery interview") || !strings.Contains(resumePrompt, "back") {
+		t.Fatalf("unexpected interview resume prompt: %q", resumePrompt)
 	}
 	if g := runner.Goal(); g == nil || g.Status != goal.StatusInterviewing || !g.InterviewPending {
 		t.Fatalf("expected ResumeGoal to restore StatusInterviewing while InterviewPending, got %+v", g)
@@ -341,5 +345,108 @@ func TestOuterLoopResetsWroteInTurnAcrossGoalTurns(t *testing.T) {
 	}
 	if g.TurnCount != 1+maxGoalStallTurns {
 		t.Fatalf("TurnCount = %d, want %d", g.TurnCount, 1+maxGoalStallTurns)
+	}
+}
+
+type failingGenerator struct {
+	err error
+}
+
+func (f *failingGenerator) GenerateContentStream(context.Context, *provider.GenerateRequest) (<-chan provider.StreamResponse, error) {
+	return nil, f.err
+}
+
+func TestGoalEvaluatorTimeoutPausesWithActionableOptions(t *testing.T) {
+	t.Parallel()
+	runner, err := NewRunner(RunnerConfig{
+		Generator: &failingGenerator{err: context.DeadlineExceeded},
+		Model:     "test-model",
+		WorkDir:   t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+	defer func() { _ = runner.Close() }()
+
+	runner.SetGoal(&goal.Goal{
+		Objective: "Finish Phase 1",
+		Status:    goal.StatusActive,
+		MaxTurns:  10,
+	})
+
+	out := make(chan ui.StreamEvent, 16)
+	cont := runner.evaluateGoalTurn(context.Background(), out, "all done", true)
+	close(out)
+	if cont {
+		t.Fatal("expected evaluateGoalTurn to stop on DeadlineExceeded")
+	}
+
+	g := runner.Goal()
+	if g == nil || g.Status != goal.StatusPaused {
+		t.Fatalf("expected goal to auto-pause on evaluator timeout, got %+v", g)
+	}
+
+	var errText string
+	for ev := range out {
+		if ev.Type == ui.StreamError && ev.Err != nil {
+			errText = ev.Err.Error()
+		}
+	}
+	for _, want := range []string{"/goal resume", "/goal done", "/goal clear", "sagittarius.goal.evaluatorTimeout"} {
+		if !strings.Contains(errText, want) {
+			t.Errorf("error message %q missing %q", errText, want)
+		}
+	}
+
+	// Verify /goal resume produces a continuation prompt instructing not to redo completed work.
+	app := &App{runner: runner}
+	hooks := &appHooks{app: app}
+	prompt, resumeErr := hooks.ResumeGoal("")
+	if resumeErr != nil {
+		t.Fatalf("ResumeGoal: %v", resumeErr)
+	}
+	if !strings.Contains(prompt, "do not redo finished work") {
+		t.Errorf("resume prompt missing anti-redo guidance:\n%s", prompt)
+	}
+}
+
+func TestGoalOneAndDoneHidesCompletedBadgeAndAutoPausesOnStreamError(t *testing.T) {
+	t.Parallel()
+	runner, err := NewRunner(RunnerConfig{
+		Generator: &failingGenerator{err: context.Canceled},
+		Model:     "test-model",
+		WorkDir:   t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+	defer func() { _ = runner.Close() }()
+
+	app := &App{runner: runner}
+	runner.SetGoal(&goal.Goal{
+		Objective: "Build castle",
+		Status:    goal.StatusActive,
+		MaxTurns:  5,
+	})
+
+	// Interrupted RunTurn auto-pauses the goal so normal chat isn't hijacked.
+	_ = runner.RunHeadless(context.Background(), "start", nil)
+	if g := runner.Goal(); g == nil || g.Status != goal.StatusPaused {
+		t.Fatalf("expected interrupted turn to auto-pause active goal, got %+v", g)
+	}
+	if got := app.ComposerStatus().GoalStatusText; !strings.Contains(got, "paused") {
+		t.Fatalf("ComposerStatus().GoalStatusText = %q, want paused badge", got)
+	}
+
+	// Once complete, the badge disappears (one-and-done).
+	runner.SetGoal(&goal.Goal{
+		Objective: "Build castle",
+		Status:    goal.StatusComplete,
+		TurnCount: 2,
+		MaxTurns:  5,
+	})
+	cs := app.ComposerStatus()
+	if cs.GoalActive || cs.GoalStatusText != "" {
+		t.Fatalf("expected completed goal badge to hide, got GoalActive=%v GoalStatusText=%q", cs.GoalActive, cs.GoalStatusText)
 	}
 }

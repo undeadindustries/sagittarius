@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/undeadindustries/sagittarius/internal/goal"
 	"github.com/undeadindustries/sagittarius/internal/provider"
+	"github.com/undeadindustries/sagittarius/internal/session"
 	"github.com/undeadindustries/sagittarius/internal/tools"
 	"github.com/undeadindustries/sagittarius/internal/ui"
 )
@@ -73,12 +75,9 @@ func (r *Runner) evaluateGoalTurn(ctx context.Context, out chan<- ui.StreamEvent
 
 	settings := r.settingsSnapshot()
 	timeoutSecs := goal.DefaultEvaluatorTimeoutSeconds
-	if settings != nil && settings.Sagittarius != nil && settings.Sagittarius.Goal != nil && settings.Sagittarius.Goal.EvaluatorTimeout != nil {
+	if settings != nil && settings.Sagittarius != nil && settings.Sagittarius.Goal != nil && settings.Sagittarius.Goal.EvaluatorTimeout != nil && *settings.Sagittarius.Goal.EvaluatorTimeout > 0 {
 		timeoutSecs = *settings.Sagittarius.Goal.EvaluatorTimeout
 	}
-
-	evalCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSecs)*time.Second)
-	defer cancel()
 
 	if !r.hasDedicatedEvaluator() {
 		r.evaluatorSelfJudgeWarned.Do(func() {
@@ -91,17 +90,27 @@ func (r *Runner) evaluateGoalTurn(ctx context.Context, out chan<- ui.StreamEvent
 		r.recordGoalCapStop(early, limitStatus)
 		r.syncContextGauge()
 		emitGoalStream(ctx, out, ui.StreamEvent{Type: ui.StreamStatusSync})
-		emitGoalStream(ctx, out, ui.StreamEvent{Type: ui.StreamInfo, Text: fmt.Sprintf("Goal paused/blocked: %s", early.Reason)})
+		emitGoalStream(ctx, out, ui.StreamEvent{Type: ui.StreamInfo, Text: fmt.Sprintf("Goal paused/blocked: %s (run '/goal resume' to continue or '/goal clear' to dismiss)", early.Reason)})
 		return false
 	}
 
-	detContext := r.runGoalDeterministicChecks(evalCtx, g.Objective)
+	detContext := r.runGoalDeterministicChecks(ctx, g.Objective)
+	if ctx.Err() != nil {
+		return false
+	}
 	transcript := r.GoalTranscript()
 	turnImages := r.latestTurnToolImages(maxEvaluatorTurnImages)
+
+	evalCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSecs)*time.Second)
+	defer cancel()
+
 	dec, warn, err := r.runEvaluatorAgent(evalCtx, g, transcript, detContext, turnImages)
 	if err != nil {
 		slog.Error("goal evaluation failed", "err", err)
-		emitGoalStream(ctx, out, ui.StreamEvent{Type: ui.StreamError, Err: fmt.Errorf("goal: evaluate: %w", err)})
+		r.pauseGoalOnError(fmt.Sprintf("evaluator failed: %v", err))
+		r.syncContextGauge()
+		emitGoalStream(ctx, out, ui.StreamEvent{Type: ui.StreamStatusSync})
+		emitGoalStream(ctx, out, ui.StreamEvent{Type: ui.StreamError, Err: formatGoalEvalError(err, ctx.Err(), timeoutSecs, g.TurnCount, g.MaxTurns)})
 		return false
 	}
 	if warn != "" {
@@ -217,6 +226,125 @@ func buildGoalContinuationPrompt(g *goal.Goal, evalReason string, specDrifted bo
 	}
 	fmt.Fprintf(&b, "\nEvaluator: %s\n\nFocus on the remaining gaps above and verify your work mechanically and visually. Do not ask the user for input.", evalReason)
 	return b.String()
+}
+
+// BuildGoalResumePrompt constructs the prompt submitted when the user invokes
+// `/goal resume` after an interruption, cap stop, or manual pause. It anchors
+// the worker on the saved objective, spec, and remaining criteria, and avoids
+// redoing work if the previous turn had already finished when an evaluator
+// timeout or transient failure occurred.
+func BuildGoalResumePrompt(g *goal.Goal, userNote string, specDrifted bool) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "[Goal resumed — Turn %d/%d]\n\nObjective: %s\n",
+		g.TurnCount, g.MaxTurns, g.Objective)
+	if g.SpecPath != "" {
+		fmt.Fprintf(&b, "Spec file: %s (re-read via read_file if earlier context was compressed)\n", g.SpecPath)
+	}
+	if specDrifted {
+		b.WriteString("Note: the spec file on disk was modified; authoritative acceptance criteria remain locked in goal state.\n")
+	}
+	if passed, total := g.CriteriaProgress(); total > 0 {
+		fmt.Fprintf(&b, "Acceptance Criteria Progress: %d/%d passed\n", passed, total)
+		if rem := g.UncheckedCriteria(); len(rem) > 0 {
+			b.WriteString("Remaining unchecked criteria:\n")
+			for _, c := range rem {
+				fmt.Fprintf(&b, "- [ ] [%s] (%s) %s — verify: %s\n", c.ID, c.Category, c.Description, c.Verification)
+			}
+		}
+	}
+	if strings.TrimSpace(g.LastReason) != "" {
+		fmt.Fprintf(&b, "\nLast status/evaluator note: %s\n", g.LastReason)
+	}
+	if trimmed := strings.TrimSpace(userNote); trimmed != "" {
+		fmt.Fprintf(&b, "User resume note: %s\n", trimmed)
+	}
+	b.WriteString("\nInspect the current workspace state first. If the previous turn already completed and verified all acceptance criteria (for example, if only the evaluator timed out), do not redo finished work — summarize the verified state concisely and end your turn so the Goal Evaluator can verify completion. Otherwise, continue from where work left off. Do not ask the user for input.")
+	return b.String()
+}
+
+func formatGoalEvalError(err, parentCtxErr error, timeoutSecs, turnCount, maxTurns int) error {
+	if parentCtxErr != nil {
+		return fmt.Errorf(
+			"goal: evaluation canceled (%w). Goal paused at turn %d/%d — run '/goal resume' to continue from where it left off, '/goal done' if complete, or '/goal clear' to dismiss",
+			err, turnCount, maxTurns,
+		)
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf(
+			"goal: evaluator timed out after %ds (%w). Goal paused at turn %d/%d — run '/goal resume' to retry from where it left off, '/goal done' if the work is already complete, '/goal clear' to dismiss, or increase 'sagittarius.goal.evaluatorTimeout' in /settings",
+			timeoutSecs, err, turnCount, maxTurns,
+		)
+	}
+	return fmt.Errorf(
+		"goal: evaluate: %w. Goal paused at turn %d/%d — run '/goal resume' to retry from where it left off, '/goal done' if the work is already complete, or '/goal clear' to dismiss",
+		err, turnCount, maxTurns,
+	)
+}
+
+func (r *Runner) pauseGoalOnError(reason string) {
+	r.goalMu.Lock()
+	var snap *goal.Snapshot
+	if r.activeGoal != nil && r.activeGoal.Status == goal.StatusActive {
+		r.activeGoal.Status = goal.StatusPaused
+		r.activeGoal.LastReason = reason
+		snap = r.activeGoal.ToSnapshot()
+	}
+	r.goalMu.Unlock()
+	if snap != nil && r.sessionRecorder != nil {
+		if err := r.sessionRecorder.SetGoal(snap); err != nil {
+			slog.Warn("session: failed to persist paused goal", "err", err)
+		}
+	}
+}
+
+// suspendGoalIfInterrupted ensures an autonomous `/goal` never lingers in
+// StatusActive after runAgentLoop exits (for example on provider stream errors,
+// max tool rounds, or user cancellation), keeping normal chat unaffected while
+// preserving progress for `/goal resume`. Discovery interviews stay in
+// StatusInterviewing across normal user Q&A turns and auto-pause only on
+// abnormal turn exits.
+func (r *Runner) suspendGoalIfInterrupted(ctxErr error, normalTurnDone bool, turnOutcome string, out chan<- ui.StreamEvent) {
+	r.goalMu.Lock()
+	var snap *goal.Snapshot
+	if r.activeGoal != nil {
+		switch r.activeGoal.Status {
+		case goal.StatusActive:
+			r.activeGoal.Status = goal.StatusPaused
+			switch {
+			case ctxErr != nil || turnOutcome == session.OutcomeCanceled:
+				r.activeGoal.Note = "Canceled — run '/goal resume' to continue"
+			case turnOutcome == session.OutcomeMaxRounds:
+				r.activeGoal.Note = "Stopped at max tool rounds — run '/goal resume' to continue"
+			default:
+				r.activeGoal.Note = "Interrupted before completion — run '/goal resume' to continue"
+			}
+			snap = r.activeGoal.ToSnapshot()
+		case goal.StatusInterviewing:
+			if !normalTurnDone {
+				r.activeGoal.Status = goal.StatusPaused
+				r.activeGoal.InterviewPending = true
+				r.activeGoal.Note = "Interview interrupted — run '/goal resume' to continue"
+				snap = r.activeGoal.ToSnapshot()
+			}
+		}
+	}
+	r.goalMu.Unlock()
+
+	if snap == nil {
+		return
+	}
+	if r.sessionRecorder != nil {
+		if err := r.sessionRecorder.SetGoal(snap); err != nil {
+			slog.Warn("session: failed to persist interrupted goal", "err", err)
+		}
+	}
+	r.syncContextGauge()
+	if out != nil {
+		select {
+		case out <- ui.StreamEvent{Type: ui.StreamStatusSync}:
+		default:
+		}
+	}
 }
 
 // latestTurnToolImages collects up to maxCount unmasked FunctionResponse.Images

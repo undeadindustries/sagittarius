@@ -217,7 +217,7 @@ single up-front prompt.
 | `maxTurns` | int | `25` | Cap on autonomous `/goal` loop iterations. |
 | `evaluatorProvider` | string | empty | Provider used by the `/goal` judge. Prefer a different family from the worker because same-family models share self-approval. Empty uses the worker's provider. |
 | `evaluatorModel` | string | empty | Model that judges goal completion. Prefer a different family from the worker. Stronger helps; empty means the worker grades its own work. |
-| `evaluatorTimeout` | int (seconds) | `120` | Cap on the judge's read-only tool loop. |
+| `evaluatorTimeout` | int (seconds) | `600` | Cap on the judge's read-only tool loop (separate from deterministic check commands). |
 | `evaluatorMaxToolRounds` | int | `6` | Cap on read-only tool rounds per evaluator turn (`1–30`). |
 | `defaultBudget` | int | unset | Token budget applied when `/goal start` does not specify one. |
 

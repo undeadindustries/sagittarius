@@ -173,7 +173,9 @@ type Hooks interface {
 	SetGoal(objective string, tokenBudget *int) error
 	StartGoalInterview(objective string, tokenBudget *int) error
 	PauseGoal(note string) error
-	ResumeGoal(note string) error
+	// ResumeGoal reactivates a paused, blocked, or budget-limited goal and
+	// returns the continuation prompt driven via Result.SubmitPrompt.
+	ResumeGoal(note string) (resumePrompt string, err error)
 	CompleteGoal(note string) error
 	BlockGoal(note string) error
 	ClearGoal(note string) error

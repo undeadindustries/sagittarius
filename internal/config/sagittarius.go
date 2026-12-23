@@ -289,7 +289,7 @@ type SagittariusGoalConfig struct {
 	EvaluatorProvider string `json:"evaluatorProvider,omitempty"`
 	// EvaluatorModel overrides the model used for goal completion checks.
 	EvaluatorModel string `json:"evaluatorModel,omitempty"`
-	// EvaluatorTimeout caps the evaluator call in seconds (default 120).
+	// EvaluatorTimeout caps the evaluator call in seconds (default 600).
 	EvaluatorTimeout *int `json:"evaluatorTimeout,omitzero"`
 	// EvaluatorMaxToolRounds caps the judge agent's read-only tool rounds (default 6, max 30).
 	EvaluatorMaxToolRounds *int `json:"evaluatorMaxToolRounds,omitzero"`

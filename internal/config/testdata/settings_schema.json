@@ -340,7 +340,7 @@
     "key": "sagittarius.goal.evaluatorTimeout",
     "label": "Evaluator timeout (sec)",
     "kind": "int",
-    "defaultValue": "120"
+    "defaultValue": "600"
   },
   {
     "key": "sagittarius.goal.evaluatorMaxToolRounds",

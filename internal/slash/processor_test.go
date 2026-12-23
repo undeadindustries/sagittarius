@@ -440,8 +440,15 @@ func (m *mockHooks) StartGoalInterview(objective string, tokenBudget *int) error
 	m.goal = &goal.Goal{Objective: objective, Status: goal.StatusInterviewing, MaxTurns: 25}
 	return nil
 }
-func (m *mockHooks) PauseGoal(note string) error    { return nil }
-func (m *mockHooks) ResumeGoal(note string) error   { return nil }
+func (m *mockHooks) PauseGoal(note string) error { return nil }
+func (m *mockHooks) ResumeGoal(note string) (string, error) {
+	if m.goal == nil {
+		return "", fmt.Errorf("no active goal")
+	}
+	m.goal.Status = goal.StatusActive
+	m.goal.Note = note
+	return "[Goal resumed] " + m.goal.Objective, nil
+}
 func (m *mockHooks) CompleteGoal(note string) error { return nil }
 func (m *mockHooks) BlockGoal(note string) error    { return nil }
 func (m *mockHooks) ClearGoal(note string) error    { return nil }

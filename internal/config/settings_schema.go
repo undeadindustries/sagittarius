@@ -51,7 +51,7 @@ const (
 	DefaultMaxToolRounds               = 100
 	DefaultInteractionMode             = "agent"
 	DefaultGoalMaxTurns                = 25
-	DefaultGoalEvaluatorTimeoutSeconds = 120
+	DefaultGoalEvaluatorTimeoutSeconds = 600
 	DefaultGoalEvaluatorMaxToolRounds  = 6
 	EnvBraveAPIKey                     = "BRAVE_API_KEY"
 	BraveAPIKeySettingKey              = "secrets.braveApiKey"
@@ -451,7 +451,7 @@ func SettingsSchema(docs *Documents) []SettingDescriptor {
 		{
 			Key:          "sagittarius.goal.evaluatorTimeout",
 			Label:        "Evaluator timeout (sec)",
-			Description:  "Cap on the judge's tool loop (default 120)",
+			Description:  "Cap on the judge's tool loop (default 600)",
 			DefaultValue: strconv.Itoa(DefaultGoalEvaluatorTimeoutSeconds),
 			Kind:         KindInt,
 		},

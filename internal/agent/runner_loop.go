@@ -273,6 +273,8 @@ func (r *Runner) runAgentLoop(ctx context.Context, userInput string, out chan<- 
 	defer func() {
 		r.cancelSidebar(sidebarCancelWait)
 		r.flushPendingSidebar()
+		normalDone := r.State() == StateDone && turnOutcome == session.OutcomeDone
+		r.suspendGoalIfInterrupted(ctx.Err(), normalDone, turnOutcome, out)
 		r.turnActive.Store(false)
 		if r.sessionRecorder != nil && r.State() == StateDone {
 			_ = r.sessionRecorder.SetOutcome(turnOutcome)

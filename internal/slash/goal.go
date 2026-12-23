@@ -61,11 +61,6 @@ func parseGoalStartArgs(raw string) (objective string, interview bool) {
 }
 
 func handleGoalStart(ctx *Context) Result {
-	g := ctx.Deps.Hooks.GoalStatus()
-	if g != nil && g.Status != goal.StatusComplete {
-		return ErrorResult(fmt.Errorf("goal error: a goal already exists; clear it before starting a new one"))
-	}
-
 	if ctx.Deps.Hooks.ReadOnlyActive() {
 		return ErrorResult(fmt.Errorf("goal error: read-only mode (/readonly on) is active; run /readonly off before starting a goal"))
 	}
@@ -80,11 +75,16 @@ func handleGoalStart(ctx *Context) Result {
 		return ErrorResult(fmt.Errorf("usage: /goal [--interview] <objective>"))
 	}
 
+	var msgs []string
+	if prev := ctx.Deps.Hooks.GoalStatus(); prev != nil && prev.Status != goal.StatusComplete {
+		msgs = append(msgs, fmt.Sprintf("Replaced previous %s goal (%q).", prev.Status, prev.Objective))
+	}
+
 	if interview {
 		if err := ctx.Deps.Hooks.StartGoalInterview(objective, nil); err != nil {
 			return ErrorResult(err)
 		}
-		msgs := []string{"Goal discovery interview started. Clarifying requirements before autonomous execution..."}
+		msgs = append(msgs, "Goal discovery interview started. Clarifying requirements before autonomous execution...")
 		if label := ctx.Deps.Hooks.GoalEvaluatorLabel(); label != "" {
 			msgs = append(msgs, "Evaluator: "+label)
 		}
@@ -99,7 +99,7 @@ func handleGoalStart(ctx *Context) Result {
 		return ErrorResult(err)
 	}
 
-	msgs := []string{"Goal created. Starting autonomous loop..."}
+	msgs = append(msgs, "Goal created. Starting autonomous loop...")
 	if label := ctx.Deps.Hooks.GoalEvaluatorLabel(); label != "" {
 		msgs = append(msgs, "Evaluator: "+label)
 	}
@@ -149,10 +149,19 @@ func handleGoalPause(ctx *Context) Result {
 }
 
 func handleGoalResume(ctx *Context) Result {
-	if err := ctx.Deps.Hooks.ResumeGoal(ctx.Args); err != nil {
+	prompt, err := ctx.Deps.Hooks.ResumeGoal(ctx.Args)
+	if err != nil {
 		return ErrorResult(err)
 	}
-	return InfoResult("Goal resumed.")
+	msgs := []string{"Goal resumed. Continuing from where it left off..."}
+	if label := ctx.Deps.Hooks.GoalEvaluatorLabel(); label != "" {
+		msgs = append(msgs, "Evaluator: "+label)
+	}
+	return Result{
+		Handled:      true,
+		Messages:     msgs,
+		SubmitPrompt: prompt,
+	}
 }
 
 func handleGoalComplete(ctx *Context) Result {

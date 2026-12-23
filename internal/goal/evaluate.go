@@ -12,7 +12,7 @@ import (
 )
 
 // DefaultEvaluatorTimeoutSeconds caps a tool-using evaluator turn.
-const DefaultEvaluatorTimeoutSeconds = 120
+const DefaultEvaluatorTimeoutSeconds = 600
 
 // EvaluatorMaxToolRounds is the default cap on read-only tool rounds for the
 // /goal judge. Configurable via sagittarius.goal.evaluatorMaxToolRounds up to
