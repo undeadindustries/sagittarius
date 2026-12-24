@@ -291,7 +291,7 @@ type SagittariusGoalConfig struct {
 	EvaluatorModel string `json:"evaluatorModel,omitempty"`
 	// EvaluatorTimeout caps the evaluator call in seconds (default 600).
 	EvaluatorTimeout *int `json:"evaluatorTimeout,omitzero"`
-	// EvaluatorMaxToolRounds caps the judge agent's read-only tool rounds (default 6, max 30).
+	// EvaluatorMaxToolRounds caps the judge agent's read-only tool rounds (default 12, max 30).
 	EvaluatorMaxToolRounds *int `json:"evaluatorMaxToolRounds,omitzero"`
 	// DefaultBudget sets the token budget if not specified at creation.
 	DefaultBudget *int                       `json:"defaultBudget,omitzero"`

@@ -317,3 +317,57 @@ func infoContains(events []ui.StreamEvent, needle string) bool {
 	}
 	return false
 }
+
+func TestRunEvaluatorAgentRecoversRoundCapWrapUpDecision(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "hello.txt"), []byte("hi"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	oneRound := 1
+	gen := &fakeGenerator{
+		batches: [][]provider.StreamResponse{
+			// Round 1: invokes read_file, exhausting MaxToolRoundsOverride=1.
+			{
+				{ToolCalls: []provider.ToolCall{{
+					ID:   "c1",
+					Name: tools.ReadFileToolName,
+					Args: map[string]any{tools.ParamFilePath: "hello.txt"},
+				}}},
+				{Done: true},
+			},
+			// Wrap-up synthesis stream: emits strict JSON verdict.
+			{{TextDelta: `{"evidence":["hello.txt contains hi"],"reason":"verified on wrap-up","done":true}`, Done: true}},
+		},
+	}
+
+	runner, err := NewRunner(RunnerConfig{
+		Generator: gen,
+		Model:     "test-model",
+		WorkDir:   root,
+		Settings: &config.Settings{
+			Sagittarius: &config.SagittariusSettings{
+				Goal: &config.SagittariusGoalConfig{
+					EvaluatorMaxToolRounds: &oneRound,
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+
+	g := &goal.Goal{Objective: "verify hello.txt", Status: goal.StatusActive, MaxTurns: 3}
+	dec, warn, err := runner.runEvaluatorAgent(testContext(t), g, "worker wrote hello.txt", "", nil)
+	if err != nil {
+		t.Fatalf("runEvaluatorAgent returned error on round-cap wrap-up: %v", err)
+	}
+	if warn != "" {
+		t.Fatalf("unexpected warn = %q", warn)
+	}
+	if !dec.Done || dec.Reason != "verified on wrap-up" {
+		t.Fatalf("decision = %+v, want done=true reason='verified on wrap-up'", dec)
+	}
+}

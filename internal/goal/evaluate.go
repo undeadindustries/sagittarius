@@ -18,7 +18,7 @@ const DefaultEvaluatorTimeoutSeconds = 600
 // /goal judge. Configurable via sagittarius.goal.evaluatorMaxToolRounds up to
 // MaxEvaluatorToolRoundsCap.
 const (
-	EvaluatorMaxToolRounds    = 6
+	EvaluatorMaxToolRounds    = 12
 	MaxEvaluatorToolRoundsCap = 30
 )
 

@@ -346,7 +346,7 @@
     "key": "sagittarius.goal.evaluatorMaxToolRounds",
     "label": "Evaluator max tool rounds",
     "kind": "int",
-    "defaultValue": "6"
+    "defaultValue": "12"
   },
   {
     "key": "sagittarius.goal.defaultBudget",

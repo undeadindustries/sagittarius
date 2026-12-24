@@ -52,7 +52,7 @@ const (
 	DefaultInteractionMode             = "agent"
 	DefaultGoalMaxTurns                = 25
 	DefaultGoalEvaluatorTimeoutSeconds = 600
-	DefaultGoalEvaluatorMaxToolRounds  = 6
+	DefaultGoalEvaluatorMaxToolRounds  = 12
 	EnvBraveAPIKey                     = "BRAVE_API_KEY"
 	BraveAPIKeySettingKey              = "secrets.braveApiKey"
 )

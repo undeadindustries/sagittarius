@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strings"
 	"uuid"
 
 	"github.com/undeadindustries/sagittarius/internal/config"
@@ -118,17 +119,31 @@ func (r *Runner) runEvaluatorAgent(ctx context.Context, g *goal.Goal, transcript
 
 	prompt := goal.EvaluatorUserPromptForGoal(g, transcript, detContext, len(turnImages))
 	if err := drainEvaluatorTurn(ctx, sub, ui.Prompt{Text: prompt, Images: turnImages}); err != nil {
-		return goal.Decision{}, "", err
+		// When the evaluator exhausts its read-only tool round cap, runAgentLoop
+		// executes DecisionRoundCapWrapUp (writing the JSON decision into
+		// sub.LastAssistantText()) and still emits a "max tool rounds exceeded"
+		// StreamError. Recover that wrap-up verdict instead of pausing the goal.
+		if ctx.Err() != nil || !strings.Contains(err.Error(), "max tool rounds exceeded") {
+			return goal.Decision{}, "", err
+		}
 	}
 
 	dec, err := goal.ParseDecision(sub.LastAssistantText())
 	if err == nil {
 		return dec, "", nil
 	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return goal.Decision{}, "", ctxErr
+	}
 
 	if nudgeErr := drainEvaluatorTurn(ctx, sub, ui.Prompt{Text: goal.DecisionJSONNudge}); nudgeErr != nil {
-		return goal.Decision{Done: false, Reason: "evaluator reply was not valid JSON"},
-			fmt.Sprintf("evaluator: retry failed: %v", nudgeErr), nil
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return goal.Decision{}, "", ctxErr
+		}
+		if !strings.Contains(nudgeErr.Error(), "max tool rounds exceeded") {
+			return goal.Decision{Done: false, Reason: "evaluator reply was not valid JSON"},
+				fmt.Sprintf("evaluator: retry failed: %v", nudgeErr), nil
+		}
 	}
 	dec, err = goal.ParseDecision(sub.LastAssistantText())
 	if err != nil {
