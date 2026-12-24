@@ -105,6 +105,9 @@ func (t *askUserTool) ExecuteInteractive(
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		case answer = <-replyCh:
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			if answer.Index < 0 && strings.TrimSpace(answer.Text) == "" {
 				return nil, &tools.ToolError{
 					Code:    tools.ErrCodeApprovalTimeout,

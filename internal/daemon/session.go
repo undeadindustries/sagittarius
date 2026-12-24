@@ -108,6 +108,8 @@ type managedSession struct {
 	pending              []pendingEntry
 	activeTurnID         string
 	turnCancel           context.CancelFunc
+	opSeq                atomic.Uint64
+	opCancels            map[uint64]context.CancelFunc
 	rebuildPending       bool
 	// pendingMCPReload is an MCP reload staged (after OAuth sign-in or a
 	// cross-session MCP reload/mutation) while a turn was running, because
@@ -189,6 +191,7 @@ func newManagedSession(p sessionParams) *managedSession {
 		subs:            make(map[uint64]*subscriber),
 		connSubs:        make(map[*jsonrpc.Conn]uint64),
 		interactions:    make(map[string]*pendingInteraction),
+		opCancels:       make(map[uint64]context.CancelFunc),
 		leasedRoot:      p.leasedRoot,
 		hostStateVal:    p.hostState,
 		remoteConn:      p.remoteConn,
@@ -551,7 +554,54 @@ func (ms *managedSession) SnapshotWithParams(p protocol.SessionSnapshotParams) p
 	total := len(full.entries)
 	res.Transcript, res.TranscriptStart = full.sliceBefore(total, p.Limit, protocol.MaxTranscriptPageBytes)
 	res.TotalTranscript = total
+	var turnFileCounts map[int]int
+	if ms.eng != nil && ms.eng.Runner != nil {
+		if sm := ms.eng.Runner.Snapshots(); sm != nil {
+			turnFileCounts = sm.TurnFileCounts()
+		}
+	}
+	res.Turns = buildTurnAnchors(full.entries, turnFileCounts)
 	return res
+}
+
+// RewindSession rewinds an idle managed session back to before TargetTurn
+// (within protocol.MaxRewindTurnsBack), optionally performing best-effort file
+// undo, invalidates the cached transcript, and broadcasts updated status.
+func (ms *managedSession) RewindSession(
+	ctx context.Context,
+	p protocol.SessionRewindParams,
+) (protocol.SessionRewindResult, error) {
+	if err := ms.waitWarmup(ctx); err != nil {
+		return protocol.SessionRewindResult{}, err
+	}
+	ms.opMu.Lock()
+	defer ms.opMu.Unlock()
+
+	if err := ms.canStartTurnLocked(); err != nil {
+		return protocol.SessionRewindResult{}, err
+	}
+	res, err := ms.eng.Runner.RewindLastTurns(p.TargetTurn, p.TargetMessageID, p.UndoFiles)
+	if err != nil {
+		return protocol.SessionRewindResult{}, &jsonrpc.RPCError{
+			Code:    jsonrpc.ErrInvalidParams,
+			Message: err.Error(),
+		}
+	}
+	ms.transcripts.invalidate()
+	if len(res.RevertedFiles) > 0 {
+		ms.emit(protocol.Event{
+			Type:  protocol.EventFilesChanged,
+			Paths: res.RevertedFiles,
+		})
+	}
+	ms.emitCurrentStatus()
+	return protocol.SessionRewindResult{
+		Session:       ms.Handle(),
+		PromptText:    res.PromptText,
+		TurnsRemoved:  res.TurnsRemoved,
+		RevertedFiles: res.RevertedFiles,
+		UndoWarnings:  res.UndoWarnings,
+	}, nil
 }
 
 // History returns the page of transcript entries strictly before p.Before.
@@ -600,8 +650,11 @@ func (ms *managedSession) emit(ev protocol.Event) protocol.Event {
 }
 
 func (ms *managedSession) StartPrompt(ctx context.Context, blocks []protocol.ContentBlock) (string, error) {
+	opCtx, releaseOp := ms.trackCancellableOp(ctx)
+	defer releaseOp()
+
 	prompt, err := decodePromptBlocksWithStager(blocks, func(name, mime string, data []byte) (string, error) {
-		return ms.stageBinaryAttachment(ctx, name, mime, data)
+		return ms.stageBinaryAttachment(opCtx, name, mime, data)
 	})
 	if err != nil {
 		return "", err
@@ -613,11 +666,17 @@ func (ms *managedSession) StartPrompt(ctx context.Context, blocks []protocol.Con
 	if err := ms.canStartTurnLocked(); err != nil {
 		return "", err
 	}
+	if err := opCtx.Err(); err != nil {
+		return "", err
+	}
 	prePending := ms.takePending()
 	if !ms.isWarmingUp() {
-		ms.applyPendingEntriesLocked(ctx, prePending)
+		ms.applyPendingEntriesLocked(opCtx, prePending)
 		prePending = nil
-		ms.refreshIfStaleLocked(ctx)
+		ms.refreshIfStaleLocked(opCtx)
+	}
+	if err := opCtx.Err(); err != nil {
+		return "", err
 	}
 
 	return ms.startTurnOpLocked(func(turnCtx context.Context) (<-chan ui.StreamEvent, error) {
@@ -1294,6 +1353,35 @@ func (ms *managedSession) resolveAsk(id string, ans protocol.AskAnswerPayload, b
 	return nil
 }
 
+// trackCancellableOp derives a child context registered on ms.opCancels so an
+// unscoped CancelTurn("") (pre-turn or slash-op Stop) cancels in-flight
+// StartPrompt staging/warmup or InvokeOperation work immediately.
+func (ms *managedSession) trackCancellableOp(ctx context.Context) (context.Context, func()) {
+	opCtx, cancel := context.WithCancel(ctx)
+	id := ms.opSeq.Add(1)
+	ms.mu.Lock()
+	if ms.closed {
+		ms.mu.Unlock()
+		cancel()
+		return opCtx, func() {}
+	}
+	if ms.opCancels == nil {
+		ms.opCancels = make(map[uint64]context.CancelFunc)
+	}
+	ms.opCancels[id] = cancel
+	ms.mu.Unlock()
+
+	var once sync.Once
+	return opCtx, func() {
+		once.Do(func() {
+			ms.mu.Lock()
+			delete(ms.opCancels, id)
+			ms.mu.Unlock()
+			cancel()
+		})
+	}
+}
+
 func (ms *managedSession) CancelTurn(turnID string) {
 	ms.mu.Lock()
 	if turnID != "" && ms.activeTurnID != "" && ms.activeTurnID != turnID {
@@ -1301,9 +1389,19 @@ func (ms *managedSession) CancelTurn(turnID string) {
 		return
 	}
 	cancel := ms.turnCancel
+	var opCancels []context.CancelFunc
+	if turnID == "" && len(ms.opCancels) > 0 {
+		opCancels = make([]context.CancelFunc, 0, len(ms.opCancels))
+		for _, fn := range ms.opCancels {
+			opCancels = append(opCancels, fn)
+		}
+	}
 	ms.mu.Unlock()
 	if cancel != nil {
 		cancel()
+	}
+	for _, fn := range opCancels {
+		fn()
 	}
 }
 
@@ -1383,7 +1481,10 @@ func (ms *managedSession) rebuildForSettings(ctx context.Context, target rebuild
 }
 
 func (ms *managedSession) InvokeOperation(ctx context.Context, path []string, args string) (protocol.OpsInvokeResult, error) {
-	if err := ms.waitWarmup(ctx); err != nil {
+	opCtx, releaseOp := ms.trackCancellableOp(ctx)
+	defer releaseOp()
+
+	if err := ms.waitWarmup(opCtx); err != nil {
 		return protocol.OpsInvokeResult{}, err
 	}
 	ms.opMu.Lock()
@@ -1393,6 +1494,9 @@ func (ms *managedSession) InvokeOperation(ctx context.Context, path []string, ar
 			ms.opMu.Unlock()
 		}
 	}()
+	if err := opCtx.Err(); err != nil {
+		return protocol.OpsInvokeResult{}, err
+	}
 	if len(path) > 0 && strings.EqualFold(strings.TrimSpace(path[0]), "proceed") {
 		if err := ms.canStartTurnLocked(); err != nil {
 			return protocol.OpsInvokeResult{}, err
@@ -1423,11 +1527,14 @@ func (ms *managedSession) InvokeOperation(ctx context.Context, path []string, ar
 		}
 	}
 	if !ms.HasActiveTurn() {
-		ms.applyPendingNextTurnLocked(ctx)
-		ms.refreshIfStaleLocked(ctx)
+		ms.applyPendingNextTurnLocked(opCtx)
+		ms.refreshIfStaleLocked(opCtx)
+	}
+	if err := opCtx.Err(); err != nil {
+		return protocol.OpsInvokeResult{}, err
 	}
 	prevMode := ms.eng.Runner.InteractionMode()
-	res := ms.app.InvokeOperation(ctx, path, args)
+	res := ms.app.InvokeOperation(opCtx, path, args)
 	if res.SudoUpdate != nil {
 		return protocol.OpsInvokeResult{
 			Handled: true,

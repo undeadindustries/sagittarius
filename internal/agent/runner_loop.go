@@ -142,6 +142,10 @@ func (r *Runner) RunTurnParts(ctx context.Context, promptIn ui.Prompt) (<-chan u
 	hookResults, _ := r.FireHookEvent(ctx, hooks.EventBeforeAgent, "", func(inp *hooks.HookInput) {
 		inp.Prompt = userInput
 	}, nil)
+	if err := ctx.Err(); err != nil {
+		r.turnActive.Store(false)
+		return nil, err
+	}
 
 	for _, res := range hookResults {
 		if res.Output != nil {
@@ -339,8 +343,18 @@ func (r *Runner) runAgentLoop(ctx context.Context, userInput string, out chan<- 
 outerLoop:
 	for {
 		for round := 0; uncapped || round < maxRounds; round++ {
+			if err := ctx.Err(); err != nil {
+				r.verboseLog.LogError(err)
+				out <- ui.StreamEvent{Type: ui.StreamError, Err: err}
+				return
+			}
 			r.dropUnreplayedReasoning()
 			r.prepareContext(ctx, out)
+			if err := ctx.Err(); err != nil {
+				r.verboseLog.LogError(err)
+				out <- ui.StreamEvent{Type: ui.StreamError, Err: err}
+				return
+			}
 			if !r.pinned() {
 				r.syncModeModel()
 			}

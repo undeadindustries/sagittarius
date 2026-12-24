@@ -13,6 +13,7 @@ import type {
   ToolImagePreview,
   TranscriptEntry,
   TranscriptTool,
+  TurnAnchor,
 } from "./types.ts";
 
 export interface ToolCallView {
@@ -39,7 +40,7 @@ export interface ToolCallView {
 }
 
 export type TranscriptItem =
-  | { kind: "user"; id: string; text: string; imageCount: number }
+  | { kind: "user"; id: string; text: string; imageCount: number; turn?: number; messageId?: string }
   | { kind: "assistant"; id: string; turnId: string; reasoning: string; text: string }
   | { kind: "tool"; id: string; turnId: string; tool: ToolCallView }
   | { kind: "plan"; id: string; turnId: string; toolCallId: string; plan: PlanCard }
@@ -75,6 +76,8 @@ export interface SessionViewState {
   queued: QueuedPrompt[];
   /** When the user pressed Stop for the active turn (0 when not cancelling). */
   cancelRequestedAtMs: number;
+  /** Subagent tool call IDs whose Cancel Subagent button has been pressed. */
+  cancellingSubagentIds: Set<string>;
   /**
    * Turn the user force-stopped. The daemon may still be draining it, so its
    * late stream events are dropped instead of reviving the busy state.
@@ -88,6 +91,8 @@ export interface SessionViewState {
   historyStart: number;
   /** Transcript length reported with the last snapshot or history page. */
   historyTotal: number;
+  /** Full-conversation turn anchors from session/snapshot for the turn rail & sticky prompt bar. */
+  turnAnchors: TurnAnchor[];
   /** True while a history page request is in flight (single-flight guard). */
   loadingHistory: boolean;
   /** True when the most recent turn emitted an error event. */
@@ -363,9 +368,11 @@ export function createSessionState(handle: SessionHandle): SessionViewState {
     nextLocalId: 1,
     queued: [],
     cancelRequestedAtMs: 0,
+    cancellingSubagentIds: new Set<string>(),
     abandonedTurnId: "",
     historyStart: 0,
     historyTotal: 0,
+    turnAnchors: [],
     loadingHistory: false,
     lastTurnErrored: false,
     hostReconnectStartedAtMs: isHostReconnectingState(handle.status.hostState) ? Date.now() : 0,
@@ -417,7 +424,14 @@ export function transcriptEntryToItem(
       text: entry.text,
     };
   }
-  return { kind: "user", id, text: entry.text, imageCount: entry.imageCount ?? 0 };
+  return {
+    kind: "user",
+    id,
+    text: entry.text,
+    imageCount: entry.imageCount ?? 0,
+    ...(entry.turn !== undefined ? { turn: entry.turn } : {}),
+    ...(entry.messageId ? { messageId: entry.messageId } : {}),
+  };
 }
 
 function historicalToolView(t: TranscriptTool): ToolCallView {
@@ -531,6 +545,7 @@ export function applySnapshotToSession(
   const transcript = snap.transcript ?? [];
   next.historyStart = snap.transcriptStart ?? 0;
   next.historyTotal = snap.totalTranscript ?? transcript.length;
+  next.turnAnchors = snap.turns ? snap.turns.map((t) => ({ ...t })) : [];
   next.items = historyItems(transcript, next.historyStart);
   if (prev && prev.items.length > 0) {
     const prevToolImages = new Map<string, ToolImagePreview[]>();
@@ -583,12 +598,17 @@ export function activateTurn(
   if (!turnId || state.completedTurnIds.has(turnId)) {
     return;
   }
+  const sameTurn = state.activeTurnId === turnId;
   state.activeTurnId = turnId;
-  state.turnStartedAtMs = nowMs;
-  state.lastTextDeltaAtMs = 0;
-  state.stepThinking = "";
-  state.cancelRequestedAtMs = 0;
-  state.lastTurnErrored = false;
+  if (!sameTurn || state.turnStartedAtMs === 0) {
+    state.turnStartedAtMs = nowMs;
+  }
+  if (!sameTurn) {
+    state.lastTextDeltaAtMs = 0;
+    state.stepThinking = "";
+    state.cancelRequestedAtMs = 0;
+    state.lastTurnErrored = false;
+  }
 }
 
 /**
@@ -606,6 +626,7 @@ export function abandonTurn(state: SessionViewState): boolean {
   state.lastTextDeltaAtMs = 0;
   state.stepThinking = "";
   state.cancelRequestedAtMs = 0;
+  state.cancellingSubagentIds.clear();
   state.pendingInteractions = [];
   for (const item of state.items) {
     if (item.kind === "tool" && item.tool.state === "running") {
@@ -870,6 +891,9 @@ export function applyDaemonEvent(
     }
     case "tool_result": {
       const callId = ev.toolCallId ?? "";
+      if (callId) {
+        state.cancellingSubagentIds.delete(callId);
+      }
       const existing = callId ? findToolItem(state, callId) : undefined;
       if (existing) {
         existing.tool.state = ev.isError ? "error" : "done";
@@ -909,6 +933,7 @@ export function applyDaemonEvent(
       state.items = [];
       state.historyStart = 0;
       state.historyTotal = 0;
+      state.turnAnchors = [];
       state.lastTurnErrored = false;
       effects.scrollbackReset = true;
       break;
@@ -1034,7 +1059,9 @@ export function applyDaemonEvent(
         delete state.handle.status.pending;
         break;
       }
+      const turnInterrupted = state.cancelRequestedAtMs > 0 || state.lastTurnErrored;
       state.cancelRequestedAtMs = 0;
+      state.cancellingSubagentIds.clear();
       if (!ev.turnId || ev.turnId === state.activeTurnId) {
         state.activeTurnId = "";
         state.turnStartedAtMs = 0;
@@ -1044,7 +1071,7 @@ export function applyDaemonEvent(
       }
       for (const item of state.items) {
         if (item.kind === "tool" && item.tool.state === "running") {
-          item.tool.state = "done";
+          item.tool.state = turnInterrupted ? "error" : "done";
         }
       }
       trimSettledToolOutput(state);

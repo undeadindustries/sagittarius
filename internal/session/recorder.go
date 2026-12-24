@@ -856,6 +856,22 @@ func (r *Recorder) SetCleanExit() error {
 	return r.appendLineLocked(set)
 }
 
+// RecordRewind appends a $rewindTo marker trimming targetMessageID and all
+// subsequent messages on load. Returns ErrRecordingDisabled when recording is
+// disabled.
+func (r *Recorder) RecordRewind(targetMessageID string) error {
+	targetMessageID = strings.TrimSpace(targetMessageID)
+	if targetMessageID == "" {
+		return fmt.Errorf("session: rewind requires a target message id")
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.disabled {
+		return ErrRecordingDisabled
+	}
+	return r.appendLineLocked(RewindRecord{RewindTo: targetMessageID})
+}
+
 func (r *Recorder) handleWriteError(err error) {
 	if isENOSPC(err) {
 		r.disabled = true

@@ -82,6 +82,9 @@ export function shouldCloseMenuOnScroll(
   ) {
     return true;
   }
+  if ("isConnected" in anchor && !anchor.isConnected) {
+    return true;
+  }
   if (typeof Node !== "undefined" && scrollTarget instanceof Node) {
     return scrollTarget.contains(anchor);
   }

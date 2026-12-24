@@ -835,6 +835,7 @@ func (s *Server) registerHandlers(conn *jsonrpc.Conn, connID string) {
 	s.registerGuarded(conn, protocol.MethodSessionResume, s.handleSessionResume)
 	s.registerGuarded(conn, protocol.MethodSessionFork, s.handleSessionFork)
 	s.registerSessionAware(conn, protocol.MethodSessionPromote, s.handleSessionPromote)
+	s.registerSessionAware(conn, protocol.MethodSessionRewind, s.handleSessionRewind)
 	s.registerGuarded(conn, protocol.MethodSessionAttach, func(ctx context.Context, raw json.RawMessage) (any, error) {
 		return s.handleSessionAttach(ctx, conn, raw)
 	})
@@ -2539,6 +2540,17 @@ func (s *Server) openSettingsDocs(ctx context.Context, scope config.SettingScope
 			return docs, storage.Workspace{}, rel, gErr
 		}
 		return nil, storage.Workspace{}, nil, err
+	}
+
+	if !ws.IsRemote() && storage.IsGeneralWorkspace(ws.Root) {
+		if scope == config.ScopeProject {
+			return nil, storage.Workspace{}, nil, &jsonrpc.RPCError{
+				Code:    protocol.ErrCodeWorkspaceReq,
+				Message: config.ErrNoProjectScope.Error(),
+			}
+		}
+		docs, rel, gErr := s.storeReg.OpenDocuments("")
+		return docs, storage.Workspace{}, rel, gErr
 	}
 
 	var rel func()

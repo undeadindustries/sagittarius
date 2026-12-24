@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
@@ -12,14 +13,21 @@ import (
 type mockSession struct {
 	tools []*sdkmcp.Tool
 	calls int
+	err   error
 }
 
 func (m *mockSession) ListTools(context.Context, *sdkmcp.ListToolsParams) (*sdkmcp.ListToolsResult, error) {
 	return &sdkmcp.ListToolsResult{Tools: m.tools}, nil
 }
 
-func (m *mockSession) CallTool(_ context.Context, params *sdkmcp.CallToolParams) (*sdkmcp.CallToolResult, error) {
+func (m *mockSession) CallTool(ctx context.Context, params *sdkmcp.CallToolParams) (*sdkmcp.CallToolResult, error) {
 	m.calls++
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if m.err != nil {
+		return nil, m.err
+	}
 	return &sdkmcp.CallToolResult{
 		Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: "ok-" + params.Name}},
 	}, nil
@@ -71,6 +79,13 @@ func TestMCPListToolsMock(t *testing.T) {
 	}
 	if result["result"] != "ok-echo" {
 		t.Fatalf("Execute() result = %v, want ok-echo", result["result"])
+	}
+
+	// Canceled context must propagate ctx.Err() instead of returning nil error.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, cancelErr := tools[0].Execute(canceledCtx, map[string]any{}); !errors.Is(cancelErr, context.Canceled) {
+		t.Fatalf("Execute(canceled) err = %v, want context.Canceled", cancelErr)
 	}
 }
 

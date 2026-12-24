@@ -76,6 +76,9 @@ func resolveBraveAPIKey(ctx context.Context) (string, error) {
 }
 
 func (w *webSearchTool) Execute(ctx context.Context, args map[string]interface{}) (map[string]interface{}, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	query, ok := args[ParamQuery].(string)
 	if !ok || strings.TrimSpace(query) == "" {
 		return nil, fmt.Errorf("%s requires a non-empty string parameter %q", w.Name(), ParamQuery)
@@ -99,6 +102,9 @@ func (w *webSearchTool) Execute(ctx context.Context, args map[string]interface{}
 	case config.WebSearchBackendBrave:
 		res, err := w.runBraveSearch(ctx, query)
 		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
 			return map[string]interface{}{
 				"results": fmt.Sprintf("Error performing web search: %v", err),
 			}, nil
@@ -106,19 +112,34 @@ func (w *webSearchTool) Execute(ctx context.Context, args map[string]interface{}
 		return res, nil
 
 	case config.WebSearchBackendDuckDuckGo:
-		return w.runDDGSearch(ctx, query), nil
+		res := w.runDDGSearch(ctx, query)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		return res, nil
 
 	default:
 		// Auto cascade: Gemini -> Brave -> DuckDuckGo.
 		if w.hasGeminiSearch() {
-			return w.runGeminiSearch(ctx, query), nil
+			res := w.runGeminiSearch(ctx, query)
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+			return res, nil
 		}
 		if res, err := w.runBraveSearch(ctx, query); err == nil {
 			return res, nil
 		} else {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
 			slog.Debug("web search: brave backend unavailable, falling back to duckduckgo", "error", err)
 		}
-		return w.runDDGSearch(ctx, query), nil
+		res := w.runDDGSearch(ctx, query)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		return res, nil
 	}
 }
 

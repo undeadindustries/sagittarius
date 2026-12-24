@@ -5799,6 +5799,12 @@
         },
         "title": {
           "type": "string"
+        },
+        "upToMessageId": {
+          "type": "string"
+        },
+        "upToTurn": {
+          "type": "integer"
         }
       },
       "required": [
@@ -6139,6 +6145,60 @@
       ],
       "type": "object"
     },
+    "SessionRewindParams": {
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        },
+        "targetMessageId": {
+          "type": "string"
+        },
+        "targetTurn": {
+          "type": "integer"
+        },
+        "undoFiles": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "sessionId",
+        "targetTurn"
+      ],
+      "type": "object"
+    },
+    "SessionRewindResult": {
+      "additionalProperties": false,
+      "properties": {
+        "promptText": {
+          "type": "string"
+        },
+        "revertedFiles": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "session": {
+          "$ref": "#/$defs/SessionHandle"
+        },
+        "turnsRemoved": {
+          "type": "integer"
+        },
+        "undoWarnings": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "promptText",
+        "session",
+        "turnsRemoved"
+      ],
+      "type": "object"
+    },
     "SessionSnapshotParams": {
       "additionalProperties": false,
       "properties": {
@@ -6186,6 +6246,12 @@
         },
         "transcriptStart": {
           "type": "integer"
+        },
+        "turns": {
+          "items": {
+            "$ref": "#/$defs/TurnAnchor"
+          },
+          "type": "array"
         }
       },
       "required": [
@@ -7082,6 +7148,9 @@
         "imageCount": {
           "type": "integer"
         },
+        "messageId": {
+          "type": "string"
+        },
         "plan": {
           "$ref": "#/$defs/PlanCard"
         },
@@ -7096,6 +7165,9 @@
         },
         "tool": {
           "$ref": "#/$defs/TranscriptTool"
+        },
+        "turn": {
+          "type": "integer"
         }
       },
       "required": [
@@ -7131,6 +7203,38 @@
       },
       "required": [
         "name"
+      ],
+      "type": "object"
+    },
+    "TurnAnchor": {
+      "additionalProperties": false,
+      "properties": {
+        "imageCount": {
+          "type": "integer"
+        },
+        "messageId": {
+          "type": "string"
+        },
+        "preview": {
+          "type": "string"
+        },
+        "promptText": {
+          "type": "string"
+        },
+        "trackedFiles": {
+          "type": "integer"
+        },
+        "transcriptIndex": {
+          "type": "integer"
+        },
+        "turn": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "preview",
+        "transcriptIndex",
+        "turn"
       ],
       "type": "object"
     },

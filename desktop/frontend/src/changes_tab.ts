@@ -115,6 +115,7 @@ export class ChangesTab implements PanelBodyTab {
   private inlineNotice: string | null = null;
 
   private undoStack: RejectUndoEntry[] = [];
+  private readonly undoingSeqs = new Set<number>();
   private pendingTarget: ChangesOpenTarget | null = null;
 
   constructor(cb: ChangesTabCallbacks) {
@@ -701,10 +702,12 @@ export class ChangesTab implements PanelBodyTab {
     const epoch = this.client.getEpoch();
     if (!(await this.guardCleanEditors(entry.paths))) return;
     if (this.client.getEpoch() !== epoch) return;
+    if (this.undoingSeqs.has(entry.seq)) return;
     if (this.undoStack[this.undoStack.length - 1]?.seq !== entry.seq) {
       this.cb.onShowToast("Undo the most recent rejection first.", true);
       return;
     }
+    this.undoingSeqs.add(entry.seq);
     try {
       const res = await this.client.undo(entry.seq, entry.count);
       if (!res || this.client.getEpoch() !== epoch) return;
@@ -721,6 +724,8 @@ export class ChangesTab implements PanelBodyTab {
       this.undoStack = this.undoStack.filter((item) => item.seq !== entry.seq);
       this.renderToasts();
       this.cb.onShowToast(formatError(err), true);
+    } finally {
+      this.undoingSeqs.delete(entry.seq);
     }
   }
 

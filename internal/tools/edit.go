@@ -62,6 +62,9 @@ func (t *editTool) Declaration() provider.ToolDeclaration {
 func (t *editTool) RequiresConfirmation() bool { return true }
 
 func (t *editTool) Execute(ctx context.Context, args map[string]any) (map[string]any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	relPath, err := stringArg(args, ParamFilePath)
 	if err != nil {
 		return nil, err
@@ -96,6 +99,9 @@ func (t *editTool) Execute(ctx context.Context, args map[string]any) (map[string
 		if errors.Is(err, fs.ErrNotExist) {
 			if oldStr != "" {
 				return nil, fmt.Errorf("file %q does not exist, but old_string is not empty. To create a new file, old_string must be empty", relPath)
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
 			}
 			// Create new file
 			if err := host.MkdirAll(hostDir(absPath), 0o755); err != nil {
@@ -182,6 +188,9 @@ func (t *editTool) Execute(ctx context.Context, args map[string]any) (map[string
 		newContent = strings.Replace(content, matchedOld, newStr, 1)
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := host.WriteFile(absPath, []byte(newContent), 0o644); err != nil {
 		return nil, fmt.Errorf("failed to write file: %w", err)
 	}

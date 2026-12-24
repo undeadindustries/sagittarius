@@ -142,18 +142,30 @@ func (w *webFetchTool) executeDefault(ctx context.Context, args map[string]inter
 	xmlBuilder.WriteString("</authorized_urls>")
 
 	if w.utilityClient != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		text, _, err := w.utilityClient.FetchURLContext(ctx, xmlBuilder.String())
 		if err == nil {
 			return map[string]interface{}{
 				"results": text,
 			}, nil
 		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 	}
 
 	var fallbackTexts []string
 	for _, u := range fetchURLs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		data, err := web.FetchURL(ctx, u, w.maxFetchBytes)
 		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
 			fallbackTexts = append(fallbackTexts, fmt.Sprintf("Error fetching %s: %v", u, err))
 			continue
 		}
@@ -164,12 +176,18 @@ func (w *webFetchTool) executeDefault(ctx context.Context, args map[string]inter
 	combined := strings.Join(fallbackTexts, "\n\n")
 
 	if w.utilityClient != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		summaryPrompt := fmt.Sprintf("Based on the following fetched content, please answer this prompt:\n%s\n\nFetched Content:\n%s", prompt, combined)
 		summary, err := w.utilityClient.Summarize(ctx, summaryPrompt)
 		if err == nil {
 			return map[string]interface{}{
 				"results": summary,
 			}, nil
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
 		}
 	}
 

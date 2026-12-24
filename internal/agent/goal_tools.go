@@ -286,6 +286,9 @@ func (t *updateGoalTool) transitionInterviewToActive(
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		case ans := <-replyCh:
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			if ans.Index < 0 && strings.TrimSpace(ans.Text) == "" {
 				return nil, &tools.ToolError{
 					Code:    tools.ErrCodeApprovalTimeout,

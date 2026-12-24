@@ -316,10 +316,6 @@ export class QuickOpenController {
           }
         } catch (err) {
           this.cb.onToast(`Quick Open index failed: ${formatError(err)}`, true);
-          if (this.cb.fsClient.epoch() === curEpoch && this.cachedPaths === null) {
-            this.cachedEpoch = curEpoch;
-            this.cachedPaths = [];
-          }
         } finally {
           if (this.loadingPromise === run) {
             this.loadingPromise = null;

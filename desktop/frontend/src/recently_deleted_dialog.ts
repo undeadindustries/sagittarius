@@ -179,6 +179,7 @@ export function openRecentlyDeletedDialog(deps: RecentlyDeletedDialogDeps): void
   };
 
   const reload = async () => {
+    currentItems = [];
     clearNode(listEl);
     actionButtons = [];
     emptyAllBtn.disabled = true;
@@ -189,7 +190,9 @@ export function openRecentlyDeletedDialog(deps: RecentlyDeletedDialogDeps): void
       const items = await deps.listTrash();
       renderItems(items);
     } catch (err) {
+      currentItems = [];
       clearNode(listEl);
+      syncButtonsDisabled();
       listEl.appendChild(
         el("div", {
           className: "text-danger small py-3",

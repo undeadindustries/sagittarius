@@ -101,6 +101,9 @@ type DesktopUIState struct {
 	ShowArchivedProjects []string `json:"showArchivedProjects"`
 	// Panel holds collapsible right-panel geometry and per-workspace tabs/tree state.
 	Panel *PanelUIState `json:"panel,omitempty"`
+	// StickyPromptHidden remembers whether the user minimized the sticky active
+	// prompt bar at the top of the conversation area.
+	StickyPromptHidden bool `json:"stickyPromptHidden,omitempty"`
 }
 
 // desktopStateDir returns the active global Sagittarius directory (honoring
@@ -167,6 +170,7 @@ func normalizeUIState(in DesktopUIState) DesktopUIState {
 		CollapsedHosts:       normalizeKeyList(in.CollapsedHosts),
 		ShowArchivedProjects: normalizeKeyList(in.ShowArchivedProjects),
 		Panel:                normalizePanelState(in.Panel),
+		StickyPromptHidden:   in.StickyPromptHidden,
 	}
 }
 

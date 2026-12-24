@@ -267,3 +267,126 @@ func TestTurnCancelStopsRemainingSequentialTools(t *testing.T) {
 		}
 	}
 }
+
+type swallowingCancelTool struct {
+	started chan struct{}
+}
+
+func (t *swallowingCancelTool) Name() string               { return "swallow_cancel" }
+func (t *swallowingCancelTool) Description() string        { return "swallows cancel" }
+func (t *swallowingCancelTool) RequiresConfirmation() bool { return false }
+func (t *swallowingCancelTool) Declaration() provider.ToolDeclaration {
+	return provider.ToolDeclaration{Name: t.Name()}
+}
+func (t *swallowingCancelTool) Execute(ctx context.Context, _ map[string]any) (map[string]any, error) {
+	close(t.started)
+	<-ctx.Done()
+	// Simulate a tool wrapper that returns an inline error map with nil error.
+	return map[string]any{"error": ctx.Err().Error()}, nil
+}
+
+func TestTurnCancelPropagatesEvenWhenToolSwallowsError(t *testing.T) {
+	t.Parallel()
+
+	tool := &swallowingCancelTool{started: make(chan struct{})}
+	registry := &Registry{
+		byName:  map[string]Tool{tool.Name(): tool},
+		aliases: map[string]string{},
+	}
+	s := NewScheduler(registry, Policy{}, false, nil, nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	type outcome struct {
+		responses []provider.FunctionResponse
+		err       error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		responses, err := s.Execute(ctx, []provider.ToolCall{
+			{ID: "c1", Name: tool.Name()},
+		}, func(ui.StreamEvent) {})
+		done <- outcome{responses, err}
+	}()
+
+	<-tool.started
+	cancel()
+	got := <-done
+	if !errors.Is(got.err, context.Canceled) {
+		t.Fatalf("Execute err = %v, want context.Canceled even when tool returned nil error", got.err)
+	}
+	if len(got.responses) != 1 || got.responses[0].CallID != "c1" {
+		t.Fatalf("responses = %+v, want c1 preserved", got.responses)
+	}
+}
+
+type confirmRequiredTool struct {
+	name string
+	ran  bool
+}
+
+func (t *confirmRequiredTool) Name() string               { return t.name }
+func (t *confirmRequiredTool) Description() string        { return "confirm required tool" }
+func (t *confirmRequiredTool) RequiresConfirmation() bool { return true }
+func (t *confirmRequiredTool) Declaration() provider.ToolDeclaration {
+	return provider.ToolDeclaration{Name: t.name}
+}
+func (t *confirmRequiredTool) Execute(_ context.Context, _ map[string]any) (map[string]any, error) {
+	t.ran = true
+	return map[string]any{"ok": true}, nil
+}
+
+// TestBeforeToolHookFailsClosedOnCancel proves that canceling ctx while a
+// BeforeTool hook runs aborts execution instead of failing open into the tool.
+func TestBeforeToolHookFailsClosedOnCancel(t *testing.T) {
+	t.Parallel()
+
+	tool := &confirmRequiredTool{name: "mutator_probe"}
+	registry := &Registry{
+		byName:  map[string]Tool{tool.Name(): tool},
+		aliases: map[string]string{},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	s := NewScheduler(registry, Policy{Mode: ApprovalYolo}, true, nil, nil,
+		WithHooks(func(hCtx context.Context, _ string, _ map[string]any) (map[string]any, bool, string, error) {
+			cancel()
+			return nil, false, "", hCtx.Err()
+		}, nil),
+	)
+
+	_, err := s.Execute(ctx, []provider.ToolCall{{ID: "c1", Name: tool.Name()}}, func(ui.StreamEvent) {})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Execute err = %v, want context.Canceled", err)
+	}
+	if tool.ran {
+		t.Fatal("tool executed despite BeforeTool hook cancellation")
+	}
+}
+
+// TestRequestApprovalPrefersContextCanceledOverAfterFuncReply proves that when
+// both ctx.Done() and a synthetic ConfirmDeny on ConfirmReply become ready
+// simultaneously (as with daemon context.AfterFunc), requestApproval returns
+// ctx.Err() deterministically instead of ConfirmDeny.
+func TestRequestApprovalPrefersContextCanceledOverAfterFuncReply(t *testing.T) {
+	t.Parallel()
+
+	tool := &confirmRequiredTool{name: "confirm_probe"}
+	registry := &Registry{
+		byName:  map[string]Tool{tool.Name(): tool},
+		aliases: map[string]string{},
+	}
+	s := NewScheduler(registry, Policy{Mode: ApprovalDefault}, true, nil, nil)
+
+	for range 20 {
+		ctx, cancel := context.WithCancel(context.Background())
+		emit := func(ev ui.StreamEvent) {
+			if ev.Type == ui.StreamToolConfirm && ev.ConfirmReply != nil {
+				cancel()
+				ev.ConfirmReply <- ui.ConfirmDeny
+			}
+		}
+		_, err := s.requestApproval(ctx, tool.Name(), tool.Name(), "c1", nil, emit, false, false)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("requestApproval err = %v, want context.Canceled", err)
+		}
+	}
+}

@@ -88,6 +88,61 @@ export function btn(
   return b;
 }
 
+/**
+ * Binds an urgent action button (such as Stop / Cancel) so primary mouse-down
+ * fires immediately in WebKit (`WKWebView`) without waiting for `mouseup`.
+ * In `WKWebView`, synthesized `click` events are silently dropped whenever
+ * streaming output, footer metrics, or input blur shifts layout by even a few
+ * pixels between `mousedown` and `mouseup`. Keyboard activation (`Space` /
+ * `Enter`) and programmatic `.click()` calls continue to work via `click`
+ * while the trailing `click` from an already-handled `mousedown` is suppressed.
+ */
+export function bindImmediatePress(
+  button: HTMLButtonElement,
+  onPress: (ev: MouseEvent) => void,
+): void {
+  let suppressNextPointerClick = false;
+  const clearSuppression = (): void => {
+    suppressNextPointerClick = false;
+  };
+  button.addEventListener("mousedown", (ev) => {
+    if ((ev.button ?? 0) !== 0 || button.disabled) {
+      return;
+    }
+    ev.preventDefault?.();
+    ev.stopPropagation?.();
+    suppressNextPointerClick = true;
+    if (typeof window !== "undefined") {
+      window.addEventListener("blur", clearSuppression, { once: true });
+      window.addEventListener(
+        "mouseup",
+        (upEv) => {
+          if (upEv.target !== button && !button.contains(upEv.target as Node | null)) {
+            suppressNextPointerClick = false;
+          }
+        },
+        { once: true, capture: true },
+      );
+    }
+    onPress(ev);
+  });
+  button.addEventListener("click", (ev) => {
+    if (button.disabled) {
+      return;
+    }
+    // Keyboard activation reports detail === 0; only suppress pointer clicks
+    // whose preceding mousedown already invoked onPress.
+    if ((ev.detail ?? 0) > 0 && suppressNextPointerClick) {
+      suppressNextPointerClick = false;
+      ev.preventDefault?.();
+      ev.stopPropagation?.();
+      return;
+    }
+    suppressNextPointerClick = false;
+    onPress(ev);
+  });
+}
+
 export function clearNode(node: Element): void {
   while (node.firstChild) {
     node.removeChild(node.firstChild);

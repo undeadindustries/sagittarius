@@ -1315,7 +1315,7 @@ export async function openProviderConfigModal(opts: OpenProviderConfigOptions): 
     const controls = new Map<string, HTMLInputElement | HTMLSelectElement>();
     const initialVals = new Map<string, string>();
     let presetSel: HTMLSelectElement | null = null;
-    const initialPreset = resolveScopedSystemPromptPreset(
+    let initialPreset = resolveScopedSystemPromptPreset(
       scopedVals,
       promptPresets,
       scope === "project" ? globalVals["personality"] ?? "" : "",
@@ -1355,7 +1355,7 @@ export async function openProviderConfigModal(opts: OpenProviderConfigOptions): 
       const inputId = `adv-${p.id}-${k}`;
       const meta = describeProviderSetting(p.id, k);
       const hintText = settingPlaceholderHint(k, { scope, globalVals, effVals, meta });
-      const curVal = scopedVals[k] ?? "";
+      const curVal = (GLOBAL_ONLY_PROVIDER_KEYS.has(k) ? globalVals[k] : scopedVals[k]) ?? "";
       initialVals.set(k, curVal);
 
       let control: HTMLInputElement | HTMLSelectElement;
@@ -1458,6 +1458,7 @@ export async function openProviderConfigModal(opts: OpenProviderConfigOptions): 
             } else {
               await rpc.providersSetting({ sessionId, providerId: p.id, scope, systemPromptPreset: presetSel.value });
             }
+            initialPreset = presetSel.value;
           }
           for (const [k, ctrl] of controls.entries()) {
             const nextVal = ctrl.value.trim();
@@ -1469,6 +1470,7 @@ export async function openProviderConfigModal(opts: OpenProviderConfigOptions): 
             } else {
               await rpc.providersSetting({ sessionId, providerId: p.id, scope: targetScope, key: k, value: nextVal });
             }
+            initialVals.set(k, nextVal);
           }
           await refreshProviderAndParent(`Saved advanced settings (${scope} scope).`, false, "advanced");
         } catch (e) {

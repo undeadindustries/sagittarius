@@ -9,14 +9,21 @@ import {
   forceStopAvailable,
 } from "./composer.ts";
 import { confirmAction } from "./confirm.ts";
-import { btn, clearNode, el, isIMEComposing, setTextIfChanged } from "./dom.ts";
+import {
+  bindImmediatePress,
+  btn,
+  clearNode,
+  el,
+  isIMEComposing,
+  setTextIfChanged,
+} from "./dom.ts";
 import {
   brailleSpinnerFrame,
   formatToolDisplay,
   spinnerColorHex,
 } from "./format.ts";
 import { buildInteractionCardDom } from "./interaction_card.ts";
-import { renderMarkdownInto } from "./markdown.ts";
+import { patchMarkdownInto, renderMarkdownInto } from "./markdown.ts";
 import { btwTabId } from "./panel_tabs.ts";
 import type { PanelBodyTab } from "./right_panel.ts";
 import {
@@ -244,7 +251,12 @@ export class SideQuestionTab implements PanelBodyTab {
       this.titleInputEl,
     ]);
 
-    this.stopBtnEl = btn("Stop", "btn btn-sm btn-outline-warning sag-btw-stop-btn", () => {
+    this.stopBtnEl = el("button", {
+      className: "btn btn-sm btn-outline-warning sag-btw-stop-btn",
+      text: "Stop",
+      attrs: { type: "button" },
+    });
+    bindImmediatePress(this.stopBtnEl, () => {
       const snap = this.opts.getState();
       const cancelAt = snap.cancelRequestedAtMs || this.localCancelRequestedAtMs;
       const force = snap.stopping && forceStopAvailable(cancelAt, Date.now());
@@ -938,10 +950,12 @@ export class SideQuestionTab implements PanelBodyTab {
                 ".sag-btw-assistant-body",
               );
               if (mdContainer) {
-                clearNode(mdContainer);
-                renderMarkdownInto(mdContainer, assistantText, (code) => {
-                  void this.opts.onCopyText(code);
-                });
+                patchMarkdownInto(mdContainer, assistantText, (code) =>
+                  this.opts.onCopyText(code).then(
+                    () => true,
+                    () => false,
+                  ),
+                );
               }
             }
           }

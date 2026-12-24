@@ -2,6 +2,7 @@ package contextmgmt
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -767,7 +768,9 @@ func (m *Manager) applyBudgetCompression(ctx context.Context, history []Message,
 	}
 	res, err := m.compressor.Compress(ctx, opts)
 	if err != nil {
-		m.setFailedCompression(true)
+		if ctx.Err() == nil && !errors.Is(err, context.Canceled) {
+			m.setFailedCompression(true)
+		}
 		m.logger.Warn("context: compression failed", "error", err)
 		return history, false, res.Info, err
 	}

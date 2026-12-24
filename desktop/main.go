@@ -79,6 +79,8 @@ func main() {
 		os.Exit(runSmokeBootstrap(launch))
 	}
 
+	enableWebViewFirstMouse()
+
 	assets, err := assetOptions()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "sagittarius-desktop: load embedded assets:", err)

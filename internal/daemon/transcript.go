@@ -91,6 +91,12 @@ func (c *transcriptCache) put(path string, fi fs.FileInfo, page transcriptPage) 
 	}
 }
 
+func (c *transcriptCache) invalidate() {
+	c.mu.Lock()
+	c.entry = nil
+	c.mu.Unlock()
+}
+
 // fullTranscript returns the complete UI transcript for the session. It
 // prefers the JSONL file because the file keeps every turn, including ones
 // context compression removed from Runner history; it falls back to Runner
@@ -272,22 +278,81 @@ func buildTranscriptFromRecord(rec *session.ConversationRecord) []protocol.Trans
 	}
 
 	out := make([]protocol.TranscriptEntry, 0, len(rec.Messages))
+	turnNum := 0
 	for mi := range rec.Messages {
 		msg := &rec.Messages[mi]
 		switch msg.Type {
 		case session.MessageTypeUser:
 			if e, ok := userTranscriptEntry(msg); ok {
+				turnNum++
+				e.Turn = turnNum
+				e.MessageID = msg.ID
 				out = append(out, e)
 			}
 		case session.MessageTypeModel:
+			before := len(out)
 			out = appendModelEntries(out, msg, nextResult)
+			for i := before; i < len(out); i++ {
+				out[i].Turn = turnNum
+			}
 		case session.MessageTypeInfo, session.MessageTypeWarning, session.MessageTypeError:
 			if text := strings.TrimSpace(partsText(msg.Content)); text != "" {
-				out = append(out, protocol.TranscriptEntry{Role: "info", Text: text})
+				out = append(out, protocol.TranscriptEntry{Role: "info", Text: text, Turn: turnNum})
 			}
 		}
 	}
 	return out
+}
+
+const (
+	turnAnchorPreviewMaxRunes = 240
+	turnAnchorPromptMaxRunes  = 4096
+)
+
+// buildTurnAnchors extracts a lightweight, full-conversation turn index from
+// entries so clients can render the turn-navigation dot rail and sticky prompt
+// bar even when earlier transcript pages have not been fetched yet.
+func buildTurnAnchors(entries []protocol.TranscriptEntry, turnFileCounts map[int]int) []protocol.TurnAnchor {
+	var anchors []protocol.TurnAnchor
+	turnSeq := 0
+	for idx, e := range entries {
+		if e.Role != "user" && e.Role != "plan_proceed" && e.Role != "plan_feedback" {
+			continue
+		}
+		turnSeq++
+		tNum := e.Turn
+		if tNum <= 0 {
+			tNum = turnSeq
+		}
+		singleLine := strings.Join(strings.Fields(e.Text), " ")
+		if singleLine == "" && e.ImageCount > 0 {
+			singleLine = "(attachment)"
+		}
+		anchors = append(anchors, protocol.TurnAnchor{
+			Turn:            tNum,
+			MessageID:       e.MessageID,
+			Preview:         truncateRunesTranscript(singleLine, turnAnchorPreviewMaxRunes),
+			PromptText:      truncateRunesTranscript(e.Text, turnAnchorPromptMaxRunes),
+			ImageCount:      e.ImageCount,
+			TranscriptIndex: idx,
+			TrackedFiles:    turnFileCounts[tNum],
+		})
+	}
+	return anchors
+}
+
+func truncateRunesTranscript(s string, maxRunes int) string {
+	if maxRunes <= 0 || len(s) <= maxRunes {
+		return s
+	}
+	count := 0
+	for i := range s {
+		if count == maxRunes {
+			return s[:i] + "…"
+		}
+		count++
+	}
+	return s
 }
 
 // partsText joins a message's text parts the way the live UI concatenated them.

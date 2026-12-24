@@ -47,7 +47,15 @@ import { ExplorerActionsController } from "./explorer_actions.ts";
 import { FileTree } from "./file_tree.ts";
 import { WorkspaceFSClient } from "./fs_client.ts";
 import { classifyExternalChange } from "./fs_watch_model.ts";
-import { btn, clearNode, el, formatError, isIMEComposing, setTextIfChanged } from "./dom.ts";
+import {
+  bindImmediatePress,
+  btn,
+  clearNode,
+  el,
+  formatError,
+  isIMEComposing,
+  setTextIfChanged,
+} from "./dom.ts";
 import {
   combineQueued,
   composerHeightPx,
@@ -65,6 +73,19 @@ import {
 } from "./composer.ts";
 import { buildInteractionCardDom } from "./interaction_card.ts";
 import { chooseAction, confirmAction, promptInput, type ChoiceButton } from "./confirm.ts";
+import {
+  confirmForkFromTurnModal,
+  confirmRewindToTurnModal,
+} from "./prompt_actions_modal.ts";
+import {
+  JUMP_TO_BOTTOM_THRESHOLD_PX,
+  canRewindTurn,
+  computeVisibleDotWindow,
+  deriveSessionTurns,
+  resolveActiveTurnFromScroll,
+  type MeasuredTurnOffset,
+  type TurnNavItem,
+} from "./turn_nav.ts";
 import {
   brailleSpinnerFrame,
   clampFontSizePx,
@@ -325,6 +346,7 @@ interface SideQuestionRecord {
   stopping: boolean;
   startedAtMs: number;
   cancelRequestedAtMs: number;
+  sendAbortSeq: number;
   updatedAtMs: number;
   tab: SideQuestionTab | null;
 }
@@ -468,7 +490,19 @@ export class WorkspaceController {
   private sidebarHostEl!: HTMLElement;
   private sidebarListEl!: HTMLElement;
   private topbarEl!: HTMLElement;
+  private transcriptStageEl!: HTMLElement;
+  private stickyPromptBarEl!: HTMLElement;
+  private stickyPromptShowPillEl!: HTMLButtonElement;
+  private turnRailEl!: HTMLElement;
+  private turnRailTooltipEl!: HTMLElement;
+  private jumpBottomBtnEl!: HTMLButtonElement;
   private transcriptEl!: HTMLElement;
+  private stickyPromptHidden = false;
+  private stickyPromptExpanded = false;
+  private cachedNavTurns: TurnNavItem[] = [];
+  private lastTurnRailSig = "";
+  private lastStickyPromptSig = "";
+  private navScrollRafId: number | null = null;
   private loadingEl!: HTMLElement;
   private loadingLabelEl!: HTMLElement;
   /** Active session/provision loading tasks; the top entry drives the overlay. */
@@ -544,6 +578,22 @@ export class WorkspaceController {
   private uiStateSaveTimer: ReturnType<typeof setTimeout> | null = null;
   /** Per-session open plan viewer tabs so switching sessions restores the right pane. */
   private sessionDocTabs = new Map<string, { tabs: PlanViewerTab[]; activeId: string | null }>();
+  /** Monotonic per-session generation counter used to abort in-flight pre-turn sends (`Sending…` / `Reconnecting…`). */
+  private readonly pendingSendAbortSeq = new Map<string, number>();
+  /** Monotonic per-session token identifying the current owner of `cur.pendingOpLabel`. */
+  private readonly pendingOpSeq = new Map<string, number>();
+  /** Active pre-turn prompt RPC metadata so clicking `Stop` rolls back immediately without waiting for network timeout. */
+  private readonly inFlightPreTurnPrompt = new Map<
+    string,
+    {
+      abortGen: number;
+      userItemId: string;
+      prompt: QueuedPrompt;
+      rawComposer: string | null;
+      optimisticReconnect: boolean;
+      resolveAbort: () => void;
+    }
+  >();
   /** Isolated Side Question (/btw) threads keyed by child sessionId or "draft:<n>". */
   private sideQuestions = new Map<string, SideQuestionRecord>();
   /** Open btw:* tab keys per parent conversation so switching chats swaps them cleanly. */
@@ -688,6 +738,25 @@ export class WorkspaceController {
     if (cur) return cur.handle.hostId ?? "";
     if (this.activeRoot) return this.activeHostId;
     return this.projects[0]?.hostId ?? "";
+  }
+
+  /**
+   * Returns the workspace target for Settings dialogs. General Chat
+   * (`~/.sagittarius/general`) and empty-window states have no project scope
+   * and must never fall back to `projects[0]`.
+   */
+  public getSettingsTargetWorkspace(): { root: string; hostId: string } {
+    const cur = this.getActiveSession();
+    if (cur) {
+      if (cur.handle.general) {
+        return { root: "", hostId: "" };
+      }
+      return { root: cur.handle.root, hostId: cur.handle.hostId ?? "" };
+    }
+    if (this.activeRoot) {
+      return { root: this.activeRoot, hostId: this.activeHostId };
+    }
+    return { root: "", hostId: "" };
   }
 
   public getRemoteHosts(): RemoteHostItem[] {
@@ -1122,6 +1191,7 @@ export class WorkspaceController {
       this.collapsedProjects = new Set(boot.uiState?.collapsedProjects ?? []);
       this.collapsedHosts = new Set(boot.uiState?.collapsedHosts ?? []);
       this.showArchivedProjects = new Set(boot.uiState?.showArchivedProjects ?? []);
+      this.stickyPromptHidden = Boolean(boot.uiState?.stickyPromptHidden);
       this.hydratePanelUIState(boot.uiState?.panel);
       this.projects = boot.projects ?? [];
       this.sessionSummaries = boot.sessions ?? [];
@@ -1747,14 +1817,21 @@ export class WorkspaceController {
       args = next;
     }
 
-    cur.pendingOpLabel = cur.handle.status.warmingUp
+    const opLabel = cur.handle.status.warmingUp
       ? "Connecting MCP servers…"
       : `Running /${cleanOp}…`;
-    cur.pendingOpStartedAtMs = Date.now();
+    const opToken = this.beginPendingOp(cur, opLabel);
+    const abortGen = this.currentPendingSendAbort(sessionId);
     this.scheduleRender();
 
     try {
       const res = await rpc.opsInvoke({ sessionId, op, args });
+      if (this.currentPendingSendAbort(sessionId) !== abortGen) {
+        if (res.turnId) {
+          void rpc.cancel(sessionId, res.turnId).catch(() => undefined);
+        }
+        return false;
+      }
       if (res.updateNeedsSudo) {
         this.handleUpdateNeedsSudo(cur, res.updateNeedsSudo, opts);
         return false;
@@ -1795,6 +1872,9 @@ export class WorkspaceController {
       await this.afterSlashOp(sessionId, cleanOp, args);
       return true;
     } catch (err) {
+      if (this.currentPendingSendAbort(sessionId) !== abortGen) {
+        return false;
+      }
       const msg = formatError(err);
       if (
         cleanOp === "undo" &&
@@ -1803,8 +1883,7 @@ export class WorkspaceController {
         msg.includes("modified since agent wrote it")
       ) {
         const forceArgs = args.trim() ? `--force ${args.trim()}` : "--force";
-        cur.pendingOpLabel = "";
-        cur.pendingOpStartedAtMs = 0;
+        this.clearPendingOpIfCurrent(cur, opToken);
         this.scheduleRender();
         const overwrite = await confirmAction({
           title: "File changed since Sagittarius edited it",
@@ -1821,12 +1900,18 @@ export class WorkspaceController {
       this.showToast(msg, true);
       return false;
     } finally {
-      cur.pendingOpLabel = "";
-      cur.pendingOpStartedAtMs = 0;
+      const wasAborted = this.currentPendingSendAbort(sessionId) !== abortGen;
+      const owned = this.clearPendingOpIfCurrent(cur, opToken);
       this.scheduleRender();
-      // An op that started no turn would otherwise strand prompts queued
-      // while it ran; turn-starting ops drain on their turn_done instead.
-      if (!cur.activeTurnId) void this.drainQueue(cur);
+      if (wasAborted) {
+        if (!cur.activeTurnId && cur.queued.length > 0) {
+          this.restoreQueuedForSession(cur);
+        }
+      } else if (owned && !cur.activeTurnId && !cur.pendingOpLabel) {
+        // An op that started no turn would otherwise strand prompts queued
+        // while it ran; turn-starting ops drain on their turn_done instead.
+        void this.drainQueue(cur);
+      }
     }
   }
 
@@ -2095,42 +2180,153 @@ export class WorkspaceController {
     }
   }
 
+  private beginPendingOp(cur: SessionViewState, label: string, startedAtMs = Date.now()): number {
+    const sid = cur.handle.sessionId;
+    const token = (this.pendingOpSeq.get(sid) ?? 0) + 1;
+    this.pendingOpSeq.set(sid, token);
+    cur.pendingOpLabel = label;
+    cur.pendingOpStartedAtMs = startedAtMs;
+    return token;
+  }
+
+  private clearPendingOpIfCurrent(cur: SessionViewState, token: number): boolean {
+    const sid = cur.handle.sessionId;
+    if ((this.pendingOpSeq.get(sid) ?? 0) !== token) {
+      return false;
+    }
+    cur.pendingOpLabel = "";
+    cur.pendingOpStartedAtMs = 0;
+    return true;
+  }
+
+  private currentPendingSendAbort(sessionId: string): number {
+    return this.pendingSendAbortSeq.get(sessionId) ?? 0;
+  }
+
+  private bumpPendingSendAbort(sessionId: string): number {
+    const next = (this.pendingSendAbortSeq.get(sessionId) ?? 0) + 1;
+    this.pendingSendAbortSeq.set(sessionId, next);
+    return next;
+  }
+
+  private restoreAbortedOrFailedPrompt(
+    cur: SessionViewState,
+    prompt: QueuedPrompt,
+    rawComposer: string | null,
+  ): void {
+    const sid = cur.handle.sessionId;
+    const canRestoreDirectly =
+      rawComposer !== null &&
+      sid === this.activeSessionId &&
+      this.composerInput.value.trim() === "" &&
+      this.attachedImages.length === 0 &&
+      this.composerChips.length === 0;
+    if (canRestoreDirectly) {
+      this.restoreToComposer(rawComposer, prompt.images);
+      return;
+    }
+    cur.queued.unshift(prompt);
+    this.scheduleComposerDraftSync(sid);
+  }
+
+  private restoreQueuedForSession(cur: SessionViewState): void {
+    const queued = combineQueued(cur.queued);
+    cur.queued = [];
+    const sid = cur.handle.sessionId;
+    if (!queued) {
+      this.scheduleComposerDraftSync(sid);
+      return;
+    }
+    if (sid === this.activeSessionId) {
+      this.scheduleComposerDraftSync(sid);
+      this.restoreToComposer(queued.text, queued.images);
+      return;
+    }
+    const existingText = this.sessionComposerText.get(sid) ?? "";
+    const mergedText =
+      existingText.trim() && queued.text
+        ? `${existingText}\n\n${queued.text}`
+        : existingText.trim()
+          ? existingText
+          : queued.text;
+    this.sessionComposerText.set(sid, mergedText);
+    if (queued.images.length > 0) {
+      const prevImgs = this.sessionAttachedImages.get(sid) ?? [];
+      this.sessionAttachedImages.set(sid, [...prevImgs, ...queued.images]);
+    }
+    this.scheduleComposerDraftSync(sid);
+  }
+
   public async cancelActiveTurn(): Promise<void> {
     const cur = this.getActiveSession();
-    if (!cur || !cur.activeTurnId) return;
+    if (!cur) return;
+    const sid = cur.handle.sessionId;
+    if (!cur.activeTurnId) {
+      if (cur.pendingOpLabel) {
+        this.bumpPendingSendAbort(sid);
+        this.pendingOpSeq.set(sid, (this.pendingOpSeq.get(sid) ?? 0) + 1);
+        cur.pendingOpLabel = "";
+        cur.pendingOpStartedAtMs = 0;
+        const inFlight = this.inFlightPreTurnPrompt.get(sid);
+        if (inFlight) {
+          this.inFlightPreTurnPrompt.delete(sid);
+          if (
+            inFlight.optimisticReconnect &&
+            (cur.handle.status.hostState ?? "").toLowerCase() === "reconnecting"
+          ) {
+            cur.handle.status = { ...cur.handle.status, hostState: "down" };
+            cur.hostReconnectStartedAtMs = 0;
+          }
+          removeTranscriptItem(cur, inFlight.userItemId);
+          this.restoreAbortedOrFailedPrompt(cur, inFlight.prompt, inFlight.rawComposer);
+          inFlight.resolveAbort();
+        }
+        if (cur.queued.length > 0 && !inFlight) {
+          this.restoreQueuedForSession(cur);
+        }
+        this.renderComposerControls();
+        this.scheduleRender();
+        // Also cancel any in-flight daemon StartPrompt / InvokeOperation.
+        void rpc.cancel(sid).catch(() => undefined);
+      }
+      return;
+    }
     if (cur.cancelRequestedAtMs > 0) {
       // Second Stop/Esc while the cancel drains: stop waiting (TUI double Esc).
       this.forceStopTurn(cur);
       return;
     }
     cur.cancelRequestedAtMs = Date.now();
+    this.renderCancelButton(cur);
     this.scheduleRender();
     // Re-render once the Force Stop threshold passes so the button relabels.
     window.setTimeout(() => this.scheduleRender(), FORCE_STOP_DELAY_MS + 50);
     try {
-      await rpc.cancel(cur.handle.sessionId, cur.activeTurnId);
+      await rpc.cancel(sid, cur.activeTurnId);
     } catch (err) {
-      cur.cancelRequestedAtMs = 0;
+      const msg = formatError(err);
+      const isGone = !cur.activeTurnId || /unknown session|no active turn/i.test(msg);
+      if (isGone) {
+        cur.cancelRequestedAtMs = 0;
+      }
+      this.renderCancelButton(cur);
       this.scheduleRender();
-      this.showToast(`Cancel failed: ${formatError(err)}`, true);
+      this.showToast(
+        isGone ? `Cancel failed: ${msg}` : `Cancel failed: ${msg}. Click Stop again to Force Stop.`,
+        true,
+      );
     }
   }
 
   /**
    * Gives up on a turn whose cancel has not drained. Queued prompts go back
-   * into the composer rather than being discarded, so nothing the user typed
-   * is lost; they decide whether to resend.
+   * into the composer (or inactive session draft) rather than being discarded,
+   * so nothing the user typed is lost; they decide whether to resend.
    */
   private forceStopTurn(cur: SessionViewState): void {
     const turnId = cur.activeTurnId;
     if (!abandonTurn(cur)) return;
-    const queued = combineQueued(cur.queued);
-    cur.queued = [];
-    if (queued && cur.handle.sessionId === this.activeSessionId) {
-      this.restoreToComposer(queued.text, queued.images);
-    } else {
-      this.scheduleComposerDraftSync(cur.handle.sessionId);
-    }
+    this.restoreQueuedForSession(cur);
     this.scheduleRender();
     void rpc.cancel(cur.handle.sessionId, turnId).catch(() => undefined);
   }
@@ -2633,13 +2829,8 @@ export class WorkspaceController {
       }
       void this.refreshLists();
       if (wasCancelRequested) {
-        if (state.queued.length > 0 && sid === this.activeSessionId) {
-          const queued = combineQueued(state.queued);
-          state.queued = [];
-          this.scheduleComposerDraftSync(sid);
-          if (queued) {
-            this.restoreToComposer(queued.text, queued.images);
-          }
+        if (state.queued.length > 0) {
+          this.restoreQueuedForSession(state);
         }
       } else {
         void this.drainQueue(state);
@@ -3473,14 +3664,14 @@ export class WorkspaceController {
       },
       { title: "Attach images, PDFs, HTML, code, text, or binary files (max 5 MiB)" },
     );
-    this.cancelBtn = btn(
-      CANCEL_LABEL_STOP,
-      "btn btn-sm btn-outline-danger",
-      () => {
-        void this.cancelActiveTurn();
-      },
-      { title: "Cancel active turn (Esc)" },
-    );
+    this.cancelBtn = el("button", {
+      className: "btn btn-sm btn-outline-danger",
+      text: CANCEL_LABEL_STOP,
+      attrs: { type: "button", title: "Cancel active turn (Esc)" },
+    });
+    bindImmediatePress(this.cancelBtn, () => {
+      void this.cancelActiveTurn();
+    });
     this.cancelBtn.hidden = true;
 
     this.sendBtn = btn(
@@ -3516,6 +3707,11 @@ export class WorkspaceController {
       );
       pillBtn.addEventListener("click", () => {
         this.closePopover();
+        const cur = this.getActiveSession();
+        if (cur?.pendingOpLabel) {
+          this.showToast("Wait for the current operation to finish.");
+          return;
+        }
         void this.invokeSlashOp("mode", m);
       });
       this.modePillRefs.set(m, { btn: pillBtn, labelSpan, pendingSpan });
@@ -3696,10 +3892,79 @@ export class WorkspaceController {
       ],
     );
 
+    this.stickyPromptBarEl = el("div", {
+      className: "sag-sticky-prompt",
+      attrs: { role: "region", "aria-label": "Current turn prompt" },
+    });
+    this.stickyPromptBarEl.hidden = true;
+
+    this.stickyPromptShowPillEl = el("button", {
+      className: "sag-sticky-prompt-show-pill",
+      text: "Prompt ▾",
+      attrs: {
+        type: "button",
+        title: "Show current turn prompt bar",
+        "aria-label": "Show current turn prompt bar",
+      },
+    });
+    this.stickyPromptShowPillEl.hidden = true;
+    bindImmediatePress(this.stickyPromptShowPillEl, () => {
+      this.stickyPromptHidden = false;
+      this.lastStickyPromptSig = "";
+      this.schedulePersistUIState();
+      this.syncTurnNavigation();
+    });
+
+    this.turnRailTooltipEl = el("div", {
+      className: "sag-turn-rail-tooltip",
+      attrs: { role: "tooltip" },
+    });
+    this.turnRailTooltipEl.hidden = true;
+
+    this.turnRailEl = el("nav", {
+      className: "sag-turn-rail",
+      attrs: { "aria-label": "Conversation turns" },
+    });
+    this.turnRailEl.hidden = true;
+    this.turnRailEl.addEventListener("mouseleave", () => {
+      this.turnRailTooltipEl.hidden = true;
+    });
+    this.turnRailEl.addEventListener("keydown", (ev) => {
+      this.handleTurnRailKeydown(ev);
+    });
+
+    this.jumpBottomBtnEl = el(
+      "button",
+      {
+        className: "sag-jump-bottom-btn",
+        attrs: {
+          type: "button",
+          "aria-label": "Jump to latest response",
+          title: "Jump to latest response",
+        },
+      },
+      [
+        this.createDownArrowSvg(),
+        el("span", { className: "sag-jump-bottom-pulse", attrs: { "aria-hidden": "true" } }),
+      ],
+    );
+    bindImmediatePress(this.jumpBottomBtnEl, () => {
+      this.scrollToLatestBottom();
+    });
+
+    this.transcriptStageEl = el("div", { className: "sag-transcript-stage" }, [
+      this.stickyPromptBarEl,
+      this.stickyPromptShowPillEl,
+      this.turnRailEl,
+      this.turnRailTooltipEl,
+      this.transcriptEl,
+      this.jumpBottomBtnEl,
+    ]);
+
     const workspace = el("div", { className: "sag-workspace" }, [
       this.topbarEl,
       this.toastBannerEl,
-      this.transcriptEl,
+      this.transcriptStageEl,
       composerFooter,
       this.loadingEl,
     ]);
@@ -4168,7 +4433,7 @@ export class WorkspaceController {
           return;
         }
         const cur = this.getActiveSession();
-        if (cur?.activeTurnId) {
+        if (cur && (cur.activeTurnId || cur.pendingOpLabel)) {
           ev.preventDefault();
           void this.cancelActiveTurn();
         }
@@ -4992,18 +5257,9 @@ export class WorkspaceController {
   }
 
   /**
-   * Makes the sidebar row's session active, resuming it when needed, so
-   * slash-backed actions (rename, export) run against the right chat.
-   */
-  private async activateSummary(root: string, hostId: string, s: SessionSummary): Promise<boolean> {
-    if (this.activeSessionId === s.sessionId) return true;
-    return this.resumeAndActivate(root, s.sessionId, hostId);
-  }
-
-  /**
    * Resolves a live daemon sessionId for a sidebar row: returns s.sessionId
-   * directly when already live (preserving focus on the current chat), or
-   * resumes and attaches it first when only on disk.
+   * directly when already live, or resumes it on the daemon without stealing
+   * focus from the user's currently active chat.
    */
   private async ensureMenuSessionId(
     root: string,
@@ -5011,8 +5267,20 @@ export class WorkspaceController {
     s: SessionSummary,
   ): Promise<string | null> {
     if (s.live) return s.sessionId;
-    const ok = await this.activateSummary(root, hostId, s);
-    return ok && this.activeSessionId ? this.activeSessionId : null;
+    try {
+      const handle = await this.withRemoteBinaryCheck(() =>
+        rpc.sessionResume({
+          root,
+          ref: s.sessionId,
+          ...(hostId ? { hostId } : {}),
+        }),
+      );
+      return handle.sessionId || null;
+    } catch (err) {
+      if (err instanceof RemoteSkewCancelled) return null;
+      this.showToast(`Resume failed: ${formatError(err)}`, true);
+      return null;
+    }
   }
 
   private openSessionMenu(
@@ -5052,8 +5320,8 @@ export class WorkspaceController {
       {
         label: "Export trajectory (ATIF)",
         onSelect: () => {
-          void this.activateSummary(root, hostId, s).then((ok) => {
-            if (ok) return this.invokeSlashOp("export atif");
+          void this.ensureMenuSessionId(root, hostId, s).then((targetId) => {
+            if (targetId) return this.runSlashOpOn(targetId, "export atif", "");
             return undefined;
           });
         },
@@ -5283,14 +5551,9 @@ export class WorkspaceController {
   private async renameSession(root: string, hostId: string, s: SessionSummary): Promise<void> {
     const next = await this.promptSessionTitle(s.title ?? "");
     if (next === null) return;
-    if (s.live) {
-      // Live sessions accept ops directly, so renaming from the sidebar does
-      // not yank focus to a chat the user did not click into.
-      await this.runSlashOpOn(s.sessionId, "chat rename", next);
-      return;
-    }
-    if (!(await this.activateSummary(root, hostId, s))) return;
-    await this.invokeSlashOp("chat rename", next);
+    const targetId = await this.ensureMenuSessionId(root, hostId, s);
+    if (!targetId) return;
+    await this.runSlashOpOn(targetId, "chat rename", next);
   }
 
   private async deleteSession(
@@ -5563,6 +5826,7 @@ export class WorkspaceController {
     collapsedHosts: string[];
     showArchivedProjects: string[];
     panel: PanelUIState;
+    stickyPromptHidden: boolean;
   } {
     const geom = this.rightPanel.getPersistedSlice();
     const workspaces: Record<string, WorkspacePanelState> = {};
@@ -5573,6 +5837,7 @@ export class WorkspaceController {
       collapsedProjects: [...this.collapsedProjects],
       collapsedHosts: [...this.collapsedHosts],
       showArchivedProjects: [...this.showArchivedProjects],
+      stickyPromptHidden: this.stickyPromptHidden,
       panel: {
         collapsed: geom.collapsed,
         compactWidth: geom.compactWidth,
@@ -7521,6 +7786,10 @@ export class WorkspaceController {
               "Keep",
               "btn btn-sm sag-temp-keep-btn",
               () => {
+                if (cur.pendingOpLabel) {
+                  this.showToast("Wait for the current operation to finish.");
+                  return;
+                }
                 void this.invokeSlashOp("chat keep");
               },
               { title: "Save this chat permanently (/chat keep)" },
@@ -7688,6 +7957,7 @@ export class WorkspaceController {
         this.forceScrollBottom = false;
         this.transcriptEl.scrollTop = this.transcriptEl.scrollHeight;
       }
+      this.syncTurnNavigation();
     }
   }
 
@@ -7718,11 +7988,538 @@ export class WorkspaceController {
    * short to scroll.
    */
   private onTranscriptScroll(): void {
+    this.scheduleTurnNavSync();
     if (this.forceScrollBottom) return;
     if (this.transcriptEl.scrollTop >= WorkspaceController.HISTORY_PREFETCH_PX) return;
     const cur = this.getActiveSession();
     if (!cur || cur.historyStart <= 0 || cur.loadingHistory) return;
     void this.loadEarlierHistory(cur.handle.sessionId, false);
+  }
+
+  private scheduleTurnNavSync(): void {
+    if (this.navScrollRafId !== null) return;
+    this.navScrollRafId = window.requestAnimationFrame(() => {
+      this.navScrollRafId = null;
+      this.syncTurnNavigation();
+    });
+  }
+
+  private createDownArrowSvg(): SVGSVGElement {
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("viewBox", "0 0 16 16");
+    svg.setAttribute("width", "15");
+    svg.setAttribute("height", "15");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "1.8");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    svg.setAttribute("aria-hidden", "true");
+    const path = document.createElementNS(ns, "path");
+    path.setAttribute("d", "M8 3v9M4 8.5L8 12.5L12 8.5");
+    svg.appendChild(path);
+    return svg;
+  }
+
+  private scrollToLatestBottom(): void {
+    this.forceScrollBottom = false;
+    this.transcriptEl.scrollTo({
+      top: this.transcriptEl.scrollHeight,
+      behavior: "smooth",
+    });
+    this.scheduleTurnNavSync();
+  }
+
+  private measureLoadedTurnOffsets(turns: readonly TurnNavItem[]): MeasuredTurnOffset[] {
+    const measured: MeasuredTurnOffset[] = [];
+    for (let i = 0; i < turns.length; i++) {
+      const t = turns[i]!;
+      const domId = t.userDomItemId || t.firstResponseDomItemId;
+      if (!domId) continue;
+      const node = this.transcriptItemsEl.querySelector<HTMLElement>(
+        `[data-item-id="${CSS.escape(domId)}"]`,
+      );
+      if (!node) continue;
+      measured.push({ turnIndex: i, topPx: node.offsetTop });
+    }
+    return measured;
+  }
+
+  private syncTurnNavigation(): void {
+    const cur = this.getActiveSession();
+    if (!cur) {
+      this.cachedNavTurns = [];
+      this.turnRailEl.hidden = true;
+      this.turnRailTooltipEl.hidden = true;
+      this.stickyPromptBarEl.hidden = true;
+      this.stickyPromptShowPillEl.hidden = true;
+      this.jumpBottomBtnEl.classList.remove("is-visible", "is-streaming");
+      this.transcriptEl.classList.remove("has-turn-rail");
+      return;
+    }
+
+    const turns = deriveSessionTurns(cur);
+    this.cachedNavTurns = turns;
+
+    const distFromBottom =
+      this.transcriptEl.scrollHeight -
+      this.transcriptEl.scrollTop -
+      this.transcriptEl.clientHeight;
+    const showJump = distFromBottom > JUMP_TO_BOTTOM_THRESHOLD_PX;
+    this.jumpBottomBtnEl.classList.toggle("is-visible", showJump);
+    this.jumpBottomBtnEl.classList.toggle("is-streaming", Boolean(cur.activeTurnId));
+
+    if (turns.length === 0) {
+      this.turnRailEl.hidden = true;
+      this.turnRailTooltipEl.hidden = true;
+      this.stickyPromptBarEl.hidden = true;
+      this.stickyPromptShowPillEl.hidden = true;
+      this.transcriptEl.classList.remove("has-turn-rail");
+      return;
+    }
+
+    const measured = this.measureLoadedTurnOffsets(turns);
+    const activeIdx = resolveActiveTurnFromScroll(
+      measured,
+      turns.length,
+      this.transcriptEl.scrollTop,
+      this.transcriptEl.clientHeight,
+      this.transcriptEl.scrollHeight,
+    );
+    const activeTurn = turns[activeIdx] ?? turns[turns.length - 1]!;
+
+    this.renderTurnRail(cur, turns, activeIdx);
+    this.renderStickyPromptBar(cur, activeTurn, turns.length);
+  }
+
+  private renderTurnRail(
+    cur: SessionViewState,
+    turns: readonly TurnNavItem[],
+    activeIdx: number,
+  ): void {
+    const showRail = turns.length >= 2;
+    this.turnRailEl.hidden = !showRail;
+    this.transcriptEl.classList.toggle("has-turn-rail", showRail);
+    if (!showRail) {
+      this.turnRailTooltipEl.hidden = true;
+      this.lastTurnRailSig = "";
+      return;
+    }
+
+    const dots = computeVisibleDotWindow(turns.length, activeIdx);
+    const sig = `${cur.handle.sessionId}:${turns.length}:${activeIdx}:${dots.map((d) => `${d.turnIndex}:${d.fadeTier}`).join(",")}`;
+    if (sig === this.lastTurnRailSig) return;
+    this.lastTurnRailSig = sig;
+
+    clearNode(this.turnRailEl);
+    for (const spec of dots) {
+      const turnItem = turns[spec.turnIndex]!;
+      const dotEl = el("span", {
+        className: "sag-turn-dot",
+        attrs: { "aria-hidden": "true" },
+      });
+      const dotBtn = el(
+        "button",
+        {
+          className: spec.isActive ? "sag-turn-dot-btn is-active" : "sag-turn-dot-btn",
+          attrs: {
+            type: "button",
+            "data-turn-index": String(spec.turnIndex),
+            "data-fade": String(spec.fadeTier),
+            "aria-label": `Turn ${spec.turn} of ${turns.length}: ${turnItem.preview}`,
+            ...(spec.isActive ? { "aria-current": "true" } : {}),
+          },
+        },
+        [dotEl],
+      );
+
+      const showTip = (): void => {
+        const prefix =
+          spec.isEdgePager === "older"
+            ? `↑ Turn #${spec.turn} (earlier)`
+            : spec.isEdgePager === "newer"
+              ? `↓ Turn #${spec.turn} (newer)`
+              : `Turn #${spec.turn}`;
+        setTextIfChanged(this.turnRailTooltipEl, `${prefix} · ${turnItem.preview}`);
+        const stageRect = this.transcriptStageEl.getBoundingClientRect();
+        const btnRect = dotBtn.getBoundingClientRect();
+        const topPx = Math.max(8, Math.round(btnRect.top - stageRect.top + btnRect.height / 2 - 14));
+        this.turnRailTooltipEl.style.top = `${topPx}px`;
+        this.turnRailTooltipEl.hidden = false;
+      };
+      dotBtn.addEventListener("mouseenter", showTip);
+      dotBtn.addEventListener("focus", showTip);
+      dotBtn.addEventListener("blur", () => {
+        this.turnRailTooltipEl.hidden = true;
+      });
+
+      bindImmediatePress(dotBtn, () => {
+        this.turnRailTooltipEl.hidden = true;
+        void this.scrollToTurn(cur, turnItem);
+      });
+      this.turnRailEl.appendChild(dotBtn);
+    }
+  }
+
+  private handleTurnRailKeydown(ev: KeyboardEvent): void {
+    const buttons = [...this.turnRailEl.querySelectorAll<HTMLButtonElement>(".sag-turn-dot-btn")];
+    if (buttons.length === 0) return;
+    const focusedIdx = buttons.indexOf(document.activeElement as HTMLButtonElement);
+    let nextIdx = -1;
+    if (ev.key === "ArrowUp") nextIdx = Math.max(0, focusedIdx - 1);
+    else if (ev.key === "ArrowDown") nextIdx = Math.min(buttons.length - 1, focusedIdx + 1);
+    else if (ev.key === "Home") nextIdx = 0;
+    else if (ev.key === "End") nextIdx = buttons.length - 1;
+    if (nextIdx >= 0 && nextIdx !== focusedIdx) {
+      ev.preventDefault();
+      buttons[nextIdx]?.focus();
+    }
+  }
+
+  private async loadHistoryUntilIndex(sessionId: string, targetIndex: number): Promise<void> {
+    const state = this.sessions.get(sessionId);
+    if (!state || targetIndex < 0 || state.historyStart <= targetIndex) return;
+    if (state.loadingHistory) return;
+    state.loadingHistory = true;
+    this.scheduleRender();
+    try {
+      while (state.historyStart > targetIndex && state.historyStart > 0) {
+        const before = state.historyStart;
+        const page = await rpc.sessionHistory(sessionId, before, HISTORY_MAX_PAGE_LIMIT);
+        if (this.sessions.get(sessionId) !== state || state.historyStart !== before) return;
+        if (page.start >= before) return;
+        this.prependAnchored(sessionId, () => {
+          prependHistoryPage(state, page);
+          if (state.historyStart <= targetIndex || state.historyStart <= 0) {
+            state.loadingHistory = false;
+          }
+        });
+      }
+    } catch (err) {
+      this.showToast(`Loading earlier messages failed: ${formatError(err)}`, true);
+    } finally {
+      state.loadingHistory = false;
+      if (this.sessions.get(sessionId) === state) this.scheduleRender();
+    }
+  }
+
+  private async scrollToTurn(cur: SessionViewState, turn: TurnNavItem): Promise<void> {
+    const sid = cur.handle.sessionId;
+    if (!turn.userDomItemId && turn.transcriptIndex >= 0 && cur.historyStart > turn.transcriptIndex) {
+      await this.loadHistoryUntilIndex(sid, turn.transcriptIndex);
+      if (this.activeSessionId !== sid) return;
+      const refreshed = deriveSessionTurns(cur);
+      const updated = refreshed.find((t) => t.turn === turn.turn);
+      if (updated) turn = updated;
+    }
+
+    // Prefer landing at the start of the agent's main response right beneath
+    // the sticky prompt bar; fall back to the user prompt card if no response yet.
+    const targetId = turn.firstResponseDomItemId || turn.userDomItemId;
+    if (!targetId) return;
+    const node = this.transcriptItemsEl.querySelector<HTMLElement>(
+      `[data-item-id="${CSS.escape(targetId)}"]`,
+    );
+    if (!node) return;
+    this.forceScrollBottom = false;
+    const destTop = Math.max(0, node.offsetTop - 12);
+    this.transcriptEl.scrollTo({ top: destTop, behavior: "smooth" });
+    this.scheduleTurnNavSync();
+  }
+
+  private renderStickyPromptBar(
+    cur: SessionViewState,
+    turn: TurnNavItem,
+    totalTurns: number,
+  ): void {
+    const isBusy = Boolean(cur.activeTurnId || cur.pendingOpLabel);
+    const sig = [
+      cur.handle.sessionId,
+      turn.turn,
+      totalTurns,
+      turn.promptText.length,
+      turn.imageCount,
+      this.stickyPromptHidden ? 1 : 0,
+      this.stickyPromptExpanded ? 1 : 0,
+      isBusy ? 1 : 0,
+    ].join(":");
+    if (sig === this.lastStickyPromptSig) return;
+    this.lastStickyPromptSig = sig;
+
+    if (this.stickyPromptHidden) {
+      this.stickyPromptBarEl.hidden = true;
+      setTextIfChanged(this.stickyPromptShowPillEl, `Prompt ${turn.turn}/${totalTurns} ▾`);
+      this.stickyPromptShowPillEl.hidden = false;
+      return;
+    }
+
+    this.stickyPromptShowPillEl.hidden = true;
+    this.stickyPromptBarEl.hidden = false;
+    this.stickyPromptBarEl.classList.toggle("is-expanded", this.stickyPromptExpanded);
+    clearNode(this.stickyPromptBarEl);
+
+    const turnBadge = el("span", {
+      className: "sag-sticky-prompt-badge",
+      text: `${turn.turn}/${totalTurns}`,
+      title: `Turn ${turn.turn} of ${totalTurns}`,
+    });
+
+    const promptBtn = el(
+      "button",
+      {
+        className: "sag-sticky-prompt-text-btn",
+        attrs: {
+          type: "button",
+          "aria-expanded": this.stickyPromptExpanded ? "true" : "false",
+          title: this.stickyPromptExpanded
+            ? "Collapse prompt"
+            : "Click to expand prompt & show Copy / Fork / Rewind actions",
+        },
+      },
+      [
+        el("span", {
+          className: this.stickyPromptExpanded
+            ? "sag-sticky-prompt-text is-expanded"
+            : "sag-sticky-prompt-text",
+          text: turn.promptText || turn.preview,
+        }),
+      ],
+    );
+    promptBtn.addEventListener("click", () => {
+      this.stickyPromptExpanded = !this.stickyPromptExpanded;
+      this.lastStickyPromptSig = "";
+      this.syncTurnNavigation();
+    });
+
+    const actionsMenuBtn = el("button", {
+      className: "btn btn-sm btn-link sag-sticky-prompt-icon-btn",
+      text: "⋯",
+      attrs: {
+        type: "button",
+        title: "Prompt actions (Copy, Fork, Rewind)",
+        "aria-label": "Prompt actions",
+        "aria-haspopup": "menu",
+      },
+    });
+    actionsMenuBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      this.openPromptActionsMenu(actionsMenuBtn, cur, turn, totalTurns);
+    });
+
+    const hideBtn = el("button", {
+      className: "btn btn-sm btn-link sag-sticky-prompt-icon-btn",
+      text: "×",
+      attrs: {
+        type: "button",
+        title: "Hide prompt bar",
+        "aria-label": "Hide prompt bar",
+      },
+    });
+    hideBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      this.stickyPromptHidden = true;
+      this.stickyPromptExpanded = false;
+      this.lastStickyPromptSig = "";
+      this.schedulePersistUIState();
+      this.syncTurnNavigation();
+    });
+
+    const topRowChildren: HTMLElement[] = [turnBadge, promptBtn];
+    if (turn.imageCount > 0) {
+      topRowChildren.push(
+        el("span", {
+          className: "badge text-bg-secondary flex-shrink-0",
+          text: `${turn.imageCount} att`,
+        }),
+      );
+    }
+    topRowChildren.push(actionsMenuBtn, hideBtn);
+
+    this.stickyPromptBarEl.appendChild(
+      el("div", { className: "sag-sticky-prompt-row" }, topRowChildren),
+    );
+
+    if (this.stickyPromptExpanded) {
+      const rewindCheck = canRewindTurn(turn.turn, totalTurns, isBusy);
+      const copyInputBtn = btn("Copy to Input", "btn btn-sm btn-outline-light", () => {
+        this.copyPromptToComposer(turn.promptText);
+      });
+      const copyClipBtn = btn("Copy Text", "btn btn-sm btn-outline-secondary", () => {
+        void this.copyCodeToClipboard(turn.promptText).then((ok) => {
+          if (ok) this.showToast("Prompt copied to clipboard.");
+        });
+      });
+      const forkBtn = btn("Fork from Here…", "btn btn-sm btn-outline-info", () => {
+        void this.forkFromTurn(cur, turn);
+      });
+      const rewindBtn = btn(
+        "Rewind to Here…",
+        "btn btn-sm btn-outline-danger",
+        () => {
+          void this.rewindToTurn(cur, turn, totalTurns);
+        },
+        {
+          ...(rewindCheck.reason ? { title: rewindCheck.reason } : {}),
+        },
+      );
+      rewindBtn.disabled = !rewindCheck.allowed;
+
+      this.stickyPromptBarEl.appendChild(
+        el("div", { className: "sag-sticky-prompt-actions" }, [
+          copyInputBtn,
+          copyClipBtn,
+          forkBtn,
+          rewindBtn,
+        ]),
+      );
+    }
+  }
+
+  private openPromptActionsMenu(
+    anchor: HTMLElement,
+    cur: SessionViewState,
+    turn: TurnNavItem,
+    totalTurns: number,
+  ): void {
+    const isBusy = Boolean(cur.activeTurnId || cur.pendingOpLabel);
+    const rewindCheck = canRewindTurn(turn.turn, totalTurns, isBusy);
+    const items: RowMenuItem[] = [
+      {
+        label: "Copy to Input Box",
+        onSelect: () => this.copyPromptToComposer(turn.promptText),
+      },
+      {
+        label: "Copy Text to Clipboard",
+        onSelect: () => {
+          void this.copyCodeToClipboard(turn.promptText).then((ok) => {
+            if (ok) this.showToast("Prompt copied to clipboard.");
+          });
+        },
+      },
+      {
+        label: `Fork from Turn #${turn.turn}…`,
+        separatorBefore: true,
+        onSelect: () => void this.forkFromTurn(cur, turn),
+      },
+      {
+        label: rewindCheck.allowed
+          ? `Rewind to Turn #${turn.turn}…`
+          : `Rewind to Turn #${turn.turn} (last 2 prompts only)`,
+        danger: rewindCheck.allowed,
+        disabled: !rewindCheck.allowed,
+        onSelect: () => {
+          if (rewindCheck.allowed) {
+            void this.rewindToTurn(cur, turn, totalTurns);
+          }
+        },
+      },
+    ];
+    openRowMenu(anchor, items);
+  }
+
+  private copyPromptToComposer(text: string): void {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    this.restoreToComposer(trimmed, []);
+    this.showToast("Prompt copied to input box.");
+  }
+
+  private async forkFromTurn(cur: SessionViewState, turn: TurnNavItem): Promise<void> {
+    const confirmed = await confirmForkFromTurnModal({
+      turn: turn.turn,
+      preview: turn.preview,
+    });
+    if (!confirmed) return;
+
+    const parentSessionId = cur.handle.sessionId;
+    try {
+      const forked = await rpc.sessionFork({
+        parentSessionId,
+        sideQuestion: false,
+        upToTurn: turn.turn,
+        ...(turn.messageId ? { upToMessageId: turn.messageId } : {}),
+        branchedFromPreview: turn.preview,
+      });
+      await this.refreshLists();
+      const targetRoot = forked.session.root || cur.handle.root;
+      const targetHost = forked.session.hostId ?? cur.handle.hostId ?? "";
+      await this.resumeAndActivate(targetRoot, forked.session.sessionId, targetHost);
+      this.showToast(`Forked conversation from Turn #${turn.turn}.`);
+    } catch (err) {
+      this.showToast(`Fork failed: ${formatError(err)}`, true);
+    }
+  }
+
+  private async rewindToTurn(
+    cur: SessionViewState,
+    turn: TurnNavItem,
+    totalTurns: number,
+  ): Promise<void> {
+    const isBusy = Boolean(cur.activeTurnId || cur.pendingOpLabel);
+    const check = canRewindTurn(turn.turn, totalTurns, isBusy);
+    if (!check.allowed) {
+      this.showToast(check.reason || "Cannot rewind this turn.", true);
+      return;
+    }
+
+    const trackedFiles = this.cachedNavTurns
+      .filter((t) => t.turn >= turn.turn)
+      .reduce((acc, t) => acc + t.trackedFiles, 0);
+    const snapshotsEnabled = cur.handle.status.hasPendingChanges !== undefined;
+
+    const outcome = await confirmRewindToTurnModal({
+      turn: turn.turn,
+      turnsBack: check.turnsBack,
+      preview: turn.preview,
+      trackedFiles,
+      snapshotsEnabled,
+    });
+    if (!outcome.confirmed) return;
+
+    const sid = cur.handle.sessionId;
+    try {
+      const res = await rpc.sessionRewind({
+        sessionId: sid,
+        targetTurn: turn.turn,
+        ...(turn.messageId ? { targetMessageId: turn.messageId } : {}),
+        undoFiles: outcome.undoFiles,
+      });
+      const snap = await rpc.sessionSnapshotOpts(sid, resyncTranscriptLimit(cur), false);
+      const updated = applySnapshotToSession(cur, snap);
+      this.sessions.set(sid, updated);
+      this.stickyPromptExpanded = false;
+      this.lastTurnRailSig = "";
+      this.lastStickyPromptSig = "";
+      this.forceScrollBottom = true;
+      this.scheduleRender();
+
+      if (res.promptText && sid === this.activeSessionId) {
+        this.restoreToComposer(res.promptText, []);
+      }
+      if (res.revertedFiles && res.revertedFiles.length > 0) {
+        void this.fileTree.refreshDirsForPaths(res.revertedFiles);
+        if (this.rightPanel.isOpen()) {
+          this.changesTab.onChangesUpdated();
+        }
+      }
+      void this.refreshLists();
+
+      const parts: string[] = [
+        `Rewound ${res.turnsRemoved} ${res.turnsRemoved === 1 ? "turn" : "turns"}`,
+      ];
+      if (res.revertedFiles && res.revertedFiles.length > 0) {
+        parts.push(
+          `reverted ${res.revertedFiles.length} ${res.revertedFiles.length === 1 ? "file" : "files"}`,
+        );
+      }
+      if (res.undoWarnings && res.undoWarnings.length > 0) {
+        parts.push(`skipped: ${res.undoWarnings.join("; ")}`);
+      }
+      this.showToast(parts.join(" · "), Boolean(res.undoWarnings && res.undoWarnings.length > 0));
+    } catch (err) {
+      this.showToast(`Rewind failed: ${formatError(err)}`, true);
+    }
   }
 
   private buildLoadEarlierRow(sessionId: string, earlier: number, loading: boolean): HTMLElement {
@@ -7896,6 +8693,28 @@ export class WorkspaceController {
       ptyInput.focus();
     });
 
+    const enterBtn = el("button", {
+      className: "btn btn-sm btn-outline-light",
+      text: "Enter",
+      attrs: { type: "button" },
+    });
+    bindImmediatePress(enterBtn, () => {
+      if (isRaw()) send("\r");
+      else sendLine();
+    });
+    const ctrlCBtn = el("button", {
+      className: "btn btn-sm btn-outline-warning",
+      text: "Ctrl+C",
+      attrs: { type: "button" },
+    });
+    bindImmediatePress(ctrlCBtn, () => send("\x03"));
+    const ctrlDBtn = el("button", {
+      className: "btn btn-sm btn-outline-secondary",
+      text: "Ctrl+D",
+      attrs: { type: "button" },
+    });
+    bindImmediatePress(ctrlDBtn, () => send("\x04"));
+
     return el("div", { className: "d-flex gap-1 mt-2 align-items-center" }, [
       el("label", {
         className: "visually-hidden",
@@ -7907,12 +8726,9 @@ export class WorkspaceController {
         rawToggle,
         el("label", { className: "form-check-label", text: "Raw keys", attrs: { for: rawId } }),
       ]),
-      btn("Enter", "btn btn-sm btn-outline-light", () => {
-        if (isRaw()) send("\r");
-        else sendLine();
-      }),
-      btn("Ctrl+C", "btn btn-sm btn-outline-warning", () => send("\x03")),
-      btn("Ctrl+D", "btn btn-sm btn-outline-secondary", () => send("\x04")),
+      enterBtn,
+      ctrlCBtn,
+      ctrlDBtn,
     ]);
   }
 
@@ -8043,14 +8859,17 @@ export class WorkspaceController {
         const t = item.tool;
         // Running shell and subagent cards patch their live output/status in
         // place (see liveItemPatch); rebuilding per frame drops focus/clicks.
-        const outputKey = isLiveShell(t) ? "live" : String(t.outputRev);
+        const outputKey =
+          isLiveShell(t) || isLiveSubagent(t) ? "live" : String(t.outputRev);
         const liveStatusKey = isLiveSubagent(t) ? "live" : t.liveStatus;
+        const cancellingSub =
+          isLiveSubagent(t) && cur.cancellingSubagentIds.has(t.id) ? 1 : 0;
         const curHostId = cur.handle.hostId ?? cur.handle.status.hostId ?? "";
         const runAsKey =
           t.state === "error"
             ? `${this.resolveWorkspaceRunAsUser(cur.handle.root, curHostId, cur)}:${this.isHostWindows(curHostId) ? 1 : 0}`
             : "";
-        return `t:${t.state}:${t.badge}:${t.summary}:${liveStatusKey}:${outputKey}:${t.resultText.length}:${t.diff.length}:${t.exitCode ?? ""}:${runAsKey}`;
+        return `t:${t.state}:${t.badge}:${t.summary}:${liveStatusKey}:${outputKey}:${cancellingSub}:${t.resultText.length}:${t.diff.length}:${t.exitCode ?? ""}:${runAsKey}`;
       }
       case "plan": {
         const st = planCardState(item.id, cur.items);
@@ -8082,19 +8901,43 @@ export class WorkspaceController {
     const sessionId = cur.handle.sessionId;
     switch (item.kind) {
       case "user": {
+        const rightMeta: HTMLElement[] = [];
+        if (item.imageCount > 0) {
+          rightMeta.push(
+            el("span", {
+              className: "badge text-bg-info",
+              text: `${item.imageCount} ${item.imageCount === 1 ? "attachment" : "attachments"}`,
+            }),
+          );
+        }
+        const actionsBtn = el("button", {
+          className: "btn btn-sm btn-link sag-user-prompt-menu-btn",
+          text: "⋯",
+          attrs: {
+            type: "button",
+            title: "Prompt actions (Copy, Fork, Rewind)",
+            "aria-label": "Prompt actions",
+            "aria-haspopup": "menu",
+          },
+        });
+        actionsBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          const turns = deriveSessionTurns(cur);
+          const match =
+            turns.find((t) => t.userDomItemId === item.id) ??
+            (item.turn ? turns.find((t) => t.turn === item.turn) : undefined);
+          if (match) {
+            this.openPromptActionsMenu(actionsBtn, cur, match, turns.length);
+          }
+        });
+        rightMeta.push(actionsBtn);
+
         const header = el(
           "div",
           { className: "d-flex align-items-center justify-content-between mb-1" },
           [
             el("span", { className: "badge text-bg-secondary", text: "You" }),
-            ...(item.imageCount > 0
-              ? [
-                  el("span", {
-                    className: "badge text-bg-info",
-                    text: `${item.imageCount} ${item.imageCount === 1 ? "attachment" : "attachments"}`,
-                  }),
-                ]
-              : []),
+            el("div", { className: "d-flex align-items-center gap-2" }, rightMeta),
           ],
         );
         return el("article", { className: "sag-msg-user", attrs: { "data-item-id": item.id } }, [
@@ -8301,11 +9144,20 @@ export class WorkspaceController {
           );
         }
         if (t.state === "running" && t.isSubagent) {
-          const cancelSubBtn = btn("Cancel Subagent", "btn btn-sm btn-outline-danger py-0", () => {
-            if (cancelSubBtn.disabled) return;
+          const isCancelling = cur.cancellingSubagentIds.has(t.id);
+          const cancelSubBtn = el("button", {
+            className: "btn btn-sm btn-outline-danger py-0",
+            text: isCancelling ? "Cancelling…" : "Cancel Subagent",
+            attrs: { type: "button" },
+          });
+          cancelSubBtn.disabled = isCancelling;
+          bindImmediatePress(cancelSubBtn, () => {
+            if (cancelSubBtn.disabled || cur.cancellingSubagentIds.has(t.id)) return;
+            cur.cancellingSubagentIds.add(t.id);
             cancelSubBtn.disabled = true;
             setTextIfChanged(cancelSubBtn, "Cancelling…");
             void rpc.subagentCancel(sessionId, t.id).catch((err) => {
+              cur.cancellingSubagentIds.delete(t.id);
               cancelSubBtn.disabled = false;
               setTextIfChanged(cancelSubBtn, "Cancel Subagent");
               this.showToast(`Cancel subagent failed: ${formatError(err)}`, true);
@@ -8624,9 +9476,10 @@ export class WorkspaceController {
   private renderComposerControls(): void {
     const cur = this.getActiveSession();
     const busy = Boolean(cur?.activeTurnId);
+    const canStop = Boolean(cur && (cur.activeTurnId || cur.pendingOpLabel));
     const isBtw = this.hasBtwComposerIntent();
     this.composerInput.placeholder = this.composerPlaceholderFor(cur);
-    this.cancelBtn.hidden = !busy;
+    this.cancelBtn.hidden = !canStop;
     const nextSendDisabled = !cur;
     if (this.sendBtn.disabled !== nextSendDisabled) {
       this.sendBtn.disabled = nextSendDisabled;
@@ -10963,7 +11816,13 @@ export class WorkspaceController {
             this.sessionComposerText.set(cur.handle.sessionId, "");
             this.scheduleComposerDraftSync(cur.handle.sessionId);
             this.renderComposerControls();
-            await this.handleBtwSubmission(cur, sub.args, imgs);
+            const ok = await this.handleBtwSubmission(cur, sub.args, imgs);
+            if (!ok && cur.handle.sessionId === this.activeSessionId) {
+              this.composerChips = [...activeChips];
+              this.sessionComposerChips.set(cur.handle.sessionId, [...activeChips]);
+              this.renderComposerChips();
+              this.restoreToComposer(raw, imgs);
+            }
             return;
           }
           if (sub.op === "proceed" && sub.args === "") {
@@ -10991,11 +11850,22 @@ export class WorkspaceController {
             this.showToast(`Wait for the current turn to finish before running /${sub.op}.`, true);
             return;
           }
+          const savedImgs = [...this.attachedImages];
           this.clearComposerChips(cur.handle.sessionId);
           this.composerInput.value = "";
           this.syncComposerHeight();
           this.noteActiveComposerChanged();
-          await this.invokeSlashOp(sub.op, sub.args);
+          const ok = await this.invokeSlashOp(sub.op, sub.args);
+          if (!ok && !cur.activeTurnId && cur.handle.sessionId === this.activeSessionId) {
+            if (this.composerChips.length === 0) {
+              this.composerChips = [...activeChips];
+              this.sessionComposerChips.set(cur.handle.sessionId, [...activeChips]);
+              this.renderComposerChips();
+            }
+            if (this.composerInput.value.trim() === "") {
+              this.restoreToComposer(raw, savedImgs.length > 0 && this.attachedImages.length === 0 ? savedImgs : []);
+            }
+          }
           return;
         }
         if (sub.kind === "bang") {
@@ -11045,7 +11915,10 @@ export class WorkspaceController {
         this.sessionComposerText.set(cur.handle.sessionId, "");
         this.scheduleComposerDraftSync(cur.handle.sessionId);
         this.renderComposerControls();
-        await this.handleBtwSubmission(cur, btwArgs, imgs);
+        const ok = await this.handleBtwSubmission(cur, btwArgs, imgs);
+        if (!ok && cur.handle.sessionId === this.activeSessionId) {
+          this.restoreToComposer(raw, imgs);
+        }
         return;
       }
 
@@ -11185,43 +12058,96 @@ export class WorkspaceController {
       cur.handle.status = { ...cur.handle.status, hostState: "reconnecting" };
       cur.hostReconnectStartedAtMs = startedAtMs;
     }
-    cur.pendingOpLabel =
+    const sid = cur.handle.sessionId;
+    const opLabel =
       hostId && (hostSt === "down" || isHostReconnectingState(hostSt))
         ? `Reconnecting to ${this.resolveRemoteEndpointName(cur)}…`
         : cur.handle.status.warmingUp
           ? "Connecting MCP servers…"
           : "Sending…";
-    cur.pendingOpStartedAtMs = startedAtMs;
+    const opToken = this.beginPendingOp(cur, opLabel, startedAtMs);
     this.scheduleRender();
 
-    try {
-      const turnId = await rpc.prompt(cur.handle.sessionId, blocks);
-      cur.pendingOpLabel = "";
-      cur.pendingOpStartedAtMs = 0;
+    const abortGen = this.currentPendingSendAbort(sid);
+    let resolveAbort!: () => void;
+    const abortSignal = new Promise<"aborted">((resolve) => {
+      resolveAbort = () => resolve("aborted");
+    });
+    const inFlightEntry = {
+      abortGen,
+      userItemId,
+      prompt,
+      rawComposer,
+      optimisticReconnect,
+      resolveAbort,
+    };
+    this.inFlightPreTurnPrompt.set(sid, inFlightEntry);
+
+    const promptPromise = rpc.prompt(sid, blocks);
+    const raceResult = await Promise.race([
+      promptPromise.then(
+        (turnId) => ({ kind: "ok" as const, turnId }),
+        (err: unknown) => ({ kind: "err" as const, err }),
+      ),
+      abortSignal.then(() => ({ kind: "aborted" as const })),
+    ]);
+
+    if (raceResult.kind === "aborted") {
+      // cancelActiveTurn already rolled back UI and restored/requeued the prompt.
+      // Attach a late handler so if the daemon RPC still yields a turnId we cancel it.
+      void promptPromise.then(
+        (lateTurnId) => {
+          if (lateTurnId) {
+            void rpc.cancel(sid, lateTurnId).catch(() => undefined);
+          }
+        },
+        () => undefined,
+      );
+      return;
+    }
+
+    if (this.inFlightPreTurnPrompt.get(sid) === inFlightEntry) {
+      this.inFlightPreTurnPrompt.delete(sid);
+    }
+
+    if (raceResult.kind === "ok") {
+      const turnId = raceResult.turnId;
+      if (this.currentPendingSendAbort(sid) !== abortGen) {
+        if (turnId) {
+          void rpc.cancel(sid, turnId).catch(() => undefined);
+        }
+        removeTranscriptItem(cur, userItemId);
+        this.restoreAbortedOrFailedPrompt(cur, prompt, rawComposer);
+        this.scheduleRender();
+        return;
+      }
+      this.clearPendingOpIfCurrent(cur, opToken);
       activateTurn(cur, turnId, startedAtMs);
       this.scheduleRender();
-    } catch (err) {
-      cur.pendingOpLabel = "";
-      cur.pendingOpStartedAtMs = 0;
-      if (optimisticReconnect && (cur.handle.status.hostState ?? "").toLowerCase() === "reconnecting") {
-        cur.handle.status = { ...cur.handle.status, hostState: "down" };
-        cur.hostReconnectStartedAtMs = 0;
-      }
-      cur.lastTurnErrored = true;
-      removeTranscriptItem(cur, userItemId);
-      if (rawComposer !== null && cur.handle.sessionId === this.activeSessionId) {
-        this.restoreToComposer(rawComposer, prompt.images);
-      } else {
-        cur.queued.unshift(prompt);
-        this.scheduleComposerDraftSync(cur.handle.sessionId);
-      }
-      this.scheduleRender();
-      const errMsg = formatError(err);
-      this.showToast(
-        /^cannot reach /i.test(errMsg) ? errMsg : `Prompt failed: ${errMsg}`,
-        true,
-      );
+      return;
     }
+
+    const err = raceResult.err;
+    if (this.currentPendingSendAbort(sid) !== abortGen) {
+      removeTranscriptItem(cur, userItemId);
+      this.restoreAbortedOrFailedPrompt(cur, prompt, rawComposer);
+      this.scheduleRender();
+      return;
+    }
+    this.clearPendingOpIfCurrent(cur, opToken);
+    if (optimisticReconnect && (cur.handle.status.hostState ?? "").toLowerCase() === "reconnecting") {
+      cur.handle.status = { ...cur.handle.status, hostState: "down" };
+      cur.hostReconnectStartedAtMs = 0;
+    }
+    cur.lastTurnErrored = true;
+    removeTranscriptItem(cur, userItemId);
+    this.restoreAbortedOrFailedPrompt(cur, prompt, rawComposer);
+    this.scheduleRender();
+    const errMsg = formatError(err);
+    this.showToast(
+      /^cannot reach /i.test(errMsg) ? errMsg : `Prompt failed: ${errMsg}`,
+      true,
+    );
   }
 
   /**
@@ -12518,9 +13444,15 @@ export class WorkspaceController {
     }
     if (openKeys.length === 0) {
       this.parentBtwTabState.delete(parentSessionId);
-      return;
+    } else {
+      this.parentBtwTabState.set(parentSessionId, { openKeys, activeKey });
     }
-    this.parentBtwTabState.set(parentSessionId, { openKeys, activeKey });
+    // Reap unsent draft tabs that the user closed via × so `draft:N` records do not leak.
+    for (const [key, rec] of [...this.sideQuestions.entries()]) {
+      if (rec.parentSessionId === parentSessionId && !rec.sessionId && !openKeys.includes(key)) {
+        this.sideQuestions.delete(key);
+      }
+    }
   }
 
   private restoreSessionBtwTabs(parentSessionId: string): void {
@@ -12647,6 +13579,7 @@ export class WorkspaceController {
       stopping: false,
       startedAtMs: 0,
       cancelRequestedAtMs: 0,
+      sendAbortSeq: 0,
       updatedAtMs: Date.now(),
       tab: null,
     };
@@ -12695,6 +13628,7 @@ export class WorkspaceController {
           stopping: false,
           startedAtMs: 0,
           cancelRequestedAtMs: 0,
+          sendAbortSeq: 0,
           updatedAtMs: Number.isFinite(parsedUpdated) ? parsedUpdated : 0,
           tab: null,
         };
@@ -12749,7 +13683,7 @@ export class WorkspaceController {
     cur: SessionViewState,
     args: string,
     extraBlocks: ContentBlock[],
-  ): Promise<void> {
+  ): Promise<boolean> {
     const parentSessionId = cur.handle.sessionId;
     const trimmed = args.trim();
     if (!trimmed && extraBlocks.length === 0) {
@@ -12760,10 +13694,10 @@ export class WorkspaceController {
         if (!latest.sessionView && latest.sessionId) {
           await this.hydrateLiveSideQuestion(latest);
         }
-        return;
+        return true;
       }
       this.openNewDraftSideQuestion(parentSessionId);
-      return;
+      return true;
     }
 
     const title = deriveSideQuestionTitle(trimmed);
@@ -12796,6 +13730,7 @@ export class WorkspaceController {
         stopping: false,
         startedAtMs: 0,
         cancelRequestedAtMs: 0,
+        sendAbortSeq: 0,
         updatedAtMs: Date.now(),
         tab: null,
       };
@@ -12805,9 +13740,10 @@ export class WorkspaceController {
       } else {
         recordDeferredParentBtwTab(this.parentBtwTabState, parentSessionId, rec.key);
       }
-      await this.sendSideQuestionPrompt(rec, trimmed, extraBlocks);
+      return await this.sendSideQuestionPrompt(rec, trimmed, extraBlocks);
     } catch (err) {
       this.showToast(`Side question failed: ${formatError(err)}`, true);
+      return false;
     }
   }
 
@@ -12896,6 +13832,7 @@ export class WorkspaceController {
       promptText,
       extraBlocks.length,
     );
+    const sendSeq = rec.sendAbortSeq;
     rec.running = true;
     rec.stopping = false;
     rec.startedAtMs = Date.now();
@@ -12905,6 +13842,22 @@ export class WorkspaceController {
 
     try {
       const turnId = await rpc.prompt(rec.sessionId, blocks);
+      if (rec.sendAbortSeq !== sendSeq) {
+        if (turnId) {
+          void rpc.cancel(rec.sessionId, turnId).catch(() => undefined);
+        }
+        if (rec.sessionView) {
+          removeTranscriptItem(rec.sessionView, optimisticId);
+        }
+        if (quote && !rec.quotedSnippet) {
+          rec.quotedSnippet = quote;
+        }
+        rec.running = false;
+        rec.stopping = false;
+        rec.cancelRequestedAtMs = 0;
+        rec.tab?.refresh();
+        return false;
+      }
       if (turnId && rec.sessionView) {
         activateTurn(rec.sessionView, turnId);
       }
@@ -12920,7 +13873,9 @@ export class WorkspaceController {
       rec.running = false;
       rec.stopping = false;
       rec.cancelRequestedAtMs = 0;
-      this.showToast(`Side question failed: ${formatError(err)}`, true);
+      if (rec.sendAbortSeq === sendSeq) {
+        this.showToast(`Side question failed: ${formatError(err)}`, true);
+      }
       rec.tab?.refresh();
       return false;
     }
@@ -12973,7 +13928,17 @@ export class WorkspaceController {
   }
 
   private async stopSideQuestion(rec: SideQuestionRecord, force: boolean): Promise<void> {
-    if (!rec.sessionId) return;
+    if (!rec.sessionId || !rec.sessionView?.activeTurnId) {
+      rec.sendAbortSeq++;
+      rec.running = false;
+      rec.stopping = false;
+      rec.cancelRequestedAtMs = 0;
+      rec.tab?.refresh();
+      if (rec.sessionId) {
+        void rpc.cancel(rec.sessionId).catch(() => undefined);
+      }
+      return;
+    }
     if (force && rec.sessionView) {
       abandonTurn(rec.sessionView);
       rec.running = false;
@@ -12987,9 +13952,20 @@ export class WorkspaceController {
     rec.cancelRequestedAtMs = Date.now();
     rec.tab?.refresh();
     try {
-      await rpc.cancel(rec.sessionId);
+      await rpc.cancel(rec.sessionId, rec.sessionView.activeTurnId);
     } catch (err) {
-      this.showToast(formatError(err), true);
+      const msg = formatError(err);
+      const isGone = !rec.sessionView?.activeTurnId || /unknown session|no active turn/i.test(msg);
+      if (isGone) {
+        rec.stopping = false;
+        rec.cancelRequestedAtMs = 0;
+        rec.running = false;
+      }
+      rec.tab?.refresh();
+      this.showToast(
+        isGone ? msg : `Cancel failed: ${msg}. Click Stop again to Force Stop.`,
+        true,
+      );
     }
   }
 

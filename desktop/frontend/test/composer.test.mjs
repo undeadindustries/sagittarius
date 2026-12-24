@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { setTextIfChanged } from "../src/dom.ts";
+import { bindImmediatePress, setTextIfChanged } from "../src/dom.ts";
 import {
   COMPOSER_MAX_ROWS,
   COMPOSER_MIN_ROWS,
@@ -19,6 +19,7 @@ import {
   shouldNavigateHistoryUp,
 } from "../src/composer.ts";
 import { buildInteractionCardDom, deadlineSpan } from "../src/interaction_card.ts";
+import { shouldCloseMenuOnScroll } from "../src/rowmenu.ts";
 import {
   abandonTurn,
   activateTurn,
@@ -305,6 +306,7 @@ test("setTextIfChanged preserves child Text node identity when text is unchanged
 
 test("workspace cancel button and turn_done queue handling guard DOM writes and restore on cancel", () => {
   const wsSrc = readFileSync(new URL("../src/workspace.ts", import.meta.url), "utf8");
+  assert.match(wsSrc, /bindImmediatePress\(this\.cancelBtn,/);
   assert.match(wsSrc, /setTextIfChanged\(this\.cancelBtn,\s*nextLabel\)/);
   assert.match(wsSrc, /setTextIfChanged\(this\.sendBtn,\s*nextSendLabel\)/);
   assert.match(
@@ -315,6 +317,49 @@ test("workspace cancel button and turn_done queue handling guard DOM writes and 
     wsSrc,
     /void rpc\.cancel\(cur\.handle\.sessionId,\s*turnId\)\.catch\(\(\) => undefined\);/,
   );
+});
+
+test("bindImmediatePress fires on primary mousedown and deduplicates trailing click", () => {
+  const listeners = new Map();
+  const fakeBtn = {
+    disabled: false,
+    addEventListener(type, fn) {
+      listeners.set(type, fn);
+    },
+  };
+  let calls = 0;
+  bindImmediatePress(fakeBtn, () => {
+    calls++;
+  });
+
+  // Right-click mousedown is ignored.
+  listeners.get("mousedown")({ button: 2, preventDefault() {}, stopPropagation() {} });
+  assert.equal(calls, 0);
+
+  // Primary mousedown fires immediately; trailing pointer click (detail=1) does not double-fire.
+  let prevented = false;
+  listeners.get("mousedown")({
+    button: 0,
+    preventDefault() {
+      prevented = true;
+    },
+    stopPropagation() {},
+  });
+  assert.equal(calls, 1);
+  assert.equal(prevented, true);
+
+  listeners.get("click")({ detail: 1, preventDefault() {}, stopPropagation() {} });
+  assert.equal(calls, 1);
+
+  // Keyboard activation (detail=0) and programmatic .click() still fire.
+  listeners.get("click")({ detail: 0, preventDefault() {}, stopPropagation() {} });
+  assert.equal(calls, 2);
+
+  // Disabled button ignores both mousedown and click.
+  fakeBtn.disabled = true;
+  listeners.get("mousedown")({ button: 0, preventDefault() {}, stopPropagation() {} });
+  listeners.get("click")({ detail: 0, preventDefault() {}, stopPropagation() {} });
+  assert.equal(calls, 2);
 });
 
 test("Send button shares active mode pill color, gradient, and outline tokens across all modes", () => {
@@ -365,4 +410,68 @@ test("workspace composer guards history isolation, double-send, completions, Esc
     wsSrc,
     /this\.composerInput\.focus\(\{\s*preventScroll:\s*true\s*\}\);/,
   );
+});
+
+test("activateTurn preserves cancelRequestedAtMs when stream events race rpc.prompt", () => {
+  const st = newSession();
+  // Early stream event arrives before rpc.prompt resolves and sets activeTurnId.
+  applyDaemonEvent(st, {
+    sessionId: "sess-q",
+    seq: 1,
+    turnId: "turn-race",
+    type: "reasoning",
+    text: "thinking...",
+  });
+  assert.equal(st.activeTurnId, "turn-race");
+
+  // User clicks Stop before rpc.prompt response lands.
+  st.cancelRequestedAtMs = 123456;
+  activateTurn(st, "turn-race", 123400);
+  assert.equal(st.cancelRequestedAtMs, 123456);
+
+  // A brand new turn ID still resets cancelRequestedAtMs.
+  activateTurn(st, "turn-next", 123500);
+  assert.equal(st.cancelRequestedAtMs, 0);
+});
+
+test("turn_done marks still-running tool cards as error when turn was cancelled", () => {
+  const st = newSession();
+  activateTurn(st, "turn-c", 1000);
+  applyDaemonEvent(st, {
+    sessionId: "sess-q",
+    seq: 1,
+    turnId: "turn-c",
+    type: "tool_start",
+    toolCallId: "call-1",
+    toolName: "run_shell_command",
+    text: "sleep 10",
+  });
+  st.cancelRequestedAtMs = 1100;
+  applyDaemonEvent(st, {
+    sessionId: "sess-q",
+    seq: 2,
+    turnId: "turn-c",
+    type: "turn_done",
+  });
+  const toolItem = st.items.find((it) => it.kind === "tool");
+  assert.ok(toolItem && toolItem.kind === "tool");
+  assert.equal(toolItem.tool.state, "error");
+});
+
+test("shouldCloseMenuOnScroll closes menu when anchor node detaches", () => {
+  const fakeScrollTarget = { contains: () => false };
+  const detachedAnchor = { isConnected: false };
+  assert.equal(shouldCloseMenuOnScroll(fakeScrollTarget, detachedAnchor), true);
+});
+
+test("workspace pre-turn Stop, subagent signature, and Side Question patch invariants", () => {
+  const wsSrc = readFileSync(new URL("../src/workspace.ts", import.meta.url), "utf8");
+  const sqSrc = readFileSync(new URL("../src/side_question_tab.ts", import.meta.url), "utf8");
+  // Subagent live cards must keep outputKey pinned to "live" so Cancel Subagent is never rebuilt.
+  assert.match(wsSrc, /isLiveShell\(t\)\s*\|\|\s*isLiveSubagent\(t\)\s*\?\s*"live"/);
+  // Pre-turn Stop cancels daemon opCancels and rolls back via restoreAbortedOrFailedPrompt.
+  assert.match(wsSrc, /void rpc\.cancel\(sid\)\.catch\(\(\) => undefined\);/);
+  assert.match(wsSrc, /this\.restoreAbortedOrFailedPrompt\(/);
+  // Side Question streaming uses patchMarkdownInto so sub-part Copy buttons survive token ticks.
+  assert.match(sqSrc, /patchMarkdownInto\(mdContainer,\s*assistantText/);
 });

@@ -798,6 +798,15 @@ body {
   user-select: none;
 }
 
+.sag-transcript-stage {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  isolation: isolate;
+}
+
 .sag-transcript {
   position: relative;
   flex: 1 1 auto;
@@ -805,6 +814,323 @@ body {
   overscroll-behavior: contain;
   padding: 1rem 1.25rem;
   min-height: 0;
+}
+
+.sag-transcript.has-turn-rail {
+  padding-inline-start: 2.35rem;
+}
+
+/* Sticky active-turn user prompt bar at top of conversation stage */
+.sag-sticky-prompt {
+  position: relative;
+  z-index: 7;
+  flex: 0 0 auto;
+  background-color: color-mix(in srgb, var(--sag-bg-elevated) 92%, transparent);
+  backdrop-filter: blur(10px);
+  border-bottom: 1px solid var(--sag-border);
+  padding: 0.45rem 0.9rem;
+}
+
+.sag-sticky-prompt-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.5rem;
+}
+
+.sag-sticky-prompt-badge {
+  flex: 0 0 auto;
+  font-size: 0.72rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--bs-secondary-color);
+  background-color: rgba(255, 255, 255, 0.06);
+  border: 1px solid var(--sag-border);
+  border-radius: 999px;
+  padding: 0.1rem 0.45rem;
+  margin-top: 0.1rem;
+  user-select: none;
+}
+
+.sag-sticky-prompt-text-btn {
+  flex: 1 1 auto;
+  min-width: 0;
+  background: transparent;
+  border: 0;
+  padding: 0.1rem 0.25rem;
+  text-align: left;
+  color: var(--bs-body-color);
+  border-radius: 0.35rem;
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+
+.sag-sticky-prompt-text-btn:hover {
+  background-color: rgba(255, 255, 255, 0.05);
+}
+
+.sag-sticky-prompt-text-btn:focus-visible {
+  outline: 2px solid var(--sag-accent);
+  outline-offset: 2px;
+}
+
+.sag-sticky-prompt-text {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  font-size: 0.84rem;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.sag-sticky-prompt-text.is-expanded {
+  display: block;
+  -webkit-line-clamp: unset;
+  max-height: 11rem;
+  overflow-y: auto;
+}
+
+.sag-sticky-prompt-icon-btn {
+  flex: 0 0 auto;
+  color: var(--bs-secondary-color);
+  text-decoration: none;
+  padding: 0.05rem 0.35rem;
+  line-height: 1.2;
+}
+
+.sag-sticky-prompt-icon-btn:hover {
+  color: var(--bs-body-color);
+}
+
+.sag-sticky-prompt-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+  margin-top: 0.5rem;
+  padding-top: 0.45rem;
+  border-top: 1px solid var(--sag-border);
+}
+
+.sag-sticky-prompt-show-pill {
+  position: absolute;
+  top: 0.45rem;
+  right: 0.9rem;
+  z-index: 7;
+  font-size: 0.74rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--bs-secondary-color);
+  background-color: color-mix(in srgb, var(--sag-bg-elevated) 90%, transparent);
+  backdrop-filter: blur(8px);
+  border: 1px solid var(--sag-border);
+  border-radius: 999px;
+  padding: 0.15rem 0.6rem;
+  cursor: pointer;
+  transition: color 120ms ease, border-color 120ms ease, background-color 120ms ease;
+}
+
+.sag-sticky-prompt-show-pill:hover {
+  color: var(--bs-body-color);
+  border-color: var(--sag-accent);
+}
+
+/* Left-gutter vertical turn-navigation dot rail */
+.sag-turn-rail {
+  position: absolute;
+  left: 0.25rem;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 6;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0;
+  padding: 0.25rem 0;
+  user-select: none;
+}
+
+.sag-turn-dot-btn {
+  width: 24px;
+  height: 13px;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  background: transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  border-radius: 4px;
+}
+
+.sag-turn-dot-btn:focus-visible {
+  outline: 2px solid var(--sag-accent);
+  outline-offset: 1px;
+}
+
+.sag-turn-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background-color: rgba(255, 255, 255, 0.26);
+  transition: transform 150ms ease, opacity 150ms ease, background-color 150ms ease;
+}
+
+[data-bs-theme="light"] .sag-turn-dot {
+  background-color: rgba(15, 23, 42, 0.24);
+}
+
+.sag-turn-dot-btn:hover .sag-turn-dot,
+.sag-turn-dot-btn:focus-visible .sag-turn-dot {
+  background-color: rgba(255, 255, 255, 0.68);
+  transform: scale(1.3);
+  opacity: 1;
+}
+
+[data-bs-theme="light"] .sag-turn-dot-btn:hover .sag-turn-dot,
+[data-bs-theme="light"] .sag-turn-dot-btn:focus-visible .sag-turn-dot {
+  background-color: rgba(15, 23, 42, 0.65);
+}
+
+.sag-turn-dot-btn.is-active .sag-turn-dot {
+  background-color: rgba(236, 240, 245, 0.92);
+  transform: scale(1.22);
+  opacity: 1;
+  box-shadow: 0 0 6px rgba(255, 255, 255, 0.25);
+}
+
+[data-bs-theme="light"] .sag-turn-dot-btn.is-active .sag-turn-dot {
+  background-color: rgba(15, 23, 42, 0.85);
+  box-shadow: 0 0 6px rgba(15, 23, 42, 0.18);
+}
+
+/* Progressive 3-step edge taper for long conversations (>19 turns) */
+.sag-turn-dot-btn[data-fade="1"] .sag-turn-dot {
+  transform: scale(0.86);
+  opacity: 0.74;
+}
+
+.sag-turn-dot-btn[data-fade="2"] .sag-turn-dot {
+  transform: scale(0.68);
+  opacity: 0.48;
+}
+
+.sag-turn-dot-btn[data-fade="3"] .sag-turn-dot {
+  transform: scale(0.48);
+  opacity: 0.26;
+}
+
+.sag-turn-rail-tooltip {
+  position: absolute;
+  left: 2.15rem;
+  z-index: 8;
+  max-width: 22rem;
+  padding: 0.3rem 0.6rem;
+  border-radius: 0.4rem;
+  background-color: var(--sag-bg-elevated);
+  border: 1px solid var(--sag-border);
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.35);
+  color: var(--bs-body-color);
+  font-size: 0.76rem;
+  line-height: 1.35;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+}
+
+/* Floating Jump-to-Latest down-arrow button */
+.sag-jump-bottom-btn {
+  position: absolute;
+  left: 50%;
+  bottom: 0.9rem;
+  z-index: 7;
+  width: 34px;
+  height: 34px;
+  border-radius: 999px;
+  border: 1px solid var(--sag-border);
+  background-color: color-mix(in srgb, var(--sag-bg-elevated) 92%, transparent);
+  backdrop-filter: blur(8px);
+  color: var(--bs-body-color);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.32);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  opacity: 0;
+  transform: translate(-50%, 8px);
+  pointer-events: none;
+  transition: opacity 160ms ease, transform 160ms ease, border-color 120ms ease, background-color 120ms ease;
+}
+
+.sag-jump-bottom-btn.is-visible {
+  opacity: 1;
+  transform: translate(-50%, 0);
+  pointer-events: auto;
+}
+
+.sag-jump-bottom-btn:hover {
+  border-color: var(--sag-accent);
+  background-color: var(--sag-bg-elevated);
+}
+
+.sag-jump-bottom-btn:focus-visible {
+  outline: 2px solid var(--sag-accent);
+  outline-offset: 2px;
+}
+
+.sag-jump-bottom-pulse {
+  display: none;
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background-color: var(--sag-accent);
+}
+
+.sag-jump-bottom-btn.is-streaming .sag-jump-bottom-pulse {
+  display: block;
+}
+
+.sag-user-prompt-menu-btn {
+  color: var(--bs-secondary-color);
+  text-decoration: none;
+  padding: 0 0.3rem;
+  line-height: 1.1;
+  opacity: 0.65;
+  transition: opacity 120ms ease, color 120ms ease;
+}
+
+.sag-msg-user:hover .sag-user-prompt-menu-btn,
+.sag-user-prompt-menu-btn:focus-visible {
+  opacity: 1;
+  color: var(--bs-body-color);
+}
+
+.sag-prompt-confirm-preview {
+  background-color: var(--sag-bg-surface);
+  border: 1px solid var(--sag-border);
+  border-radius: 0.4rem;
+  padding: 0.5rem 0.65rem;
+  color: var(--bs-body-color);
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sag-turn-dot,
+  .sag-jump-bottom-btn,
+  .sag-sticky-prompt-text-btn,
+  .sag-sticky-prompt-show-pill {
+    transition: none;
+  }
 }
 
 /* Fixed height so swapping "Loading…" for the buttons never shifts the

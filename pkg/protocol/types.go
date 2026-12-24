@@ -250,19 +250,47 @@ type SessionResumeParams struct {
 	ReadOnly bool   `json:"readOnly,omitempty"`
 }
 
+// MaxRewindTurnsBack caps in-place session/rewind to the most recent 2 user
+// prompts to limit workspace/shell drift. Older points remain forkable via
+// session/fork.
+const MaxRewindTurnsBack = 2
+
 // SessionForkParams forks an existing session into an isolated child session
-// (for example a /btw Side Question).
+// (for example a /btw Side Question, or a main conversation branched at a
+// specific historical turn).
 type SessionForkParams struct {
 	ParentSessionID       string `json:"parentSessionId"`
 	SideQuestion          bool   `json:"sideQuestion,omitempty"`
 	Title                 string `json:"title,omitempty"`
 	BranchedFromPreview   string `json:"branchedFromPreview,omitempty"`
 	AutoDenyConfirmations bool   `json:"autoDenyConfirmations,omitempty"`
+	UpToTurn              int    `json:"upToTurn,omitempty"`
+	UpToMessageID         string `json:"upToMessageId,omitempty"`
 }
 
 // SessionForkResult returns the handle for the newly forked session.
 type SessionForkResult struct {
 	Session SessionHandle `json:"session"`
+}
+
+// SessionRewindParams rewinds a live idle session back to before TargetTurn
+// (within the last MaxRewindTurnsBack user prompts) and optionally performs a
+// best-effort snapshot undo of agent file edits made in the rewound turn(s).
+type SessionRewindParams struct {
+	SessionID       string `json:"sessionId"`
+	TargetTurn      int    `json:"targetTurn"`
+	TargetMessageID string `json:"targetMessageId,omitempty"`
+	UndoFiles       bool   `json:"undoFiles,omitempty"`
+}
+
+// SessionRewindResult returns the updated session handle, the rewound prompt
+// text for composer restoration, and any best-effort file undo outcomes.
+type SessionRewindResult struct {
+	Session       SessionHandle `json:"session"`
+	PromptText    string        `json:"promptText"`
+	TurnsRemoved  int           `json:"turnsRemoved"`
+	RevertedFiles []string      `json:"revertedFiles,omitempty"`
+	UndoWarnings  []string      `json:"undoWarnings,omitempty"`
 }
 
 // SessionPromoteParams promotes a Side Question into a standalone main
@@ -476,6 +504,19 @@ type TranscriptTool struct {
 	Truncated     bool   `json:"truncated,omitempty"`
 }
 
+// TurnAnchor summarizes one user turn across the entire conversation (even
+// when earlier transcript pages have not been fetched yet) to drive the
+// Desktop turn-navigation dot rail and sticky prompt bar.
+type TurnAnchor struct {
+	Turn            int    `json:"turn"`
+	MessageID       string `json:"messageId,omitempty"`
+	Preview         string `json:"preview"`
+	PromptText      string `json:"promptText,omitempty"`
+	ImageCount      int    `json:"imageCount,omitempty"`
+	TranscriptIndex int    `json:"transcriptIndex"`
+	TrackedFiles    int    `json:"trackedFiles,omitempty"`
+}
+
 // TranscriptEntry represents one historical message block in session/snapshot
 // and session/history. Role is one of "user", "assistant", "tool", "info",
 // "plan", "plan_proceed", or "plan_feedback". Plan is populated for the three
@@ -488,6 +529,8 @@ type TranscriptEntry struct {
 	ImageCount int             `json:"imageCount,omitempty"`
 	Plan       *PlanCard       `json:"plan,omitempty"`
 	Tool       *TranscriptTool `json:"tool,omitempty"`
+	Turn       int             `json:"turn,omitempty"`
+	MessageID  string          `json:"messageId,omitempty"`
 }
 
 // SessionSnapshotParams configures session/snapshot. It is wire-compatible
@@ -511,6 +554,7 @@ type SessionSnapshotResult struct {
 	Transcript      []TranscriptEntry    `json:"transcript"`
 	TranscriptStart int                  `json:"transcriptStart,omitempty"`
 	TotalTranscript int                  `json:"totalTranscript,omitempty"`
+	Turns           []TurnAnchor         `json:"turns,omitempty"`
 	Pending         []InteractionPayload `json:"pending,omitempty"`
 }
 

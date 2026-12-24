@@ -1598,6 +1598,20 @@ func (s *Service) SessionPromote(ctx context.Context, sessionID string) (*protoc
 	return res, err
 }
 
+// SessionRewind rewinds an idle session back to before TargetTurn (last 2
+// prompts) and optionally performs a best-effort undo of agent file edits.
+func (s *Service) SessionRewind(ctx context.Context, p protocol.SessionRewindParams) (*protocol.SessionRewindResult, error) {
+	cli, _, err := s.ensureClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	res, err := cli.SessionRewind(ctx, p)
+	if err == nil {
+		s.emitBroadcast(EventListsChanged, nil)
+	}
+	return res, err
+}
+
 func (s *Service) SessionNew(ctx context.Context, p protocol.SessionNewParams) (*protocol.SessionHandle, error) {
 	cli, _, err := s.ensureClient(ctx)
 	if err != nil {

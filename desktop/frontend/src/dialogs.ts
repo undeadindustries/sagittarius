@@ -284,7 +284,7 @@ export class DialogController {
 
     if (settingsTarget) {
       this.titleEl.textContent = "Settings";
-      const root = cur?.handle.root ?? "";
+      const root = cur && !cur.handle.general ? cur.handle.root : "";
       if (root) {
         this.titleBadgeEl.textContent = rootBasename(root);
         this.titleBadgeEl.setAttribute("title", root);
@@ -360,10 +360,11 @@ export class DialogController {
           ? "skills"
           : "mcp";
 
+    const settingsWs = ws.getSettingsTargetWorkspace();
     const onNotify = (msg: string, isError = false, err?: unknown): void => {
       ws.showPermissionAwareToast(msg, isError, err, {
-        root: ws.getActiveRoot(),
-        hostId: ws.getActiveHostId(),
+        root: settingsWs.root,
+        hostId: settingsWs.hostId,
       });
     };
 
@@ -375,8 +376,8 @@ export class DialogController {
         switch (tab) {
           case "general":
             return renderGeneralSettingsTab(content, sid, {
-              root: ws.getActiveRoot(),
-              hostId: ws.getActiveHostId(),
+              root: settingsWs.root,
+              hostId: settingsWs.hostId,
               credentialBackend: ws.getCredentialBackend(),
               onRegisterUnsavedGuard: (fn) => shell.registerUnsavedGuard(fn),
               onNotify,
@@ -1427,7 +1428,30 @@ export class DialogController {
               args: tag,
             })
             .then((r) => reloadData(r.messages || `Saved checkpoint "${tag}".`))
-            .catch((e) => showFlash(formatError(e), true));
+            .catch(async (e) => {
+              const msg = formatError(e);
+              if (msg.toLowerCase().includes("already exists")) {
+                const overwrite = await confirmAction({
+                  title: `Overwrite checkpoint "${tag}"?`,
+                  body: `${msg}\n\nReplace the existing checkpoint with the current conversation?`,
+                  confirmLabel: "Overwrite",
+                  danger: true,
+                });
+                if (!overwrite) return;
+                try {
+                  const forced = await rpc.opsInvoke({
+                    sessionId: currentSessionId,
+                    path: ["chat", "save"],
+                    args: `${tag} force`,
+                  });
+                  await reloadData(forced.messages || `Saved checkpoint "${tag}".`);
+                } catch (forceErr) {
+                  showFlash(formatError(forceErr), true);
+                }
+                return;
+              }
+              showFlash(msg, true);
+            });
         });
       });
       saveCpBtn.disabled = !currentSessionId;
@@ -2125,8 +2149,8 @@ export class DialogController {
       try {
         const resolved = await resolvePath(raw, chosenHost);
         const isTemp = tempCb.checked;
-        this.close();
         await ws.openAndSelectProject(resolved, chosenHost, isTemp ? { temporary: true } : undefined);
+        this.close();
       } catch (e) {
         if (e instanceof RemoteSkewCancelled) return;
         showError(formatError(e));

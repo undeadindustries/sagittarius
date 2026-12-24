@@ -210,10 +210,27 @@ export interface SessionForkParams {
   sideQuestion?: boolean | undefined;
   title?: string | undefined;
   branchedFromPreview?: string | undefined;
+  upToTurn?: number | undefined;
+  upToMessageId?: string | undefined;
 }
 
 export interface SessionForkResult {
   session: SessionHandle;
+}
+
+export interface SessionRewindParams {
+  sessionId: string;
+  targetTurn: number;
+  targetMessageId?: string | undefined;
+  undoFiles?: boolean | undefined;
+}
+
+export interface SessionRewindResult {
+  session: SessionHandle;
+  promptText: string;
+  turnsRemoved: number;
+  revertedFiles?: string[] | undefined;
+  undoWarnings?: string[] | undefined;
 }
 
 export interface SessionPromoteParams {
@@ -296,6 +313,16 @@ export interface TranscriptTool {
   truncated?: boolean;
 }
 
+export interface TurnAnchor {
+  turn: number;
+  messageId?: string | undefined;
+  preview: string;
+  promptText?: string | undefined;
+  imageCount?: number | undefined;
+  transcriptIndex: number;
+  trackedFiles?: number | undefined;
+}
+
 export interface TranscriptEntry {
   role: string;
   text: string;
@@ -303,6 +330,8 @@ export interface TranscriptEntry {
   reasoning?: string;
   imageCount?: number;
   tool?: TranscriptTool;
+  turn?: number | undefined;
+  messageId?: string | undefined;
 }
 
 export interface SessionSnapshotResult {
@@ -314,6 +343,7 @@ export interface SessionSnapshotResult {
   transcriptStart?: number;
   /** Full transcript length; omitted by daemons that predate paging. */
   totalTranscript?: number;
+  turns?: TurnAnchor[] | undefined;
   pending?: InteractionPayload[];
 }
 
@@ -1424,6 +1454,8 @@ export interface DesktopUIState {
   showArchivedProjects?: string[];
   /** Right-panel geometry and per-workspace explorer state. */
   panel?: PanelUIState | undefined;
+  /** Whether the user minimized the sticky active prompt bar at the top of the transcript. */
+  stickyPromptHidden?: boolean | undefined;
 }
 
 export interface BootstrapResult {

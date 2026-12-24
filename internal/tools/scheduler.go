@@ -718,6 +718,9 @@ func (s *Scheduler) executeOne(
 	}
 
 	next, code, reason, allowed := s.applyBeforeToolHook(ctx, name, args)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if !allowed {
 		emitErr(reason)
 		return errorResponse(call, code, reason), nil
@@ -807,7 +810,13 @@ func (s *Scheduler) executeOne(
 	staleBy := ""
 	if mutAbs != "" {
 		defer s.fileState.LockPath(mutAbs)()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		staleBy, _ = s.fileState.CheckStale(s.agentID, mutAbs)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
 	// Compute the mutation diff (before -> after) before the tool mutates the
@@ -945,12 +954,16 @@ func (s *Scheduler) executeOne(
 	if s.afterHook != nil {
 		s.afterHook(ctx, name, args, result)
 	}
-	return &provider.FunctionResponse{
+	resp = &provider.FunctionResponse{
 		Name:     name,
 		CallID:   call.ID,
 		Response: result,
 		Images:   validatedImages,
-	}, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return resp, err
+	}
+	return resp, nil
 }
 
 // snapshotTarget returns the resolved absolute path a write_file call will
@@ -1116,6 +1129,9 @@ func (s *Scheduler) requestApproval(
 	case <-ctx.Done():
 		return ui.ConfirmDeny, ctx.Err()
 	case decision := <-replyCh:
+		if err := ctx.Err(); err != nil {
+			return ui.ConfirmDeny, err
+		}
 		switch decision {
 		case ui.ConfirmSession:
 			if oneShotOnly {
@@ -1258,6 +1274,9 @@ func (s *Scheduler) applyBeforeToolHook(ctx context.Context, name string, args m
 		return args, "", "", true
 	}
 	modArgs, deny, reason, hookErr := s.beforeHook(ctx, name, args)
+	if err := ctx.Err(); err != nil {
+		return args, ErrCodeToolCrash, err.Error(), false
+	}
 	if hookErr != nil {
 		slog.Warn("before tool hook error", "tool", name, "error", hookErr)
 	}

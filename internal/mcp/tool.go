@@ -91,6 +91,9 @@ func (t *DiscoveredTool) Execute(ctx context.Context, args map[string]any) (map[
 func (t *DiscoveredTool) ExecuteMultimodal(ctx context.Context, args map[string]any) (tools.ToolResult, error) {
 	result, err := t.client.CallTool(ctx, t.toolName, args)
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return tools.ToolResult{}, ctxErr
+		}
 		return tools.ToolResult{Data: map[string]any{"error": err.Error()}}, nil
 	}
 	return formatCallResultMultimodal(result), nil

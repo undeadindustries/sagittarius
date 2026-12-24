@@ -372,6 +372,7 @@ export class FileTree {
     }
 
     let settled = false;
+    let editorRef: typeof this.inlineEditor = null;
     const cleanup = () => {
       if (settled) return;
       settled = true;
@@ -379,9 +380,14 @@ export class FileTree {
       if (cleanParent) {
         this.model.setUncompactTemporarily(cleanParent, false);
       }
-      this.inlineEditor = null;
+      const isCurrent = this.inlineEditor === editorRef;
+      if (isCurrent) {
+        this.inlineEditor = null;
+      }
       this.scheduleRender();
-      this.focus();
+      if (isCurrent) {
+        this.focus();
+      }
     };
 
     const tryCommit = async () => {
@@ -409,9 +415,12 @@ export class FileTree {
       if (cleanParent) {
         this.model.setUncompactTemporarily(cleanParent, false);
       }
-      this.inlineEditor = null;
+      const isCurrent = this.inlineEditor === editorRef;
+      if (isCurrent) {
+        this.inlineEditor = null;
+      }
       this.scheduleRender();
-      if (!ok) {
+      if (!ok && isCurrent) {
         this.focus();
       }
     };
@@ -448,7 +457,7 @@ export class FileTree {
       void tryCommit();
     });
 
-    this.inlineEditor = {
+    editorRef = {
       mode: "create",
       parentRel: cleanParent,
       renameTarget: null,
@@ -456,6 +465,7 @@ export class FileTree {
       inputEl: input,
       cancelFn: cleanup,
     };
+    this.inlineEditor = editorRef;
     input.focus();
   }
 
@@ -510,15 +520,21 @@ export class FileTree {
     targetNode.after(inlineRow);
 
     let settled = false;
+    let editorRef: typeof this.inlineEditor = null;
     const cleanup = () => {
       if (settled) return;
       settled = true;
       inlineRow.remove();
       targetNode.hidden = false;
       this.model.setUncompactTemporarily(clean, false);
-      this.inlineEditor = null;
+      const isCurrent = this.inlineEditor === editorRef;
+      if (isCurrent) {
+        this.inlineEditor = null;
+      }
       this.scheduleRender();
-      this.focus();
+      if (isCurrent) {
+        this.focus();
+      }
     };
 
     const tryCommit = async () => {
@@ -546,11 +562,12 @@ export class FileTree {
       inlineRow.remove();
       targetNode.hidden = false;
       this.model.setUncompactTemporarily(clean, false);
-      this.inlineEditor = null;
+      const isCurrent = this.inlineEditor === editorRef;
+      if (isCurrent) {
+        this.inlineEditor = null;
+      }
       this.scheduleRender();
-      if (ok) {
-        this.focus();
-      } else {
+      if (isCurrent && (ok || !ok)) {
         this.focus();
       }
     };
@@ -583,7 +600,7 @@ export class FileTree {
       void tryCommit();
     });
 
-    this.inlineEditor = {
+    editorRef = {
       mode: "rename",
       parentRel: parent,
       renameTarget: clean,
@@ -591,6 +608,7 @@ export class FileTree {
       inputEl: input,
       cancelFn: cleanup,
     };
+    this.inlineEditor = editorRef;
     input.focus();
     const { stem } = entryKind === "dir" ? { stem: currentName } : splitBaseAndExt(currentName);
     input.setSelectionRange(0, stem.length);

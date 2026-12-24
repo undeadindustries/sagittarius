@@ -654,6 +654,143 @@ func (m *Manager) Undo(n int) ([]string, error) {
 	return m.UndoWithOptions(n, UndoOptions{})
 }
 
+// TurnChangeCountFrom returns the number of distinct workspace files that have
+// recorded agent writes in turns >= fromTurn. Nil-safe.
+func (m *Manager) TurnChangeCountFrom(fromTurn int) int {
+	if m == nil || fromTurn <= 0 {
+		return 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	seen := make(map[string]struct{})
+	for _, c := range m.stack {
+		if c.Turn >= fromTurn && c.Rel != "" {
+			seen[c.Rel] = struct{}{}
+		}
+	}
+	return len(seen)
+}
+
+// TurnFileCounts returns a map of 1-based turn ordinal -> distinct file count
+// for all turns currently tracked on the undo stack. Nil-safe.
+func (m *Manager) TurnFileCounts() map[int]int {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	perTurn := make(map[int]map[string]struct{})
+	for _, c := range m.stack {
+		if c.Turn <= 0 || c.Rel == "" {
+			continue
+		}
+		if perTurn[c.Turn] == nil {
+			perTurn[c.Turn] = make(map[string]struct{})
+		}
+		perTurn[c.Turn][c.Rel] = struct{}{}
+	}
+	out := make(map[int]int, len(perTurn))
+	for t, files := range perTurn {
+		out[t] = len(files)
+	}
+	return out
+}
+
+// UndoFromTurnBestEffort attempts to revert all recorded agent writes from
+// turns >= fromTurn in LIFO order. Files modified externally since the agent
+// wrote them (or skipped as oversized) are left untouched on disk and reported
+// in warnings instead of aborting the rest of the rewind.
+func (m *Manager) UndoFromTurnBestEffort(fromTurn int) (reverted []string, warnings []string, err error) {
+	if m == nil {
+		return nil, nil, ErrDisabled
+	}
+	if fromTurn <= 0 {
+		return nil, nil, nil
+	}
+
+	m.mu.Lock()
+	keep := make([]change, 0, len(m.stack))
+	var target []change
+	for _, c := range m.stack {
+		if c.Turn >= fromTurn {
+			target = append(target, c)
+		} else {
+			keep = append(keep, c)
+		}
+	}
+	if len(target) == 0 {
+		m.mu.Unlock()
+		return nil, nil, nil
+	}
+	// Reverse target to LIFO order so multi-edit sequences unwind cleanly.
+	for i, j := 0, len(target)-1; i < j; i, j = i+1, j-1 {
+		target[i], target[j] = target[j], target[i]
+	}
+	m.stack = keep
+	m.mu.Unlock()
+
+	conflicted := make(map[string]bool)
+	revertedSet := make(map[string]bool)
+	touched := make(map[string]bool)
+	var keptOnConflict []change
+
+	for _, c := range target {
+		touched[c.Rel] = true
+		if conflicted[c.Rel] {
+			keptOnConflict = append(keptOnConflict, c)
+			continue
+		}
+		if c.Skipped {
+			conflicted[c.Rel] = true
+			keptOnConflict = append(keptOnConflict, c)
+			warnings = append(warnings, fmt.Sprintf("%s: skipped (%v)", c.Rel, ErrTooLarge))
+			continue
+		}
+		if rErr := m.restore(c, false); rErr != nil {
+			conflicted[c.Rel] = true
+			keptOnConflict = append(keptOnConflict, c)
+			warnings = append(warnings, fmt.Sprintf("%s: kept current file (%v)", c.Rel, rErr))
+			continue
+		}
+		if !revertedSet[c.Rel] {
+			revertedSet[c.Rel] = true
+			reverted = append(reverted, c.Rel)
+		}
+	}
+
+	m.mu.Lock()
+	// Re-attach conflicted changes in chronological order so later /diff or
+	// Changes review still knows about them.
+	for i := len(keptOnConflict) - 1; i >= 0; i-- {
+		m.stack = append(m.stack, keptOnConflict[i])
+	}
+	for t := range m.turns {
+		if t >= fromTurn {
+			delete(m.turns, t)
+			delete(m.turnWritten, t)
+		}
+	}
+	if m.currentTurn >= fromTurn {
+		m.currentTurn = fromTurn - 1
+	}
+	for rel := range touched {
+		if !conflicted[rel] {
+			delete(m.accepts, rel)
+		}
+		m.recomputeTrackingLocked(rel)
+	}
+	var cb func()
+	if len(reverted) > 0 || len(target) > len(keptOnConflict) {
+		m.rev++
+		m.rewriteIndexLocked()
+		cb = m.onChange
+	}
+	m.mu.Unlock()
+
+	m.notifyChange(cb)
+	return reverted, warnings, nil
+}
+
 // UndoWithOptions reverts the last n recorded changes (LIFO) with explicit
 // conflict-handling options. Oversized (metadata-only) changes cannot be
 // reverted and are reported as an error while still restoring the rest.

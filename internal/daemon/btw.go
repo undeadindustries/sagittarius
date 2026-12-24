@@ -70,7 +70,22 @@ func (s *Server) handleSessionFork(ctx context.Context, raw json.RawMessage) (an
 		}
 	}
 
-	snap := parentMS.eng.Runner.SnapshotForFork()
+	var snap agent.ForkSnapshot
+	if in.UpToTurn > 0 || strings.TrimSpace(in.UpToMessageID) != "" {
+		var fullRec *session.ConversationRecord
+		if recPath := parentMS.eng.SessionFilePath(); recPath != "" {
+			if loaded, lErr := session.LoadSession(recPath); lErr == nil {
+				fullRec = loaded
+			}
+		}
+		var fErr error
+		snap, fErr = parentMS.eng.Runner.SnapshotForForkUpTo(fullRec, in.UpToTurn, in.UpToMessageID)
+		if fErr != nil {
+			return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: fErr.Error()}
+		}
+	} else {
+		snap = parentMS.eng.Runner.SnapshotForFork()
+	}
 	root := parentMS.eng.Root
 	hostID := parentMS.eng.Workspace.HostID
 	wsKey := parentMS.workspaceKey()
@@ -82,6 +97,14 @@ func (s *Server) handleSessionFork(ctx context.Context, raw json.RawMessage) (an
 		preview = snap.BranchedFromPreview
 	}
 	title := strings.TrimSpace(in.Title)
+	if title == "" && !in.SideQuestion {
+		baseTitle := strings.TrimSpace(parentMS.liveTitle())
+		if baseTitle != "" && !strings.HasSuffix(baseTitle, " (fork)") {
+			title = baseTitle + " (fork)"
+		} else if baseTitle != "" {
+			title = baseTitle
+		}
+	}
 
 	modelOverride := ""
 	if m := strings.TrimSpace(parentMS.eng.Runner.Model()); m != "" && m != agent.PlaceholderModel() {
@@ -163,6 +186,21 @@ func (s *Server) handleSessionFork(ctx context.Context, raw json.RawMessage) (an
 		return nil, err
 	}
 	return protocol.SessionForkResult{Session: childMS.Handle()}, nil
+}
+
+// handleSessionRewind rewinds an idle session back to before TargetTurn
+// (within protocol.MaxRewindTurnsBack) and optionally performs best-effort
+// snapshot file undo.
+func (s *Server) handleSessionRewind(ctx context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.SessionRewindParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	ms, err := s.lookupSession(in.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	return ms.RewindSession(ctx, in)
 }
 
 // handleSessionPromote promotes an idle Side Question into a standalone main

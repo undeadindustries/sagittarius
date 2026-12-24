@@ -351,19 +351,25 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 	if wsIdent.IsRemote() || !isLocalDefaultHost {
 		projectFS = host
 	}
+	docsRoot := root
+	if !wsIdent.IsRemote() && storage.IsGeneralWorkspace(root) {
+		// "No Project (General Chat)" lives in ~/.sagittarius/general; keep
+		// settings strictly global (no project-tier .sagittarius/settings.json).
+		docsRoot = ""
+	}
 	var docs *config.Documents
 	var docsRelease func()
 	if opts.StoreRegistry != nil {
 		if wsIdent.IsRemote() || projectFS != nil {
-			docs, docsRelease, err = opts.StoreRegistry.OpenDocumentsWithHost(workspaceKey, root, wsIdent.HostID, projectFS)
+			docs, docsRelease, err = opts.StoreRegistry.OpenDocumentsWithHost(workspaceKey, docsRoot, wsIdent.HostID, projectFS)
 		} else {
-			docs, docsRelease, err = opts.StoreRegistry.OpenDocuments(root)
+			docs, docsRelease, err = opts.StoreRegistry.OpenDocuments(docsRoot)
 		}
 	} else {
 		if wsIdent.IsRemote() || projectFS != nil {
-			docs, err = config.LoadDocumentsWithHost(root, wsIdent.HostID, projectFS)
+			docs, err = config.LoadDocumentsWithHost(docsRoot, wsIdent.HostID, projectFS)
 		} else {
-			docs, err = config.LoadDocuments(root)
+			docs, err = config.LoadDocuments(docsRoot)
 		}
 	}
 	if err != nil {

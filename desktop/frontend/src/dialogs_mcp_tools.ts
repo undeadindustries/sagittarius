@@ -1554,7 +1554,23 @@ async function renderMCPServersSubTab(
       serverName,
       onNotify: notify,
       onSignedIn: async (msg) => {
-        await load(msg, false);
+        const first = await load(msg, false);
+        const startSeq = loadSeq;
+        // Post-OAuth MCP reconnect runs asynchronously on the daemon
+        // (scheduleMCPOAuthReload); poll briefly until the server settles out
+        // of auth_required / connecting so tools and Connected badge appear.
+        const needsSettle = (res: MCPListResult | null): boolean => {
+          const srv = res?.servers.find((s) => s.name === serverName);
+          if (!srv || srv.disabled) return false;
+          const st = (srv.status ?? "").toLowerCase();
+          return isMCPAuthRequired(srv.status) || st === "connecting" || st === "starting";
+        };
+        let cur = first;
+        for (let attempt = 0; attempt < 16 && needsSettle(cur); attempt++) {
+          await new Promise((r) => window.setTimeout(r, 250));
+          if (loadSeq !== startSeq || !container.isConnected) return;
+          cur = await load(msg, false);
+        }
       },
     });
   };

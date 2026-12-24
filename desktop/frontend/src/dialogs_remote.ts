@@ -2586,6 +2586,7 @@ export async function renderRemoteBrowseBody(
       if (!target || !target.startsWith("/")) {
         throw new Error("Could not resolve remote home directory. Enter an absolute POSIX path.");
       }
+      await ws.openAndSelectProject(target, reqHostId, tempCb.checked ? { temporary: true } : undefined);
     } catch (e) {
       clearNode(entriesList);
       entriesList.appendChild(
@@ -2598,7 +2599,6 @@ export async function renderRemoteBrowseBody(
     opening = false;
     openBtn.disabled = false;
     onOpened();
-    await ws.openAndSelectProject(target, reqHostId, tempCb.checked ? { temporary: true } : undefined);
   };
 
   bodyEl.append(

@@ -2,6 +2,7 @@ package contextmgmt
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/undeadindustries/sagittarius/internal/provider"
@@ -98,5 +99,46 @@ func TestManagerSeedEstimateScaleAndDynamicFns(t *testing.T) {
 	adaptive = false
 	if got := m.effectiveThreshold(1); got != 0.65 {
 		t.Fatalf("dynamic effectiveThreshold = %v, want 0.65", got)
+	}
+}
+
+func TestCompressCanceledDoesNotLatchFailedCompression(t *testing.T) {
+	t.Parallel()
+
+	calls := 0
+	m := NewManager(ManagerConfig{
+		Enabled:              true,
+		ContextLimit:         4_096,
+		CompressionThreshold: 0.25,
+		SessionID:            "cancel-compress",
+		Summarize: func(ctx context.Context, _ []Message, _ string) (string, error) {
+			calls++
+			if err := ctx.Err(); err != nil {
+				return "", err
+			}
+			return "compact summary", nil
+		},
+	})
+
+	big := strings.Repeat("token ", 600)
+	history := []Message{
+		{Role: provider.RoleUser, Parts: []provider.Part{{Text: big}}},
+		{Role: provider.RoleModel, Parts: []provider.Part{{Text: big}}},
+		{Role: provider.RoleUser, Parts: []provider.Part{{Text: big}}},
+		{Role: provider.RoleModel, Parts: []provider.Part{{Text: big}}},
+		{Role: provider.RoleUser, Parts: []provider.Part{{Text: "recent question"}}},
+	}
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := m.PrepareTurn(canceledCtx, history, 1)
+	if err == nil {
+		t.Fatal("expected cancellation error from canceled auto-compression")
+	}
+	if m.getFailedCompression() {
+		t.Fatal("failedCompression latched true after context.Canceled")
+	}
+	if calls == 0 {
+		t.Fatal("expected Summarize to be invoked on first attempt")
 	}
 }

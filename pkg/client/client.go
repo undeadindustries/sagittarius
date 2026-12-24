@@ -665,6 +665,17 @@ func (c *Client) SessionPromote(ctx context.Context, sessionID string) (*protoco
 	return &out, nil
 }
 
+// SessionRewind rewinds an idle session to before params.TargetTurn (within
+// protocol.MaxRewindTurnsBack) and optionally performs a best-effort undo of
+// agent file edits from the rewound turns.
+func (c *Client) SessionRewind(ctx context.Context, params protocol.SessionRewindParams) (*protocol.SessionRewindResult, error) {
+	var out protocol.SessionRewindResult
+	if err := c.conn.Call(ctx, protocol.MethodSessionRewind, params, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // SessionAttach attaches this connection to sessionID, replaying events after
 // afterSeq.
 func (c *Client) SessionAttach(ctx context.Context, sessionID string, afterSeq uint64) (*protocol.SessionAttachResult, error) {

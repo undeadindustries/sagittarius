@@ -138,6 +138,8 @@ import type {
   SessionListResult,
   SessionHistoryResult,
   SessionPromoteResult,
+  SessionRewindParams,
+  SessionRewindResult,
   SessionSnapshotResult,
   SessionYoloResult,
   SettingsGetResult,
@@ -267,6 +269,9 @@ export const rpc = {
   },
   sessionPromote(sessionId: string): Promise<SessionPromoteResult> {
     return invoke<SessionPromoteResult>("SessionPromote", sessionId);
+  },
+  sessionRewind(params: SessionRewindParams): Promise<SessionRewindResult> {
+    return invoke<SessionRewindResult>("SessionRewind", params);
   },
   sessionNew(params: {
     root: string;

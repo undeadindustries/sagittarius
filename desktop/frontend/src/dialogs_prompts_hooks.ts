@@ -708,11 +708,15 @@ async function renderSystemPromptsSubTab(
 
     // Built-in personas grouped into 4 rows with Full | Low context toggles.
     body.appendChild(el("h4", { className: "h6 fw-semibold mb-2", text: "Built-in Personas" }));
+    const selectedForScope =
+      scope === "project"
+        ? (data.projectId || data.currentId)
+        : (data.globalId || (!data.projectAvailable ? data.currentId : "programmer"));
     const personas = groupBuiltInPresets(data.presets);
     const personaList = el("div", { className: "sag-prov-list mb-4" });
     for (const group of personas) {
-      const fullSelected = Boolean(group.full && data.currentId === group.full.id);
-      const liteSelected = Boolean(group.lite && data.currentId === group.lite.id);
+      const fullSelected = Boolean(group.full && selectedForScope === group.full.id);
+      const liteSelected = Boolean(group.lite && selectedForScope === group.lite.id);
       const anySelected = fullSelected || liteSelected;
 
       const pillButtons: HTMLButtonElement[] = [];
@@ -830,7 +834,7 @@ async function renderSystemPromptsSubTab(
 
     const customList = el("div", { className: "sag-prov-list" });
     for (const cname of data.customNames) {
-      const active = data.currentId === cname;
+      const active = selectedForScope === cname;
       const selectBtn = btn(
         active ? "Selected" : "Select",
         active ? "btn btn-sm btn-success" : "btn btn-sm btn-outline-light",
@@ -1474,18 +1478,27 @@ export async function renderPromptsAndMemoryTab(
 
   const subTabBody = el("div", { attrs: { role: "tabpanel" } });
   const subTabButtons: Array<{ id: "prompts" | "memory"; el: HTMLButtonElement }> = [];
+  let subTabSeq = 0;
 
   const switchSubTab = async (next: "prompts" | "memory", emit: boolean): Promise<void> => {
     activeSubTab = next;
+    const mySeq = ++subTabSeq;
     for (const item of subTabButtons) {
       item.el.setAttribute("aria-selected", item.id === activeSubTab ? "true" : "false");
     }
     if (emit) onSubTabChange?.(next);
     clearNode(subTabBody);
+    // Mount each sub-tab inside a detached-on-switch child host so late async
+    // completions (e.g. Compact Global...) cannot clobber the newly selected tab.
+    const subHost = el("div");
+    subTabBody.appendChild(subHost);
     if (activeSubTab === "memory") {
-      await renderMemorySubTab(subTabBody, sessionId, callbacks);
+      await renderMemorySubTab(subHost, sessionId, callbacks);
     } else {
-      await renderSystemPromptsSubTab(subTabBody, sessionId, callbacks);
+      await renderSystemPromptsSubTab(subHost, sessionId, callbacks);
+    }
+    if (mySeq !== subTabSeq && subHost.parentNode === subTabBody) {
+      subHost.remove();
     }
   };
 

@@ -51,6 +51,7 @@ const (
 	MethodSessionArchive  = "session/archive"
 	MethodSessionFork     = "session/fork"
 	MethodSessionPromote  = "session/promote"
+	MethodSessionRewind   = "session/rewind"
 
 	MethodSessionPrompt = "session/prompt"
 	MethodSessionCancel = "session/cancel"

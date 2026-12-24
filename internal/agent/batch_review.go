@@ -122,6 +122,9 @@ func (r *Runner) runBatchReview(ctx context.Context, batch []tools.SubagentBatch
 
 	baseID := batch[outcomes[0].itemIndex].Call.ID
 	review := r.reviewAndFix(ctx, baseID, contract, outcomes, files, leasePatterns, emit)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	for k, o := range outcomes {
 		resp := batch[o.itemIndex].Response.Response
@@ -294,6 +297,7 @@ func (r *Runner) reviewBatchWithDelta(ctx context.Context, baseID string, round 
 		})
 		if err != nil {
 			if ctx.Err() != nil {
+				finish("canceled", true)
 				return nil, ctx.Err()
 			}
 			finish("reviewer could not start: "+err.Error(), true)
@@ -308,6 +312,7 @@ func (r *Runner) reviewBatchWithDelta(ctx context.Context, baseID string, round 
 				return map[string]any{"verdict": reviewVerdictError, "findings": "review canceled by user"}, nil
 			}
 			if ctx.Err() != nil {
+				finish("canceled", true)
 				return nil, runErr
 			}
 			if !reviewer.roundCapped {
@@ -324,6 +329,10 @@ func (r *Runner) reviewBatchWithDelta(ctx context.Context, baseID string, round 
 		}
 		if parseReviewVerdict(text) != reviewVerdictUnknown {
 			break
+		}
+		if err := reviewCtx.Err(); err != nil {
+			finish("canceled", true)
+			return nil, err
 		}
 		if attempt == 1 {
 			reviewPrompt += "\n\nYour previous reply had no usable verdict. Report your findings and end with exactly one line: VERDICT: PASS or VERDICT: FAIL."
@@ -371,6 +380,7 @@ func (r *Runner) runBatchFix(ctx context.Context, baseID string, round int, cont
 	})
 	if err != nil {
 		if ctx.Err() != nil {
+			finish("canceled", true)
 			return nil, ctx.Err()
 		}
 		finish("fix subagent could not start: "+err.Error(), true)
@@ -384,6 +394,7 @@ func (r *Runner) runBatchFix(ctx context.Context, baseID string, round int, cont
 			return nil, fmt.Errorf("fix subagent canceled by user")
 		}
 		if ctx.Err() != nil {
+			finish("canceled", true)
 			return nil, runErr
 		}
 		if child.roundCapped {

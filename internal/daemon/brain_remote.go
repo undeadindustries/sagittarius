@@ -183,7 +183,8 @@ func (ps *proxiedRemoteSession) rebindPeer(ctx context.Context, peer *brainRemot
 		return &jsonrpc.RPCError{Code: protocol.ErrCodeUnknownSession, Message: "session is closed"}
 	}
 	afterSeq := ps.remoteLatestSeq
-	if resumed != nil && resumed.LatestSeq < afterSeq {
+	restarted := resumed != nil && resumed.LatestSeq < afterSeq
+	if restarted {
 		// Remote daemon restarted with a fresh ring; attach from seq 0.
 		afterSeq = 0
 		ps.remoteLatestSeq = 0
@@ -196,9 +197,11 @@ func (ps *proxiedRemoteSession) rebindPeer(ctx context.Context, peer *brainRemot
 		newUnsub()
 		return err
 	}
+	needReconcile := restarted
 	if attachRes != nil && attachRes.ResyncRequired {
 		// Ring wrapped while disconnected; re-attach from the remote's current tail
 		// so subsequent live events flow without duplicating ancient history.
+		needReconcile = true
 		tailSeq := attachRes.Session.LatestSeq
 		if _, err := peer.cli.SessionAttach(ctx, ps.id, tailSeq); err != nil {
 			newUnsub()
@@ -207,6 +210,16 @@ func (ps *proxiedRemoteSession) rebindPeer(ctx context.Context, peer *brainRemot
 		ps.mu.Lock()
 		ps.remoteLatestSeq = tailSeq
 		ps.mu.Unlock()
+	}
+
+	var reconciledSnap *protocol.SessionSnapshotResult
+	if needReconcile {
+		if snap, sErr := peer.cli.SessionSnapshotWithParams(ctx, protocol.SessionSnapshotParams{
+			SessionID:      ps.id,
+			OmitTranscript: true,
+		}); sErr == nil && snap != nil {
+			reconciledSnap = snap
+		}
 	}
 
 	ps.mu.Lock()
@@ -218,6 +231,10 @@ func (ps *proxiedRemoteSession) rebindPeer(ctx context.Context, peer *brainRemot
 	oldUnsub := ps.unsub
 	ps.peer = peer
 	ps.unsub = newUnsub
+	if reconciledSnap != nil {
+		ps.activeTurnID = reconciledSnap.ActiveTurn
+		ps.replacePendingLocked(reconciledSnap.Pending)
+	}
 	ps.mu.Unlock()
 
 	if oldUnsub != nil {
@@ -474,6 +491,15 @@ func (ps *proxiedRemoteSession) maybeArmOrphanTimerLocked() {
 	ps.orphanTimer = timer
 }
 
+func (ps *proxiedRemoteSession) replacePendingLocked(items []protocol.InteractionPayload) {
+	ps.pending = make(map[string]protocol.InteractionPayload, len(items))
+	for _, item := range items {
+		if item.InteractionID != "" {
+			ps.pending[item.InteractionID] = item
+		}
+	}
+}
+
 func (ps *proxiedRemoteSession) Snapshot(ctx context.Context, p protocol.SessionSnapshotParams) (*protocol.SessionSnapshotResult, error) {
 	p.SessionID = ps.id
 	peer := ps.currentPeer()
@@ -490,6 +516,10 @@ func (ps *proxiedRemoteSession) Snapshot(ctx context.Context, p protocol.Session
 	snap.LatestSeq = latest
 	snap.Session.LatestSeq = latest
 	ps.updateHandle(snap.Session)
+	ps.mu.Lock()
+	ps.activeTurnID = snap.ActiveTurn
+	ps.replacePendingLocked(snap.Pending)
+	ps.mu.Unlock()
 	return snap, nil
 }
 
@@ -582,6 +612,13 @@ func (ps *proxiedRemoteSession) forwardRPC(ctx context.Context, method string, r
 			stampBrainRemoteHandle(&pr.Session, ps.ws.HostID, state)
 			ps.updateHandle(pr.Session)
 			return pr, nil
+		}
+	case protocol.MethodSessionRewind:
+		var rr protocol.SessionRewindResult
+		if json.Unmarshal(res, &rr) == nil {
+			stampBrainRemoteHandle(&rr.Session, ps.ws.HostID, state)
+			ps.updateHandle(rr.Session)
+			return rr, nil
 		}
 	case protocol.MethodReasoningCycle:
 		var rr protocol.ReasoningCycleResult
@@ -1122,12 +1159,7 @@ func (s *Server) maybeForwardBrainRemoteSettings(ctx context.Context, method, ra
 }
 
 func shouldReconnectProxiedMethod(method string) bool {
-	switch method {
-	case protocol.MethodSessionCancel, protocol.MethodSubagentCancel, protocol.MethodComplete:
-		return false
-	default:
-		return true
-	}
+	return method != protocol.MethodComplete
 }
 
 func proxiedMethodStartsTurn(method string, opPath []string) bool {

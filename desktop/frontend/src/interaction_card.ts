@@ -40,6 +40,15 @@ export function buildInteractionCardDom(
   const dlNode = deadlineSpan(p.deadline, nowMs);
 
   if (p.kind === "ask") {
+    let submitted = false;
+    const controls: Array<HTMLButtonElement | HTMLInputElement> = [];
+    const submitAsk = (ans: { index: number; text: string }): void => {
+      if (submitted) return;
+      submitted = true;
+      for (const c of controls) c.disabled = true;
+      handlers.onAsk(ans);
+    };
+
     const optionsWrap = el("div", { className: "d-flex flex-column gap-2 my-2" });
     const recIdx = p.recommended ?? 0;
     (p.options ?? []).forEach((opt, idx) => {
@@ -48,9 +57,10 @@ export function buildInteractionCardDom(
         `${isRec ? "* " : ""}${opt.label}${opt.description ? ` (${opt.description})` : ""}`,
         isRec ? "btn btn-sm btn-primary text-start" : "btn btn-sm btn-outline-light text-start",
         () => {
-          handlers.onAsk({ index: idx, text: opt.label });
+          submitAsk({ index: idx, text: opt.label });
         },
       );
+      controls.push(optBtn);
       optionsWrap.appendChild(optBtn);
     });
 
@@ -65,10 +75,11 @@ export function buildInteractionCardDom(
       className: "form-control form-control-sm bg-dark text-light border-secondary",
       attrs: { type: "text", placeholder: "Or type a custom answer..." },
     });
+    controls.push(customInput);
     const sendCustom = (): void => {
       const txt = customInput.value.trim();
       if (!txt) return;
-      handlers.onAsk({ index: -1, text: txt });
+      submitAsk({ index: -1, text: txt });
     };
     customInput.addEventListener("keydown", (ev) => {
       if (ev.key === "Enter") {
@@ -87,6 +98,18 @@ export function buildInteractionCardDom(
       headerChildren.push(dlNode);
     }
 
+    const replyBtn = btn("Reply", "btn btn-sm btn-outline-info", sendCustom);
+    const skipBtn = btn(
+      "Skip",
+      "btn btn-sm btn-outline-secondary",
+      () => {
+        // index -1 with empty text is the daemon's skip/timeout answer.
+        submitAsk({ index: -1, text: "" });
+      },
+      { title: "Skip this question and let the agent continue" },
+    );
+    controls.push(replyBtn, skipBtn);
+
     return el(
       "section",
       { className: "sag-interaction-card", attrs: { "data-interaction-id": p.interactionId } },
@@ -97,16 +120,8 @@ export function buildInteractionCardDom(
       el("div", { className: "d-flex gap-2 mt-2" }, [
         customLabel,
         customInput,
-        btn("Reply", "btn btn-sm btn-outline-info", sendCustom),
-        btn(
-          "Skip",
-          "btn btn-sm btn-outline-secondary",
-          () => {
-            // index -1 with empty text is the daemon's skip/timeout answer.
-            handlers.onAsk({ index: -1, text: "" });
-          },
-          { title: "Skip this question and let the agent continue" },
-        ),
+        replyBtn,
+        skipBtn,
       ]),
     ]);
   }
@@ -145,17 +160,23 @@ export function buildInteractionCardDom(
       }),
     );
   }
-  const buttons: HTMLElement[] = [
-    btn("Allow Once", "btn btn-sm btn-success", () => handlers.onConfirm("once")),
-  ];
+  let confirmSubmitted = false;
+  const buttons: HTMLButtonElement[] = [];
+  const submitConfirm = (decision: "once" | "session" | "deny"): void => {
+    if (confirmSubmitted) return;
+    confirmSubmitted = true;
+    for (const b of buttons) b.disabled = true;
+    handlers.onConfirm(decision);
+  };
+  buttons.push(btn("Allow Once", "btn btn-sm btn-success", () => submitConfirm("once")));
   if (!p.oneShotOnly) {
     buttons.push(
       btn("Allow for Session", "btn btn-sm btn-outline-success", () =>
-        handlers.onConfirm("session"),
+        submitConfirm("session"),
       ),
     );
   }
-  buttons.push(btn("Deny", "btn btn-sm btn-outline-danger", () => handlers.onConfirm("deny")));
+  buttons.push(btn("Deny", "btn btn-sm btn-outline-danger", () => submitConfirm("deny")));
   children.push(el("div", { className: "d-flex flex-wrap gap-2 mt-2" }, buttons));
   return el(
     "section",

@@ -639,6 +639,7 @@ export async function renderOnboardingBody(
 
   const connectBtn = btn("Connect & Discover Models", "btn btn-sm btn-primary", () => {
     setErr("");
+    clearNode(modelStepWrap);
     if (selectedKind === "enterprise" && enterpriseEngineInput.value.trim() === "") {
       setErr("Enter your Gemini Enterprise App / Engine ID.");
       return;

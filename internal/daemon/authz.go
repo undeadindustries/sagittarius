@@ -126,6 +126,7 @@ var daemonMethodPolicies = map[string]methodPolicy{
 	protocol.MethodSessionResume:   {kind: policyCap, cap: tlsca.CapPrompt},
 	protocol.MethodSessionFork:     {kind: policyCap, cap: tlsca.CapPrompt},
 	protocol.MethodSessionPromote:  {kind: policyCap, cap: tlsca.CapPrompt},
+	protocol.MethodSessionRewind:   {kind: policyCap, cap: tlsca.CapPrompt},
 	protocol.MethodSessionAttach:   {kind: policyCap, cap: tlsca.CapRead},
 	protocol.MethodSessionDetach:   {kind: policyCap, cap: tlsca.CapRead},
 	protocol.MethodSessionClose:    {kind: policyCap, cap: tlsca.CapPrompt},
@@ -441,6 +442,26 @@ func (s *Server) requiredCapsForCall(method string, base tlsca.Cap, raw json.Raw
 				parent := s.sessions[pid]
 				s.mu.Unlock()
 				if parent != nil && (parent.isRemoteWorkspace() || parent.isElevatedApproval()) {
+					require(tlsca.CapApprove)
+				}
+			}
+		}
+
+	case protocol.MethodSessionRewind:
+		var in protocol.SessionRewindParams
+		if len(raw) > 0 {
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+			}
+		}
+		if sid := strings.TrimSpace(in.SessionID); sid != "" {
+			if s.lookupProxiedSession(sid) != nil {
+				require(tlsca.CapApprove)
+			} else {
+				s.mu.Lock()
+				ms := s.sessions[sid]
+				s.mu.Unlock()
+				if ms != nil && (ms.isRemoteWorkspace() || ms.isElevatedApproval()) {
 					require(tlsca.CapApprove)
 				}
 			}
