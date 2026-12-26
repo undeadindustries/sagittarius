@@ -16,9 +16,11 @@ import (
 )
 
 const (
-	sessionKindSubagent  = "subagent"
-	sessionKindEvaluator = "evaluator"
-	selfJudgeWarningText = "worker is grading its own work"
+	sessionKindSubagent            = "subagent"
+	sessionKindEvaluator           = "evaluator"
+	selfJudgeWarningText           = "worker is grading its own work"
+	enterpriseEvaluatorShortNote   = "Gemini Enterprise lacks native tool calling — may fail verification"
+	enterpriseEvaluatorWarningText = "Goal evaluator is using Gemini Enterprise, which does not support native tool calling and may fail mid-verification. Switch sagittarius.goal.evaluatorProvider (Utility slot) to Gemini API Key, Vertex AI, Anthropic, or OpenRouter for reliable /goal runs."
 )
 
 // newEvaluatorRunner builds a read-only ModeAsk child that judges the parent's
@@ -33,9 +35,12 @@ func (r *Runner) newEvaluatorRunner(ctx context.Context) (*Runner, error) {
 		}
 	}
 
-	gen, err := r.auxGenerator(ctx)
+	gen, evalSettings, err := r.auxGeneratorAndSettings(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("evaluator generator: %w", err)
+	}
+	if evalSettings == nil {
+		evalSettings = r.settingsSnapshot()
 	}
 
 	subID := uuid.New().String()
@@ -64,10 +69,9 @@ func (r *Runner) newEvaluatorRunner(ctx context.Context) (*Runner, error) {
 		}
 	}
 
-	settings := r.settingsSnapshot()
 	rounds := goal.EvaluatorMaxToolRounds
-	if settings != nil && settings.Sagittarius != nil && settings.Sagittarius.Goal != nil && settings.Sagittarius.Goal.EvaluatorMaxToolRounds != nil {
-		if n := *settings.Sagittarius.Goal.EvaluatorMaxToolRounds; n > 0 {
+	if evalSettings != nil && evalSettings.Sagittarius != nil && evalSettings.Sagittarius.Goal != nil && evalSettings.Sagittarius.Goal.EvaluatorMaxToolRounds != nil {
+		if n := *evalSettings.Sagittarius.Goal.EvaluatorMaxToolRounds; n > 0 {
 			rounds = min(n, goal.MaxEvaluatorToolRoundsCap)
 		}
 	}
@@ -81,7 +85,7 @@ func (r *Runner) newEvaluatorRunner(ctx context.Context) (*Runner, error) {
 		Interactive:           false,
 		ContextManager:        ctxMgr,
 		SessionRecorder:       rec,
-		Settings:              settings,
+		Settings:              evalSettings,
 		ProjectBoundary:       r.projectBoundary,
 		InitialMode:           modes.ModeAsk,
 		Runtime:               r.runtime,
@@ -91,7 +95,7 @@ func (r *Runner) newEvaluatorRunner(ctx context.Context) (*Runner, error) {
 		Environment:           r.environment(),
 		InitialConstraints:    r.Constraints(),
 		ExtraTools:            r.runtimeToolsForChild(ApprovalYolo),
-		ScriptToolEnabled:     config.ScriptToolEnabled(settings, nil),
+		ScriptToolEnabled:     config.ScriptToolEnabled(evalSettings, nil),
 		SystemPromptOverride:  goal.EvaluatorPrompt,
 		MaxToolRoundsOverride: &rounds,
 		RoundCapWrapUpPrompt:  goal.DecisionRoundCapWrapUp,
@@ -180,13 +184,37 @@ func drainEvaluatorTurn(ctx context.Context, sub *Runner, prompt ui.Prompt) erro
 
 // GoalEvaluatorLabel names the model that judges /goal completion.
 // When no dedicated evaluator is configured it states that the worker is
-// grading its own work.
+// grading its own work; when the evaluator resolves to Gemini Enterprise it
+// warns that non-native tool calling may fail verification.
 func (r *Runner) GoalEvaluatorLabel() string {
 	pair := r.evaluatorPairLabel()
-	if r.hasDedicatedEvaluator() {
+	var notes []string
+	if !r.hasDedicatedEvaluator() {
+		notes = append(notes, selfJudgeWarningText)
+	}
+	if r.evaluatorUsesEnterpriseWire() {
+		notes = append(notes, enterpriseEvaluatorShortNote)
+	}
+	if len(notes) == 0 {
 		return pair
 	}
-	return pair + " (" + selfJudgeWarningText + ")"
+	return pair + " (" + strings.Join(notes, "; ") + ")"
+}
+
+func (r *Runner) evaluatorProviderID() string {
+	p, _ := auxEvaluatorTarget(r.settingsSnapshot())
+	if p != "" {
+		return config.NormalizeProviderID(p)
+	}
+	return r.activeProviderID()
+}
+
+func (r *Runner) evaluatorUsesEnterpriseWire() bool {
+	prov := r.evaluatorProviderID()
+	if prov == "" {
+		return false
+	}
+	return config.ResolveProviderWireFormat(r.settingsSnapshot(), prov) == config.WireFormatGeminiEnterprise
 }
 
 func (r *Runner) hasDedicatedEvaluator() bool {

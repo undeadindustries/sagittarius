@@ -559,13 +559,14 @@ export const rpc = {
   },
   modesSet(params: {
     sessionId: string;
-    target: "modes" | "subagents";
+    target: "modes" | "subagents" | "subagents_enabled" | "orchestrator";
     slot?: string;
     providerId?: string;
     model?: string;
     scope?: string;
     clear?: boolean;
     resetAll?: boolean;
+    enabled?: boolean;
   }): Promise<OKResult> {
     return invoke<OKResult>("ModesSet", params);
   },

@@ -60,7 +60,7 @@ func New(ctx context.Context, deps Deps) Model {
 		deps:     deps,
 		ctx:      ctx,
 		th:       theme.Default(),
-		scopeSel: scopedialog.NewScopeSelectorFor(config.ScopeProject, deps.ProjectAvailable()),
+		scopeSel: scopedialog.NewChatScopeSelectorFor(deps.ProjectAvailable()),
 		spin:     newDialogSpinner(),
 	}
 	m.entries = deps.AllActiveModels()

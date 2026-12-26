@@ -39,6 +39,11 @@ const ToggleKey = "tab"
 // body is windowed to the terminal height.
 type ScopeSelector struct {
 	Scope config.SettingScope
+	// Scopes lists the ordered options Tab cycles through. Empty defaults to
+	// [ScopeGlobal, ScopeProject] for existing two-tier dialogs.
+	Scopes []config.SettingScope
+	// ChatLabel is the text shown for ScopeChat. Defaults to "Chat (this chat)".
+	ChatLabel string
 	// GlobalLabel is the text shown for the global option. Defaults to
 	// "Global (~/.sagittarius)".
 	GlobalLabel string
@@ -46,7 +51,7 @@ type ScopeSelector struct {
 	// "Project (.sagittarius/)".
 	ProjectLabel string
 	// Disabled hides the selector entirely when there is no project file (e.g.
-	// no working directory or home directory is the workspace).
+	// no working directory or home directory is the workspace) on two-tier dialogs.
 	Disabled bool
 }
 
@@ -79,6 +84,7 @@ func NewScopeSelectorWithDirs(defaultScope config.SettingScope, projectAvailable
 	}
 	s := ScopeSelector{
 		Scope:        defaultScope,
+		ChatLabel:    "Chat (this chat)",
 		GlobalLabel:  "Global (" + gLabel + ")",
 		ProjectLabel: "Project (" + pLabel + "/)",
 	}
@@ -87,6 +93,44 @@ func NewScopeSelectorWithDirs(defaultScope config.SettingScope, projectAvailable
 		s.Disabled = true
 	}
 	return s
+}
+
+// NewChatScopeSelectorFor constructs a ScopeSelector for model and Orchestrator
+// dialogs that default to per-chat scope with Project and Global as options
+// (or Chat and Global when projectAvailable is false).
+func NewChatScopeSelectorFor(projectAvailable bool) ScopeSelector {
+	scopes := []config.SettingScope{config.ScopeChat, config.ScopeGlobal}
+	if projectAvailable {
+		scopes = []config.SettingScope{config.ScopeChat, config.ScopeProject, config.ScopeGlobal}
+	}
+	return ScopeSelector{
+		Scope:        config.ScopeChat,
+		Scopes:       scopes,
+		ChatLabel:    "Chat (this chat)",
+		GlobalLabel:  "Global (" + defaultGlobalDirDisplay() + ")",
+		ProjectLabel: "Project (" + config.SagittariusDir + "/)",
+	}
+}
+
+func (s ScopeSelector) effectiveScopes() []config.SettingScope {
+	if len(s.Scopes) > 0 {
+		return s.Scopes
+	}
+	return []config.SettingScope{config.ScopeGlobal, config.ScopeProject}
+}
+
+func (s ScopeSelector) labelFor(opt config.SettingScope) string {
+	switch opt {
+	case config.ScopeChat:
+		if s.ChatLabel != "" {
+			return s.ChatLabel
+		}
+		return "Chat (this chat)"
+	case config.ScopeProject:
+		return s.ProjectLabel
+	default:
+		return s.GlobalLabel
+	}
 }
 
 func defaultGlobalDirDisplay() string {
@@ -117,18 +161,22 @@ func (s ScopeSelector) EffectiveScope() config.SettingScope {
 	return s.Scope
 }
 
-// Toggle flips between Global and Project and returns a command that emits
+// Toggle advances to the next available scope and returns a command that emits
 // ScopeChangedMsg so the parent can reload scope-dependent rows. A disabled
 // selector stays on Global and returns a nil command.
 func (s ScopeSelector) Toggle() (ScopeSelector, tea.Cmd) {
 	if s.Disabled {
 		return s.WithScope(config.ScopeGlobal), nil
 	}
-	if s.Scope == config.ScopeProject {
-		s.Scope = config.ScopeGlobal
-	} else {
-		s.Scope = config.ScopeProject
+	opts := s.effectiveScopes()
+	idx := -1
+	for i, opt := range opts {
+		if opt == s.Scope {
+			idx = i
+			break
+		}
 	}
+	s.Scope = opts[(idx+1)%len(opts)]
 	scope := s.Scope
 	return s, func() tea.Msg { return ScopeChangedMsg{Scope: scope} }
 }
@@ -150,9 +198,12 @@ func (s ScopeSelector) View(th theme.Theme) string {
 		return ""
 	}
 	label := th.Dim.Render("Save to: ")
-	globalStr := s.renderOption(config.ScopeGlobal, s.GlobalLabel, th)
-	projectStr := s.renderOption(config.ScopeProject, s.ProjectLabel, th)
-	return label + globalStr + th.Dim.Render("  ") + projectStr + th.Dim.Render("  · Tab switches")
+	opts := s.effectiveScopes()
+	parts := make([]string, 0, len(opts))
+	for _, opt := range opts {
+		parts = append(parts, s.renderOption(opt, s.labelFor(opt), th))
+	}
+	return label + strings.Join(parts, th.Dim.Render("  ")) + th.Dim.Render("  · Tab switches")
 }
 
 func (s ScopeSelector) renderOption(opt config.SettingScope, label string, th theme.Theme) string {
@@ -184,6 +235,8 @@ func (s ScopeSelector) Rows() int {
 // something lives explicitly in a specific scope).
 func ScopeBadge(scope config.SettingScope, showGlobal bool, th theme.Theme) string {
 	switch scope {
+	case config.ScopeChat:
+		return th.Dim.Render(" [chat]")
 	case config.ScopeProject:
 		return th.Dim.Render(" [project]")
 	case config.ScopeGlobal:
@@ -213,6 +266,8 @@ func ScopeHint(hint string, th theme.Theme) string {
 // will be saved, for footer hints in save-capable overlays.
 func SaveToLabel(scope config.SettingScope, globalPath, projectPath string) string {
 	switch scope {
+	case config.ScopeChat:
+		return "Saving to: this chat (session)"
 	case config.ScopeProject:
 		if projectPath != "" {
 			return "Saving to: " + projectPath

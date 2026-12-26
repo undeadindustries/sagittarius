@@ -10,6 +10,7 @@ import {
   renderModesAndSubagentsTab,
   resolveReasoningEffortDefaultLabel,
 } from "../src/dialogs_models_modes.ts";
+import { configuredModelEffort } from "../src/format.ts";
 import { rpc } from "../src/rpc.ts";
 
 test("resolveReasoningEffortDefaultLabel prioritizes global override in project scope over model default", () => {
@@ -41,6 +42,51 @@ test("resolveReasoningEffortDefaultLabel prioritizes global override in project 
   assert.equal(
     resolveReasoningEffortDefaultLabel("global", "high", ""),
     "(inherit)",
+  );
+
+  // In chat scope, projectVal wins over globalVal, which wins over defaultEffort.
+  assert.equal(
+    resolveReasoningEffortDefaultLabel("chat", "low", "medium", "high"),
+    "(inherit project: high)",
+  );
+  assert.equal(
+    resolveReasoningEffortDefaultLabel("chat", "low", "medium", ""),
+    "(inherit global: low)",
+  );
+});
+
+test("configuredModelEffort prioritizes chatSettings over projectSettings and globalSettings", () => {
+  const base = {
+    providerId: "openrouter",
+    displayId: "openrouter",
+    displayName: "OpenRouter",
+    model: "anthropic/claude-sonnet-4-6",
+    toolsEnabled: true,
+  };
+  assert.equal(
+    configuredModelEffort({
+      ...base,
+      globalSettings: { reasoningEffort: "low" },
+      projectSettings: { reasoningEffort: "medium" },
+      chatSettings: { reasoningEffort: "high" },
+    }),
+    "high",
+  );
+  assert.equal(
+    configuredModelEffort({
+      ...base,
+      globalSettings: { reasoningEffort: "low" },
+      projectSettings: { reasoningEffort: "medium" },
+      chatSettings: { reasoningEffort: "   " },
+    }),
+    "medium",
+  );
+  assert.equal(
+    configuredModelEffort({
+      ...base,
+      globalSettings: { reasoningEffort: "low" },
+    }),
+    "low",
   );
 });
 
@@ -453,6 +499,10 @@ test("Escape in Models free-text effort and numeric inputs calls preventDefault 
         displayName: "OpenRouter",
         model: "custom/model",
         // No reasoningEfforts array -> renders free-text reasoning effort input.
+        chatSettings: {
+          reasoningEffort: "medium",
+          temperature: "0.4",
+        },
         globalSettings: {
           reasoningEffort: "medium",
           temperature: "0.4",
@@ -594,4 +644,159 @@ test("dialogs_models_modes.ts honors CSP, no-any, no-innerHTML, and clean copy r
   );
   assert.ok(src.includes("Reset All Mode Overrides in Scope"));
   assert.ok(src.includes("Reset All Subagent Overrides in Scope"));
+});
+
+test("renderModesAndSubagentsTab displays Next turn badges for pending orchestrator and slot overrides", async (t) => {
+  const prevDoc = globalThis.document;
+  const prevModesGet = rpc.modesGet;
+  const prevMemoryGet = rpc.memoryGet;
+
+  const body = new FakeElement("body");
+  globalThis.document = {
+    body,
+    activeElement: null,
+    createElement: (tag) => new FakeElement(tag),
+    createTextNode: (txt) => ({ nodeType: 3, textContent: txt }),
+  };
+
+  rpc.modesGet = async () => ({
+    projectAvailable: true,
+    orchestratorEnabled: false,
+    orchestratorConfigured: true,
+    orchestratorSummary: "plan: anthropic/claude",
+    orchestratorPending: true,
+    modes: [{ slot: "agent" }],
+    subagents: [
+      {
+        slot: "utility",
+        provider: "gemini-apikey",
+        model: "gemini-4-helium",
+        projectProvider: "gemini-apikey",
+        projectModel: "gemini-4-helium",
+        pending: true,
+      },
+    ],
+    activeModels: [],
+  });
+  rpc.memoryGet = async () => ({
+    projectAvailable: true,
+    readOnly: false,
+    usage: [],
+    entries: [],
+    constraints: [],
+  });
+
+  t.after(() => {
+    globalThis.document = prevDoc;
+    rpc.modesGet = prevModesGet;
+    rpc.memoryGet = prevMemoryGet;
+  });
+
+  const container = new FakeElement("div");
+  await renderModesAndSubagentsTab(container, "sess-pending", "subagents");
+
+  const nextTurnBadges = container.findAll(
+    (n) => n.tagName === "SPAN" && n.textContent === "Next turn",
+  );
+  assert.equal(
+    nextTurnBadges.length,
+    2,
+    "expected Next turn badge on both Orchestrator card and pending utility slot",
+  );
+});
+
+test("3-tier chat scope defaults to Chat, inherits Project > Global, and toggles subagents in chat scope", async (t) => {
+  assert.equal(
+    resolveReasoningEffortDefaultLabel("chat", "low", "medium", "high"),
+    "(inherit project: high)",
+  );
+  assert.equal(
+    resolveReasoningEffortDefaultLabel("chat", "low", "medium", ""),
+    "(inherit global: low)",
+  );
+  assert.equal(
+    countModelOverrides(
+      {
+        providerId: "anthropic",
+        displayId: "anthropic",
+        displayName: "Anthropic",
+        model: "claude-opus-5-6",
+        chatSettings: { reasoningEffort: "high", temperature: "0.2" },
+      },
+      "chat",
+    ),
+    2,
+  );
+
+  const prevDoc = globalThis.document;
+  const prevModesGet = rpc.modesGet;
+  const prevModesSet = rpc.modesSet;
+  const prevMemoryGet = rpc.memoryGet;
+
+  const body = new FakeElement("body");
+  globalThis.document = {
+    body,
+    activeElement: null,
+    createElement: (tag) => new FakeElement(tag),
+    createTextNode: (txt) => ({ nodeType: 3, textContent: txt }),
+  };
+
+  let lastModesSet = null;
+  rpc.modesGet = async () => ({
+    projectAvailable: false,
+    orchestratorEnabled: true,
+    orchestratorConfigured: true,
+    orchestratorSummary: "plan: anthropic/claude",
+    codingEnabled: false,
+    modes: [{ slot: "agent" }],
+    subagents: [{ slot: "coding" }],
+    activeModels: [],
+  });
+  rpc.modesSet = async (params) => {
+    lastModesSet = params;
+    return { ok: true };
+  };
+  rpc.memoryGet = async () => ({
+    projectAvailable: false,
+    readOnly: false,
+    usage: [],
+    entries: [],
+    constraints: [],
+  });
+
+  t.after(() => {
+    globalThis.document = prevDoc;
+    rpc.modesGet = prevModesGet;
+    rpc.modesSet = prevModesSet;
+    rpc.memoryGet = prevMemoryGet;
+  });
+
+  const container = new FakeElement("div");
+  await renderModesAndSubagentsTab(container, "sess-chat-scope", "subagents");
+
+  // Even when projectAvailable is false, Chat and Global scope buttons are shown with Chat active.
+  const scopeBtns = container.findAll((n) => n.className.includes("sag-prov-scope-btn"));
+  assert.deepEqual(
+    scopeBtns.map((b) => [b.textContent, b.getAttribute("aria-pressed")]),
+    [
+      ["Chat", "true"],
+      ["Global", "false"],
+    ],
+  );
+
+  const codingSwitch = container
+    .findAll((n) => n.id === "sag-sub-coding" || n.attrs?.id === "sag-sub-coding")
+    .at(0);
+  assert.ok(codingSwitch, "expected coding subagent switch");
+  codingSwitch.checked = true;
+  codingSwitch.dispatchEvent({ type: "change" });
+  await flushMicrotasks();
+
+  assert.deepEqual(lastModesSet, {
+    sessionId: "sess-chat-scope",
+    target: "subagents_enabled",
+    slot: "coding",
+    enabled: true,
+    scope: "chat",
+  });
 });

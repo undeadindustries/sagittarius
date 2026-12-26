@@ -14,9 +14,10 @@ type fakeDeps struct {
 	entries  []ModelEntry
 	settings map[string]string // key "providerID/model/key" -> value
 	// project enables the scope switch; projectSettings is the project file,
-	// keyed like settings.
+	// keyed like settings. chatSettings is the per-chat override store.
 	project         bool
 	projectSettings map[string]string
+	chatSettings    map[string]string
 }
 
 func (f *fakeDeps) ListAllActiveModels() []ModelEntry { return f.entries }
@@ -24,16 +25,23 @@ func (f *fakeDeps) ProjectAvailable() bool            { return f.project }
 
 // store returns the map scope writes to, creating it on first use.
 func (f *fakeDeps) store(scope config.SettingScope) map[string]string {
-	if scope == config.ScopeProject {
+	switch scope {
+	case config.ScopeChat:
+		if f.chatSettings == nil {
+			f.chatSettings = map[string]string{}
+		}
+		return f.chatSettings
+	case config.ScopeProject:
 		if f.projectSettings == nil {
 			f.projectSettings = map[string]string{}
 		}
 		return f.projectSettings
+	default:
+		if f.settings == nil {
+			f.settings = map[string]string{}
+		}
+		return f.settings
 	}
-	if f.settings == nil {
-		f.settings = map[string]string{}
-	}
-	return f.settings
 }
 
 func (f *fakeDeps) GetModelSettings(providerID, model string, scope config.SettingScope) map[string]string {
@@ -215,8 +223,10 @@ func TestReasoningPickerSelectInheritClears(t *testing.T) {
 			{ProviderID: "openrouter", ProviderLabel: "openrouter", Model: "anthropic/claude-4"},
 		},
 		settings: map[string]string{
-			"openrouter/anthropic/claude-4/reasoningEffort":  "high",
 			"openrouter/anthropic/claude-4/reasoningOptions": "known|medium|low,medium,high",
+		},
+		chatSettings: map[string]string{
+			"openrouter/anthropic/claude-4/reasoningEffort": "high",
 		},
 	}
 	m := openReasoningPicker(t, deps)
@@ -228,8 +238,8 @@ func TestReasoningPickerSelectInheritClears(t *testing.T) {
 	if m.screen != screenSetting {
 		t.Fatalf("screen = %v, want screenSetting", m.screen)
 	}
-	if _, ok := deps.settings["openrouter/anthropic/claude-4/reasoningEffort"]; ok {
-		t.Fatal("inherit should ClearModelSetting reasoningEffort")
+	if _, ok := deps.chatSettings["openrouter/anthropic/claude-4/reasoningEffort"]; ok {
+		t.Fatal("inherit should ClearModelSetting reasoningEffort in chat scope")
 	}
 }
 
@@ -249,11 +259,11 @@ func TestReasoningPickerSelectLevelSets(t *testing.T) {
 	if cmd == nil {
 		t.Fatal("expected async set cmd")
 	}
-	if got := deps.settings["openrouter/anthropic/claude-4/reasoningEffort"]; got != "" {
+	if got := deps.chatSettings["openrouter/anthropic/claude-4/reasoningEffort"]; got != "" {
 		t.Fatalf("SetModelSetting ran synchronously in Update: %q", got)
 	}
 	_, _ = m.Update(cmd())
-	if got := deps.settings["openrouter/anthropic/claude-4/reasoningEffort"]; got != "medium" {
+	if got := deps.chatSettings["openrouter/anthropic/claude-4/reasoningEffort"]; got != "medium" {
 		t.Fatalf("reasoningEffort = %q, want medium", got)
 	}
 }
@@ -274,5 +284,33 @@ func TestReasoningPickerEscReturnsToSettings(t *testing.T) {
 	}
 	if m.Done() {
 		t.Fatal("esc from picker must not close the dialog")
+	}
+}
+
+func TestChatScopeInheritsProjectOverGlobal(t *testing.T) {
+	deps := &fakeDeps{
+		project: true,
+		entries: []ModelEntry{
+			{ProviderID: "openrouter", ProviderLabel: "openrouter", Model: "anthropic/claude-4"},
+		},
+		settings: map[string]string{
+			"openrouter/anthropic/claude-4/temperature":     "0.2",
+			"openrouter/anthropic/claude-4/reasoningEffort": "low",
+		},
+		projectSettings: map[string]string{
+			"openrouter/anthropic/claude-4/reasoningEffort": "high",
+		},
+	}
+	m := New(context.Background(), deps)
+	m, _ = m.Update(keyMsg(tea.KeyEnter))
+	if m.scopeSel.EffectiveScope() != config.ScopeChat {
+		t.Fatalf("expected default ScopeChat, got %v", m.scopeSel.EffectiveScope())
+	}
+	rows := strings.Join(m.settingRows(), "\n")
+	if !strings.Contains(rows, "(project: high)") {
+		t.Fatalf("expected inherited project reasoningEffort in rows, got:\n%s", rows)
+	}
+	if !strings.Contains(rows, "(global: 0.2)") {
+		t.Fatalf("expected inherited global temperature in rows, got:\n%s", rows)
 	}
 }

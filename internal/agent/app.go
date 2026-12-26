@@ -422,6 +422,7 @@ func (a *App) ComposerStatus() ui.ComposerStatus {
 		if g := a.runner.Goal(); g != nil && g.Status != goal.StatusComplete {
 			cs.GoalActive = true
 			cs.GoalSpecPath = g.SpecPath
+			cs.GoalReason = formatGoalStatusReason(g)
 			switch {
 			case g.Status == goal.StatusInterviewing:
 				cs.GoalStatusText = fmt.Sprintf("Goal interview (Q%d) — interviewing", g.QuestionCount)
@@ -472,9 +473,46 @@ func (a *App) ComposerStatus() ui.ComposerStatus {
 	return cs
 }
 
-// mergedSettings returns the merged (global+project) view with any session-level
-// CLI overrides (--isolated, --subagents) applied, without the temporary
-// mode-provider override.
+const maxGoalStatusReasonRunes = 800
+
+// formatGoalStatusReason produces a concise human-readable reason for the
+// active/paused goal badge (combining LastReason and Note when distinct) so
+// Desktop and TUI clients can show why a goal paused or stalled even after
+// reattach or tab switch.
+func formatGoalStatusReason(g *goal.Goal) string {
+	if g == nil {
+		return ""
+	}
+	reason := strings.TrimSpace(g.LastReason)
+	note := strings.TrimSpace(g.Note)
+	var combined string
+	switch {
+	case reason != "" && note != "" && reason != note:
+		combined = reason + "\n" + note
+	case reason != "":
+		combined = reason
+	default:
+		combined = note
+	}
+	runes := []rune(combined)
+	if len(runes) > maxGoalStatusReasonRunes {
+		return strings.TrimSpace(string(runes[:maxGoalStatusReasonRunes-1])) + "…"
+	}
+	return combined
+}
+
+// ChatSettingsSnapshot returns a sanitized deep copy of the active session's
+// per-chat model and Orchestrator overrides, or nil when none are set.
+func (a *App) ChatSettingsSnapshot() *config.Settings {
+	if a == nil || a.runner == nil {
+		return nil
+	}
+	return a.runner.ChatSettings()
+}
+
+// mergedSettings returns the merged (global+project+chat) view with any
+// session-level CLI overrides (--isolated, --subagents) applied, without the
+// temporary mode-provider override.
 func (a *App) mergedSettings() *config.Settings {
 	var s *config.Settings
 	if a.docs != nil {
@@ -482,6 +520,9 @@ func (a *App) mergedSettings() *config.Settings {
 	}
 	if s == nil {
 		s = a.deps.Settings
+	}
+	if chat := a.ChatSettingsSnapshot(); chat != nil {
+		s = config.OverlaySettings(s, chat)
 	}
 	if a.settingsOverlay != nil {
 		s = a.settingsOverlay(s)
@@ -567,6 +608,9 @@ func (a *App) takeSwitchNotice() string {
 // validate ids against them) but never saved into the project file: custom
 // definitions carry connection details and stay global-only.
 func (a *App) persistScope(scope config.SettingScope, fn func(*config.Settings) error) error {
+	if scope == config.ScopeChat {
+		return a.persistChat(fn)
+	}
 	if scope != config.ScopeProject {
 		return a.persistGlobal(fn)
 	}
@@ -578,6 +622,30 @@ func (a *App) persistScope(scope config.SettingScope, fn func(*config.Settings) 
 		defer restore()
 		return fn(project)
 	})
+}
+
+func (a *App) persistChat(fn func(*config.Settings) error) error {
+	if a == nil || a.runner == nil {
+		return fmt.Errorf("save chat settings: runner not available")
+	}
+	chat := a.runner.ChatSettings()
+	if chat == nil {
+		chat = &config.Settings{}
+	}
+	var global *config.Settings
+	if a.docs != nil {
+		global = a.docs.GlobalSnapshot()
+	}
+	if global == nil {
+		global = a.deps.Settings
+	}
+	restore := lendCustomDefinitions(chat, global)
+	err := fn(chat)
+	restore()
+	if err != nil {
+		return err
+	}
+	return a.runner.SetChatSettings(chat, true)
 }
 
 // lendCustomDefinitions temporarily gives project the global custom provider

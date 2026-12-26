@@ -146,6 +146,32 @@ export function clampPopoverSubmenuTop(
   return Math.round(Math.max(minTop, Math.min(desiredTop, maxTop)));
 }
 
+const MAX_GOAL_TOOLTIP_REASON_CHARS = 240;
+
+/** Formats the hover tooltip for the posture-strip `/goal` badge. */
+export function goalBadgeTooltip(goalReason?: string): string {
+  const reason = (goalReason ?? "").trim();
+  if (!reason) return "Manage active goal (/goal)";
+  const summary =
+    reason.length > MAX_GOAL_TOOLTIP_REASON_CHARS
+      ? `${reason.slice(0, MAX_GOAL_TOOLTIP_REASON_CHARS - 1).trimEnd()}…`
+      : reason;
+  return `Manage active goal (/goal)\n${summary}`;
+}
+
+/** Formats the body text of the Autonomous Goal action modal. */
+export function goalBadgeModalBody(goalText: string, busy: boolean, goalReason?: string): string {
+  const parts = [goalText];
+  const reason = (goalReason ?? "").trim();
+  if (reason) {
+    parts.push(`Reason: ${reason}`);
+  }
+  if (busy) {
+    parts.push("Active turn running — Pause or Stop first before marking done or clearing.");
+  }
+  return parts.join("\n\n");
+}
+
 /** Builds action choices for an active `/goal` posture strip badge. */
 export function goalBadgeChoices(goalText: string, busy = false, specPath?: string): ChoiceButton[] {
   const choices: ChoiceButton[] = [];

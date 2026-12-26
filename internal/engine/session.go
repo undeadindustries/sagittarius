@@ -114,6 +114,9 @@ type Options struct {
 	// SubagentsOverride applies per-session in-memory subagent class toggles
 	// (research, coding, reviewer) without mutating settings.json on disk.
 	SubagentsOverride *SubagentsOverride
+	// InitialChatSettings seeds per-chat model and Orchestrator overrides for a
+	// newly opened forked session without mutating settings.json on disk.
+	InitialChatSettings *config.Settings
 }
 
 // SubagentsOverride specifies in-memory enablement overrides for one session's
@@ -395,8 +398,50 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 		}
 	}
 
+	// Pre-resolve resumed session record before provider/model/runtime startup
+	// so persisted per-chat model, Orchestrator, and subagent overrides take
+	// effect from the very first request and tool-catalog build.
+	var resumedResult *session.SelectionResult
+	var resumedRecord *session.ConversationRecord
+	initialChatSettings := config.SanitizeChatSettings(opts.InitialChatSettings)
+	if opts.Resume != "" {
+		chatsDir, cdErr := session.ChatsDir(workspaceKey)
+		if cdErr != nil {
+			releaseDocs()
+			return nil, fmt.Errorf("resume session: %w", cdErr)
+		}
+		sel := session.NewSelector(chatsDir, sessID)
+		result, selErr := sel.ResolveSession(opts.Resume)
+		if selErr != nil {
+			releaseDocs()
+			return nil, fmt.Errorf("resume session: %w", selErr)
+		}
+		resumedResult = result
+		resumedRecord = result.Record
+		if id := strings.TrimSpace(result.Record.SessionID); id != "" {
+			sessID = id
+		}
+		if resumedRecord.ChatSettings != nil {
+			initialChatSettings = config.SanitizeChatSettings(resumedRecord.ChatSettings)
+		}
+	}
+
 	settingsOverlay := newSessionSettingsOverlay(opts.Isolated, opts.SubagentsOverride)
 	settings := docs.Merged()
+	if initialChatSettings != nil {
+		provider.PruneModelOverridesAgainst(initialChatSettings, settings)
+		if initialChatSettings.Providers != nil {
+			if active := strings.TrimSpace(initialChatSettings.Providers.Active); active != "" {
+				if _, epErr := provider.ResolveEndpointForProvider(settings, active); epErr != nil {
+					config.ClearChatActiveModelPin(initialChatSettings, active)
+				}
+			}
+		}
+		initialChatSettings = config.SanitizeChatSettings(initialChatSettings)
+	}
+	if initialChatSettings != nil {
+		settings = config.OverlaySettings(settings, initialChatSettings)
+	}
 	if settingsOverlay != nil {
 		settings = settingsOverlay(settings)
 	}
@@ -464,6 +509,9 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 				}); err == nil && persisted {
 					// Re-apply overlays and CLI/mode provider pin onto refreshed settings.
 					refreshed := docs.Merged()
+					if initialChatSettings != nil {
+						refreshed = config.OverlaySettings(refreshed, initialChatSettings)
+					}
 					if settingsOverlay != nil {
 						refreshed = settingsOverlay(refreshed)
 					}
@@ -562,25 +610,10 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 	var parentSessionID string
 	var branchedFromPreview string
 	var branchedDuringTurn bool
-	var resumedRecord *session.ConversationRecord
 
-	if opts.Resume != "" {
-		chatsDir, cdErr := session.ChatsDir(workspaceKey)
-		if cdErr != nil {
-			cleanupPartial()
-			return nil, fmt.Errorf("resume session: %w", cdErr)
-		}
-		sel := session.NewSelector(chatsDir, sessID)
-		result, selErr := sel.ResolveSession(opts.Resume)
-		if selErr != nil {
-			cleanupPartial()
-			return nil, fmt.Errorf("resume session: %w", selErr)
-		}
-		if id := strings.TrimSpace(result.Record.SessionID); id != "" {
-			sessID = id
-		}
+	if resumedResult != nil && resumedRecord != nil {
+		result := resumedResult
 		slog.Info("resuming session", "info", result.DisplayInfo)
-		resumedRecord = result.Record
 		initialHistory = session.ConvertToProviderHistory(result.Record)
 		if len(opts.InitialHistory) > 0 {
 			initialHistory = opts.InitialHistory
@@ -640,6 +673,7 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 				Isolated:            opts.Isolated,
 				BranchedFromPreview: branchedFromPreview,
 				BranchedDuringTurn:  branchedDuringTurn,
+				InitialChatSettings: initialChatSettings,
 			})
 			if summary := strings.TrimSpace(opts.InitialSummary); summary != "" && sessRecorder != nil {
 				if err := sessRecorder.SetSummary(summary); err != nil {
@@ -732,6 +766,7 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 		InitialGrill:          initialGrill,
 		InitialConstraints:    initialConstraints,
 		InitialReadOnly:       initialReadOnly,
+		InitialChatSettings:   initialChatSettings,
 		InitialScratchpad:     initialScratchpad,
 		Settings:              effectiveSettings,
 		InitialMode:           initialMode,

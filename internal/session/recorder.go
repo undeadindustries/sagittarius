@@ -15,6 +15,7 @@ import (
 	"time"
 	"uuid"
 
+	"github.com/undeadindustries/sagittarius/internal/config"
 	"github.com/undeadindustries/sagittarius/internal/goal"
 	"github.com/undeadindustries/sagittarius/internal/grill"
 	"github.com/undeadindustries/sagittarius/internal/provider"
@@ -61,6 +62,7 @@ type RecorderConfig struct {
 	Isolated            bool
 	BranchedFromPreview string
 	BranchedDuringTurn  bool
+	InitialChatSettings *config.Settings
 }
 
 // NewRecorderWithConfig creates a new session file under chatsDir and writes the initial
@@ -124,6 +126,7 @@ func NewRecorderWithConfig(chatsDir, sessionID, projectHash, kind string, cfg Re
 		Isolated:            cfg.Isolated,
 		BranchedFromPreview: cfg.BranchedFromPreview,
 		BranchedDuringTurn:  cfg.BranchedDuringTurn,
+		ChatSettings:        config.SanitizeChatSettings(cfg.InitialChatSettings),
 	}
 	if err := r.appendLine(meta); err != nil {
 		slog.Warn("session: cannot write initial metadata, recording disabled", "err", err)
@@ -727,6 +730,30 @@ func (r *Recorder) SetYolo(enabled bool) error {
 	set := SetRecord{
 		Set: &MetadataRecord{
 			Yolo: &enabled,
+		},
+	}
+	return r.appendLineLocked(set)
+}
+
+// SetChatSettings persists the per-chat model and Orchestrator settings overlay
+// to the session JSONL. Passing nil or an empty Settings writes an explicit
+// empty object (`"chatSettings":{}`) so replay clears any earlier overrides.
+func (r *Recorder) SetChatSettings(cs *config.Settings) error {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.disabled {
+		return nil
+	}
+	sanitized := config.SanitizeChatSettings(cs)
+	if sanitized == nil {
+		sanitized = &config.Settings{}
+	}
+	set := SetRecord{
+		Set: &MetadataRecord{
+			ChatSettings: sanitized,
 		},
 	}
 	return r.appendLineLocked(set)

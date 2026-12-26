@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -369,5 +370,215 @@ func TestRunEvaluatorAgentRecoversRoundCapWrapUpDecision(t *testing.T) {
 	}
 	if !dec.Done || dec.Reason != "verified on wrap-up" {
 		t.Fatalf("decision = %+v, want done=true reason='verified on wrap-up'", dec)
+	}
+}
+
+func TestEvaluatorRunnerUsesTargetPinnedSettings(t *testing.T) {
+	t.Parallel()
+
+	settings := &config.Settings{
+		Providers: &config.ProvidersSettings{
+			Active: "gemini-apikey",
+			Custom: map[string]config.CustomProviderDefinition{
+				"eval-custom": {
+					DisplayName:  "Eval Custom",
+					BaseURL:      "http://127.0.0.1:1/v1/chat/completions",
+					DefaultModel: "eval-default",
+					WireFormat:   config.WireFormatOpenAIChat,
+				},
+			},
+		},
+		Sagittarius: &config.SagittariusSettings{
+			Goal: &config.SagittariusGoalConfig{
+				EvaluatorProvider: "eval-custom",
+				EvaluatorModel:    "eval-judge-model",
+			},
+		},
+	}
+
+	parent, err := NewRunner(RunnerConfig{
+		Generator:   &fakeGenerator{},
+		Model:       "gemini-4-neon",
+		WorkDir:     t.TempDir(),
+		Settings:    settings,
+		Interactive: false,
+	})
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+
+	child, err := parent.newEvaluatorRunner(testContext(t))
+	if err != nil {
+		t.Fatalf("newEvaluatorRunner: %v", err)
+	}
+	t.Cleanup(func() { _ = child.Close() })
+
+	if got := child.ActiveProviderID(); got != "eval-custom" {
+		t.Fatalf("child.ActiveProviderID() = %q, want %q", got, "eval-custom")
+	}
+	if got := child.Model(); got != "eval-judge-model" {
+		t.Fatalf("child.Model() = %q, want %q", got, "eval-judge-model")
+	}
+}
+
+func TestEvaluatorEnterpriseWireWarning(t *testing.T) {
+	t.Parallel()
+
+	boolPtr := func(v bool) *bool { return &v }
+	cases := []struct {
+		name           string
+		settings       *config.Settings
+		wantEnterprise bool
+	}{
+		{
+			name: "dedicated gemini-enterprise evaluator warns",
+			settings: &config.Settings{
+				Providers: &config.ProvidersSettings{Active: "gemini-apikey"},
+				Sagittarius: &config.SagittariusSettings{
+					Goal: &config.SagittariusGoalConfig{
+						EvaluatorProvider: "gemini-enterprise",
+						EvaluatorModel:    "gemini-4-carbon",
+					},
+				},
+			},
+			wantEnterprise: true,
+		},
+		{
+			name: "orchestrator disabled falls back to active gemini-apikey without warning",
+			settings: &config.Settings{
+				Providers: &config.ProvidersSettings{Active: "gemini-apikey"},
+				Sagittarius: &config.SagittariusSettings{
+					Orchestrator: &config.SagittariusOrchestratorConfig{Enabled: boolPtr(false)},
+					Goal: &config.SagittariusGoalConfig{
+						EvaluatorProvider: "gemini-enterprise",
+						EvaluatorModel:    "gemini-4-carbon",
+					},
+				},
+			},
+			wantEnterprise: false,
+		},
+		{
+			name: "self-judging on active gemini-enterprise warns",
+			settings: &config.Settings{
+				Providers: &config.ProvidersSettings{Active: "gemini-enterprise"},
+			},
+			wantEnterprise: true,
+		},
+		{
+			name: "dedicated gemini-apikey evaluator does not warn",
+			settings: &config.Settings{
+				Providers: &config.ProvidersSettings{Active: "gemini-apikey"},
+				Sagittarius: &config.SagittariusSettings{
+					Goal: &config.SagittariusGoalConfig{
+						EvaluatorProvider: "gemini-apikey",
+						EvaluatorModel:    "gemini-4-helium",
+					},
+				},
+			},
+			wantEnterprise: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			runner, err := NewRunner(RunnerConfig{
+				Generator: &fakeGenerator{},
+				Model:     "gemini-4-neon",
+				WorkDir:   t.TempDir(),
+				Settings:  tc.settings,
+			})
+			if err != nil {
+				t.Fatalf("NewRunner: %v", err)
+			}
+			if got := runner.evaluatorUsesEnterpriseWire(); got != tc.wantEnterprise {
+				t.Fatalf("evaluatorUsesEnterpriseWire() = %v, want %v", got, tc.wantEnterprise)
+			}
+			label := runner.GoalEvaluatorLabel()
+			hasNote := strings.Contains(label, enterpriseEvaluatorShortNote)
+			if hasNote != tc.wantEnterprise {
+				t.Fatalf("GoalEvaluatorLabel() = %q, contains enterprise note = %v, want %v", label, hasNote, tc.wantEnterprise)
+			}
+		})
+	}
+}
+
+func TestEvaluateGoalTurnEnterpriseWarningEmittedOnce(t *testing.T) {
+	t.Parallel()
+
+	jsonReply := []provider.StreamResponse{{
+		TextDelta: `{"done": false, "reason": "still open"}`,
+		Done:      true,
+	}}
+	gen := &fakeGenerator{batches: [][]provider.StreamResponse{jsonReply, jsonReply}}
+	runner, err := NewRunner(RunnerConfig{
+		Generator: gen,
+		Model:     "gemini-4-neon",
+		WorkDir:   t.TempDir(),
+		Settings: &config.Settings{
+			Providers: &config.ProvidersSettings{Active: "gemini-enterprise"},
+		},
+		Interactive: false,
+	})
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+	runner.SetGoal(&goal.Goal{
+		Objective: "check warning",
+		Status:    goal.StatusActive,
+		MaxTurns:  5,
+	})
+
+	ctx := testContext(t)
+	first := make(chan ui.StreamEvent, 16)
+	_ = runner.evaluateGoalTurn(ctx, first, "", true)
+	close(first)
+	if !infoContains(collectEvents(t, first), enterpriseEvaluatorWarningText) {
+		t.Fatal("first evaluation should warn about Gemini Enterprise non-native tool calling")
+	}
+
+	second := make(chan ui.StreamEvent, 16)
+	_ = runner.evaluateGoalTurn(ctx, second, "", true)
+	close(second)
+	if infoContains(collectEvents(t, second), enterpriseEvaluatorWarningText) {
+		t.Fatal("enterprise evaluator warning must fire only once per runner")
+	}
+}
+
+func TestEvaluateGoalTurnInvokesGoalTurnBoundaryHook(t *testing.T) {
+	t.Parallel()
+
+	gen := &fakeGenerator{batches: [][]provider.StreamResponse{
+		{{TextDelta: `{"done": false, "reason": "keep going"}`, Done: true}},
+	}}
+	runner, err := NewRunner(RunnerConfig{
+		Generator:   gen,
+		Model:       "test-model",
+		WorkDir:     t.TempDir(),
+		Interactive: false,
+	})
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+	runner.SetGoal(&goal.Goal{
+		Objective: "finish task",
+		Status:    goal.StatusActive,
+		MaxTurns:  5,
+	})
+
+	calls := 0
+	runner.SetGoalTurnBoundaryHook(func(_ context.Context) {
+		calls++
+	})
+
+	out := make(chan ui.StreamEvent, 16)
+	if !runner.evaluateGoalTurn(testContext(t), out, "", true) {
+		t.Fatal("expected goal continuation")
+	}
+	close(out)
+	_ = collectEvents(t, out)
+
+	if calls != 2 {
+		t.Fatalf("goalTurnBoundaryHook calls = %d, want 2 (pre-eval and pre-next-turn)", calls)
 	}
 }

@@ -91,6 +91,9 @@ func (d *providerDialogDeps) ProjectAvailable() bool {
 // scope" display. It never allocates a project document as a side effect, so
 // a project view with no file yet reads as nil (nothing set there).
 func (a *App) scopeDocument(scope config.SettingScope) *config.Settings {
+	if scope == config.ScopeChat {
+		return a.ChatSettingsSnapshot()
+	}
 	if a.docs == nil {
 		return a.deps.Settings
 	}
@@ -1407,6 +1410,11 @@ func (d *modelsDialogDeps) rebuildIfActive(ctx context.Context, providerID strin
 		_, _, err := d.app.deps.Hooks.RebuildRunner(ctx)
 		return err
 	}
+	if d.app.runner != nil {
+		if eff := d.app.effectiveSettings(); eff != nil {
+			d.app.runner.SetSettings(eff)
+		}
+	}
 	return nil
 }
 
@@ -1559,12 +1567,10 @@ type modesDialogDeps struct {
 func (d *modesDialogDeps) settings() *config.Settings { return d.effective() }
 
 func (d *modesDialogDeps) ListModes() []modesdialog.ModeEntry {
-	// Read from merged settings so project overrides are visible.
-	docs := d.app.docs
-	var s *config.Settings
-	if docs != nil {
-		s = docs.Merged()
-	} else {
+	// Read from merged settings (Global -> Project -> Chat) so overrides at
+	// every tier are visible.
+	s := d.app.mergedSettings()
+	if s == nil {
 		s = d.settings()
 	}
 	var modes *config.SagittariusModes
@@ -1672,11 +1678,7 @@ type subagentsDialogDeps struct {
 }
 
 func (d *subagentsDialogDeps) mergedSubagentSettings() *config.Settings {
-	docs := d.app.docs
-	if docs != nil {
-		return docs.Merged()
-	}
-	return d.app.deps.Settings
+	return d.app.mergedSettings()
 }
 
 func (d *subagentsDialogDeps) ListModes() []modesdialog.ModeEntry {

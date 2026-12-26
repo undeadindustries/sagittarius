@@ -63,9 +63,11 @@ type Model struct {
 
 	settingItems  []settingItem
 	settingValues map[string]string // values set in the selected scope
-	// inheritedValues are the global values a project-scope view falls back
-	// to; nil while the selector is on Global.
-	inheritedValues map[string]string
+	// inheritedValues are the lower-tier values a Chat or Project view falls
+	// back to; nil while the selector is on Global. inheritedSources records
+	// which tier ("project" or "global") supplied each inherited value.
+	inheritedValues  map[string]string
+	inheritedSources map[string]string
 	// capabilityHint is a read-only one-line description of the target
 	// model's resolved reasoning mechanism, shown above the settings list.
 	capabilityHint string
@@ -117,7 +119,7 @@ func New(ctx context.Context, deps Deps) Model {
 		th:       theme.Default(),
 		input:    ti,
 		screen:   screenList,
-		scopeSel: scopedialog.NewScopeSelectorFor(config.ScopeGlobal, deps.ProjectAvailable()),
+		scopeSel: scopedialog.NewChatScopeSelectorFor(deps.ProjectAvailable()),
 	}
 	m.entries = deps.ListAllActiveModels()
 	if len(m.entries) == 0 {
@@ -418,7 +420,8 @@ func (m Model) clearCurrentSetting() (Model, tea.Cmd) {
 }
 
 // reloadValues re-reads the target model's values for the selected scope, plus
-// the global values a project view inherits. No-op before a model is chosen.
+// the lower-tier values a Chat or Project view inherits. No-op before a model
+// is chosen.
 func (m *Model) reloadValues() {
 	if m.targetProvider == "" {
 		return
@@ -426,8 +429,41 @@ func (m *Model) reloadValues() {
 	scope := m.scopeSel.EffectiveScope()
 	m.settingValues = m.deps.GetModelSettings(m.targetProvider, m.targetModel, scope)
 	m.inheritedValues = nil
-	if scope == config.ScopeProject {
-		m.inheritedValues = m.deps.GetModelSettings(m.targetProvider, m.targetModel, config.ScopeGlobal)
+	m.inheritedSources = nil
+	switch scope {
+	case config.ScopeChat:
+		inherited := make(map[string]string)
+		sources := make(map[string]string)
+		for k, v := range m.deps.GetModelSettings(m.targetProvider, m.targetModel, config.ScopeGlobal) {
+			if v != "" {
+				inherited[k] = v
+				sources[k] = "global"
+			}
+		}
+		if m.deps.ProjectAvailable() {
+			for k, v := range m.deps.GetModelSettings(m.targetProvider, m.targetModel, config.ScopeProject) {
+				if v != "" {
+					inherited[k] = v
+					sources[k] = "project"
+				}
+			}
+		}
+		if len(inherited) > 0 {
+			m.inheritedValues = inherited
+			m.inheritedSources = sources
+		}
+	case config.ScopeProject:
+		globalVals := m.deps.GetModelSettings(m.targetProvider, m.targetModel, config.ScopeGlobal)
+		if len(globalVals) > 0 {
+			sources := make(map[string]string, len(globalVals))
+			for k, v := range globalVals {
+				if v != "" {
+					sources[k] = "global"
+				}
+			}
+			m.inheritedValues = globalVals
+			m.inheritedSources = sources
+		}
 	}
 }
 

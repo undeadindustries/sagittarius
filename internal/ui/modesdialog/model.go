@@ -7,7 +7,6 @@ import (
 	"github.com/charmbracelet/bubbles/spinner"
 	tea "github.com/charmbracelet/bubbletea"
 
-	"github.com/undeadindustries/sagittarius/internal/config"
 	"github.com/undeadindustries/sagittarius/internal/ui/scopedialog"
 	"github.com/undeadindustries/sagittarius/internal/ui/theme"
 )
@@ -87,7 +86,7 @@ func NewWithOptions(ctx context.Context, deps Deps, opts Options) Model {
 		title:    title,
 		itemNoun: noun,
 		screen:   screenModes,
-		scopeSel: scopedialog.NewScopeSelectorFor(config.ScopeProject, deps.ProjectAvailable()),
+		scopeSel: scopedialog.NewChatScopeSelectorFor(deps.ProjectAvailable()),
 		spin:     newDialogSpinner(),
 	}
 	m.modes = deps.ListModes()

@@ -1,6 +1,7 @@
 package session
 
 import (
+	"github.com/undeadindustries/sagittarius/internal/config"
 	"github.com/undeadindustries/sagittarius/internal/goal"
 	"github.com/undeadindustries/sagittarius/internal/grill"
 	"github.com/undeadindustries/sagittarius/internal/provider"
@@ -180,6 +181,11 @@ type MetadataRecord struct {
 	// Yolo follows the ReadOnly pointer pattern: nil = no change on $set,
 	// non-nil = explicitly toggled on or off for this chat.
 	Yolo *bool `json:"yolo,omitempty"`
+	// ChatSettings holds per-chat model, reasoning/tuning, Orchestrator, mode,
+	// and subagent overrides layered above Project > Global settings. On $set
+	// lines, nil means "unchanged" while a non-nil empty &config.Settings{}
+	// clears all per-chat overrides back to Project > Global inheritance.
+	ChatSettings *config.Settings `json:"chatSettings,omitempty"`
 	// Scratchpad follows the same pointer pattern: nil = this $set line did not
 	// touch the scratchpad, non-nil pointer to "" = the model or user cleared
 	// it. A plain string cannot distinguish those, so a clear would be lost on
@@ -266,6 +272,9 @@ type ConversationRecord struct {
 	ReadOnly *bool
 	// Yolo holds the per-chat YOLO approval mode toggle, or nil when never set.
 	Yolo *bool
+	// ChatSettings holds sanitized per-chat model & Orchestrator overrides,
+	// or nil when this chat inherits Project > Global defaults.
+	ChatSettings *config.Settings
 	// Scratchpad holds the model's working-memory note (see internal/agent's
 	// Runner.Scratchpad), or "" when none was ever set. As with Constraints the
 	// pointer indirection exists only for the $set merge, not for consumers.

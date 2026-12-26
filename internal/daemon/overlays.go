@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"time"
 
@@ -162,6 +163,7 @@ func (ms *managedSession) statusSnapshot() protocol.StatusSnapshot {
 	if cs.GoalActive {
 		snap.GoalStatus = cs.GoalStatusText
 		snap.GoalSpecPath = cs.GoalSpecPath
+		snap.GoalReason = cs.GoalReason
 	}
 	if cs.GrillActive {
 		snap.GrillStatus = cs.GrillStatusText
@@ -281,6 +283,29 @@ func resolveEffectiveScope(raw string, projectAvailable bool) (config.SettingSco
 	}
 	if scope == config.ScopeProject && !projectAvailable {
 		return config.ScopeGlobal, &jsonrpc.RPCError{
+			Code:    protocol.ErrCodeWorkspaceReq,
+			Message: config.ErrNoProjectScope.Error(),
+		}
+	}
+	return scope, nil
+}
+
+// resolveChatAwareScope parses "chat" | "project" | "global" for model and
+// Orchestrator endpoints, defaulting empty scope to ScopeChat.
+func resolveChatAwareScope(raw string, projectAvailable bool) (config.SettingScope, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return config.ScopeChat, nil
+	}
+	scope, ok := config.ParseSettingScope(trimmed)
+	if !ok {
+		return config.ScopeChat, &jsonrpc.RPCError{
+			Code:    jsonrpc.ErrInvalidParams,
+			Message: fmt.Sprintf("unknown scope %q (want chat, project, or global)", raw),
+		}
+	}
+	if scope == config.ScopeProject && !projectAvailable {
+		return config.ScopeChat, &jsonrpc.RPCError{
 			Code:    protocol.ErrCodeWorkspaceReq,
 			Message: config.ErrNoProjectScope.Error(),
 		}

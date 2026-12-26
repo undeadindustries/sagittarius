@@ -200,6 +200,8 @@ func (r *Runner) restoreStandingState(rec *session.ConversationRecord) {
 	r.activeGrill = activeGrill
 	r.grillMu.Unlock()
 
+	_ = r.SetChatSettings(rec.ChatSettings, false)
+
 	r.constraintsMu.Lock()
 	r.constraints = append([]string(nil), rec.Constraints...)
 	r.constraintsMu.Unlock()

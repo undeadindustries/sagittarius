@@ -6,6 +6,12 @@
         "capabilityHint": {
           "type": "string"
         },
+        "chatSettings": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
         "defaultEffort": {
           "type": "string"
         },
@@ -23,6 +29,9 @@
         },
         "model": {
           "type": "string"
+        },
+        "pending": {
+          "type": "boolean"
         },
         "projectSettings": {
           "additionalProperties": {
@@ -3867,6 +3876,12 @@
     "ModeRouteItem": {
       "additionalProperties": false,
       "properties": {
+        "chatModel": {
+          "type": "string"
+        },
+        "chatProvider": {
+          "type": "string"
+        },
         "globalModel": {
           "type": "string"
         },
@@ -3875,6 +3890,9 @@
         },
         "model": {
           "type": "string"
+        },
+        "pending": {
+          "type": "boolean"
         },
         "projectModel": {
           "type": "string"
@@ -3922,6 +3940,9 @@
           "type": "boolean"
         },
         "orchestratorEnabled": {
+          "type": "boolean"
+        },
+        "orchestratorPending": {
           "type": "boolean"
         },
         "orchestratorSummary": {
@@ -4021,10 +4042,28 @@
           },
           "type": "array"
         },
+        "chatOrchestrator": {
+          "type": "boolean"
+        },
+        "codingChatOwned": {
+          "type": "boolean"
+        },
         "codingEnabled": {
           "type": "boolean"
         },
+        "codingGlobalEnabled": {
+          "type": "boolean"
+        },
+        "codingPending": {
+          "type": "boolean"
+        },
+        "codingProjectEnabled": {
+          "type": "boolean"
+        },
         "codingProjectOwned": {
+          "type": "boolean"
+        },
+        "globalOrchestrator": {
           "type": "boolean"
         },
         "modes": {
@@ -4039,19 +4078,49 @@
         "orchestratorEnabled": {
           "type": "boolean"
         },
+        "orchestratorPending": {
+          "type": "boolean"
+        },
         "orchestratorSummary": {
           "type": "string"
         },
         "projectAvailable": {
           "type": "boolean"
         },
+        "projectOrchestrator": {
+          "type": "boolean"
+        },
+        "researchChatOwned": {
+          "type": "boolean"
+        },
         "researchEnabled": {
+          "type": "boolean"
+        },
+        "researchGlobalEnabled": {
+          "type": "boolean"
+        },
+        "researchPending": {
+          "type": "boolean"
+        },
+        "researchProjectEnabled": {
           "type": "boolean"
         },
         "researchProjectOwned": {
           "type": "boolean"
         },
+        "reviewerChatOwned": {
+          "type": "boolean"
+        },
         "reviewerEnabled": {
+          "type": "boolean"
+        },
+        "reviewerGlobalEnabled": {
+          "type": "boolean"
+        },
+        "reviewerPending": {
+          "type": "boolean"
+        },
+        "reviewerProjectEnabled": {
           "type": "boolean"
         },
         "reviewerProjectOwned": {
@@ -4070,10 +4139,16 @@
       "required": [
         "activeModels",
         "codingEnabled",
+        "codingGlobalEnabled",
+        "codingProjectEnabled",
         "modes",
         "projectAvailable",
         "researchEnabled",
+        "researchGlobalEnabled",
+        "researchProjectEnabled",
         "reviewerEnabled",
+        "reviewerGlobalEnabled",
+        "reviewerProjectEnabled",
         "subagents"
       ],
       "type": "object"
@@ -4082,6 +4157,9 @@
       "additionalProperties": false,
       "properties": {
         "clear": {
+          "type": "boolean"
+        },
+        "enabled": {
           "type": "boolean"
         },
         "model": {
@@ -6649,6 +6727,9 @@
           "type": "string"
         },
         "detail": {
+          "type": "string"
+        },
+        "goalReason": {
           "type": "string"
         },
         "goalSpecPath": {

@@ -223,6 +223,7 @@ func newManagedSession(p sessionParams) *managedSession {
 		if snap := p.eng.Runner.Snapshots(); snap != nil {
 			snap.OnChange(ms.scheduleChangesUpdated)
 		}
+		p.eng.Runner.SetGoalTurnBoundaryHook(ms.flushPendingAtGoalBoundary)
 	}
 	ms.warmupDone = make(chan struct{})
 	if p.eng == nil || p.eng.Warmup == nil {

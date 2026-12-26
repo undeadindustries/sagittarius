@@ -349,6 +349,7 @@ type StatusSnapshot struct {
 	WarmingUp              bool                    `json:"warmingUp,omitempty"`
 	GoalStatus             string                  `json:"goalStatus,omitempty"`
 	GoalSpecPath           string                  `json:"goalSpecPath,omitempty"`
+	GoalReason             string                  `json:"goalReason,omitempty"`
 	GrillStatus            string                  `json:"grillStatus,omitempty"`
 	TitleNotice            string                  `json:"titleNotice,omitempty"`
 	HostID                 string                  `json:"hostId,omitempty"`

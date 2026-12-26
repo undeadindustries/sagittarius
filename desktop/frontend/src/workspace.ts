@@ -150,6 +150,8 @@ import {
   defaultPopoverScopeForWorkspace,
   filterActiveModels,
   goalBadgeChoices,
+  goalBadgeModalBody,
+  goalBadgeTooltip,
   grillBadgeChoices,
   hostCollapseKey,
   isCanonicalMode,
@@ -190,6 +192,8 @@ export {
   defaultPopoverScopeForWorkspace,
   filterActiveModels,
   goalBadgeChoices,
+  goalBadgeModalBody,
+  goalBadgeTooltip,
   grillBadgeChoices,
   isCanonicalMode,
   isEffectivePopoverModel,
@@ -433,6 +437,8 @@ export class WorkspaceController {
   private repositionPopoverSubmenu: (() => void) | null = null;
   private popoverScope: "global" | "project" = "project";
   private popoverScopePinnedForWs = "";
+  private modelPopoverScope: "chat" | "project" | "global" = "chat";
+  private modelPopoverScopeSessionId = "";
   private modelPopoverFilter = "";
   private popoverModelsData: ModelsListResult | null = null;
   private popoverPromptsData: PromptsListResult | null = null;
@@ -9517,6 +9523,7 @@ export class WorkspaceController {
           cur.handle.status.readOnly ? 1 : 0,
           cur.handle.status.warmingUp ? 1 : 0,
           cur.handle.status.goalStatus ?? "",
+          cur.handle.status.goalReason ?? "",
           cur.handle.status.grillStatus ?? "",
           cur.handle.status.runningBgProcs ?? 0,
           memFiles,
@@ -9596,6 +9603,7 @@ export class WorkspaceController {
         }
         if (cur.handle.status.goalStatus) {
           const goalText = cur.handle.status.goalStatus;
+          const goalReason = cur.handle.status.goalReason;
           postureBadges.push(
             btn(
               goalText,
@@ -9604,7 +9612,7 @@ export class WorkspaceController {
                 const active = this.getActiveSession();
                 if (active) void this.openGoalBadgeActions(active, goalText);
               },
-              { title: "Manage active goal (/goal)" },
+              { title: goalBadgeTooltip(goalReason) },
             ),
           );
         }
@@ -9846,11 +9854,10 @@ export class WorkspaceController {
   private async openGoalBadgeActions(cur: SessionViewState, goalText: string): Promise<void> {
     const busy = Boolean(cur.activeTurnId);
     const specPath = cur.handle.status.goalSpecPath;
+    const goalReason = cur.handle.status.goalReason;
     const chosen = await chooseAction({
       title: "Autonomous Goal",
-      body: busy
-        ? `${goalText}\n\nActive turn running — Pause or Stop first before marking done or clearing.`
-        : goalText,
+      body: goalBadgeModalBody(goalText, busy, goalReason),
       choices: goalBadgeChoices(goalText, busy, specPath),
     });
     if (!chosen) return;
@@ -9992,6 +9999,10 @@ export class WorkspaceController {
     this.modelPopoverFilter = "";
     const sid = cur.handle.sessionId;
     if (kind === "model") {
+      if (this.modelPopoverScopeSessionId !== sid) {
+        this.modelPopoverScope = "chat";
+        this.modelPopoverScopeSessionId = sid;
+      }
       this.popoverModelsData = null;
       this.modelTriggerBtn.setAttribute("aria-expanded", "true");
       const loading = this.buildModelPopoverMenu(sid);
@@ -10039,6 +10050,61 @@ export class WorkspaceController {
 
   private effectivePopoverScope(projectAvailable: boolean): "global" | "project" {
     return projectAvailable ? this.popoverScope : "global";
+  }
+
+  private effectiveModelPopoverScope(projectAvailable: boolean): "chat" | "project" | "global" {
+    if (!projectAvailable && this.modelPopoverScope === "project") {
+      return "chat";
+    }
+    return this.modelPopoverScope;
+  }
+
+  private buildModelPopoverScopeToggle(
+    projectAvailable: boolean,
+    onChange?: (next: "chat" | "project" | "global") => void,
+  ): HTMLElement {
+    const wrap = el("div", {
+      className: "sag-popover-scope-pills",
+      attrs: { role: "group", "aria-label": "Model setting scope" },
+    });
+    const current = this.effectiveModelPopoverScope(projectAvailable);
+    const makeBtn = (scope: "chat" | "project" | "global", label: string): HTMLButtonElement => {
+      const active = current === scope;
+      const title =
+        scope === "chat"
+          ? "Save selection for this chat only"
+          : scope === "project"
+            ? `Save selection to project settings (${this.projectDirName}/settings.json)`
+            : `Save selection to global settings (${this.globalDirDisplay}/settings.json)`;
+      return btn(
+        label,
+        "sag-popover-scope-pill",
+        (ev) => {
+          ev.stopPropagation();
+          if (this.modelPopoverScope === scope) return;
+          this.modelPopoverScope = scope;
+          for (const child of wrap.querySelectorAll<HTMLButtonElement>(".sag-popover-scope-pill")) {
+            child.setAttribute(
+              "aria-pressed",
+              child.dataset["scope"] === scope ? "true" : "false",
+            );
+          }
+          onChange?.(scope);
+        },
+        {
+          "aria-pressed": active ? "true" : "false",
+          "data-scope": scope,
+          title,
+        },
+      );
+    };
+    const buttons: HTMLButtonElement[] = [makeBtn("chat", "Chat")];
+    if (projectAvailable) {
+      buttons.push(makeBtn("project", "Project"));
+    }
+    buttons.push(makeBtn("global", "Global"));
+    wrap.append(...buttons);
+    return wrap;
   }
 
   private buildPopoverScopeToggle(onChange?: (next: "global" | "project") => void): HTMLElement {
@@ -10170,11 +10236,13 @@ export class WorkspaceController {
       const sel = resolveEffectiveModelPopoverSelection(data, liveSession.handle.status);
       const isSelectedModel =
         item.providerId === sel.providerId && item.model === sel.model;
-      const scope = this.effectivePopoverScope(data.projectAvailable);
+      const scope = this.effectiveModelPopoverScope(data.projectAvailable);
       const pinned =
-        scope === "project"
-          ? configuredModelEffort(item)
-          : (item.globalSettings?.["reasoningEffort"] ?? "").trim();
+        scope === "chat"
+          ? (item.chatSettings?.["reasoningEffort"] ?? "").trim() || configuredModelEffort(item)
+          : scope === "project"
+            ? configuredModelEffort(item)
+            : (item.globalSettings?.["reasoningEffort"] ?? "").trim();
       const activeEffort =
         isSelectedModel && sel.hasPendingEffort
           ? sel.effort
@@ -10474,16 +10542,14 @@ export class WorkspaceController {
       }
     });
 
-    const headerChildren: HTMLElement[] = [searchInput];
-    if (data.projectAvailable) {
-      headerChildren.push(
-        this.buildPopoverScopeToggle(() => {
-          if (openSubmenuTarget) {
-            showEffortSubmenu(openSubmenuTarget.item, openSubmenuTarget.key, openSubmenuTarget.row);
-          }
-        }),
-      );
-    }
+    const headerChildren: HTMLElement[] = [
+      searchInput,
+      this.buildModelPopoverScopeToggle(data.projectAvailable, () => {
+        if (openSubmenuTarget) {
+          showEffortSubmenu(openSubmenuTarget.item, openSubmenuTarget.key, openSubmenuTarget.row);
+        }
+      }),
+    ];
     const headerRow = el("div", { className: "sag-popover-header" }, headerChildren);
     headerRow.addEventListener("mouseenter", () => {
       hideSubmenu();
@@ -10656,7 +10722,7 @@ export class WorkspaceController {
     data: ModelsListResult,
     enabled: boolean,
   ): Promise<void> {
-    const scope = this.effectivePopoverScope(data.projectAvailable);
+    const scope = this.effectiveModelPopoverScope(data.projectAvailable);
     this.closePopover();
     if (!this.sessions.has(sessionId)) return;
     this.popoverScopePinnedForWs = this.currentWorkspaceKey() || "__pinned__";
@@ -10692,7 +10758,7 @@ export class WorkspaceController {
     data: ModelsListResult,
     item: ActiveModelItem,
   ): Promise<void> {
-    const scope = this.effectivePopoverScope(data.projectAvailable);
+    const scope = this.effectiveModelPopoverScope(data.projectAvailable);
     this.closePopover();
     if (item.switchWarning) {
       const ok = await confirmAction({
@@ -10740,7 +10806,7 @@ export class WorkspaceController {
       return;
     }
     const isCurrent = isEffectivePopoverModel(data, curSession.handle.status, item);
-    const scope = this.effectivePopoverScope(data.projectAvailable);
+    const scope = this.effectiveModelPopoverScope(data.projectAvailable);
     this.closePopover();
     if (!isCurrent && item.switchWarning) {
       const ok = await confirmAction({

@@ -14,9 +14,9 @@ import {
   renderPromptsAndMemoryTab,
 } from "./dialogs_prompts_hooks.ts";
 import {
+  renderChatScopeBar,
   renderOnboardingBody,
   renderProvidersBody,
-  renderScopeBar,
 } from "./dialogs_providers.ts";
 import { renderGeneralSettingsTab } from "./dialogs_settings_general.ts";
 import {
@@ -734,13 +734,13 @@ export class DialogController {
     const data = await rpc.modelsList(sessionId);
     if (seq !== this.openSeq || !pane.isConnected) return;
     clearNode(pane);
-    let scope: "global" | "project" = data.projectAvailable ? "project" : "global";
+    let scope: "chat" | "project" | "global" = "chat";
 
     const scopeContainer = el("div");
     const refreshScope = (): void => {
       clearNode(scopeContainer);
       scopeContainer.appendChild(
-        renderScopeBar(scope, data.projectAvailable, (next) => {
+        renderChatScopeBar(scope, data.projectAvailable, (next) => {
           scope = next;
           refreshScope();
         }),

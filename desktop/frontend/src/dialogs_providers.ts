@@ -406,6 +406,51 @@ export function renderScopeBar(
   );
 }
 
+export function renderChatScopeBar(
+  scope: "chat" | "project" | "global",
+  projectAvailable: boolean,
+  onChange: (next: "chat" | "project" | "global") => void,
+): HTMLElement {
+  const buttons: HTMLButtonElement[] = [
+    btn(
+      "This chat",
+      scope === "chat" ? "btn btn-primary" : "btn btn-outline-secondary",
+      () => onChange("chat"),
+    ),
+  ];
+  if (projectAvailable) {
+    buttons.push(
+      btn(
+        "Project",
+        scope === "project" ? "btn btn-primary" : "btn btn-outline-secondary",
+        () => onChange("project"),
+      ),
+    );
+  }
+  buttons.push(
+    btn(
+      "Global",
+      scope === "global" ? "btn btn-primary" : "btn btn-outline-secondary",
+      () => onChange("global"),
+    ),
+  );
+  return el(
+    "div",
+    {
+      className:
+        "d-flex align-items-center justify-content-between bg-dark border border-secondary rounded px-3 py-2 mb-3",
+    },
+    [
+      el("span", { className: "small text-secondary", text: "Target settings scope:" }),
+      el(
+        "div",
+        { className: "btn-group btn-group-sm", attrs: { role: "group", "aria-label": "Settings scope" } },
+        buttons,
+      ),
+    ],
+  );
+}
+
 export async function renderOnboardingBody(
   body: HTMLElement,
   sessionId: string,

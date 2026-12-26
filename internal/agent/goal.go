@@ -44,6 +44,29 @@ func emitGoalStream(ctx context.Context, out chan<- ui.StreamEvent, ev ui.Stream
 	}
 }
 
+// SetGoalTurnBoundaryHook registers an optional callback invoked between
+// autonomous /goal turns (right before goal evaluation and before continuing
+// to the next worker turn) when no provider stream or tool call is running.
+// Daemon sessions use this to flush staged next-turn settings so mid-goal
+// Orchestrator, subagent, evaluator, or model edits take effect immediately.
+func (r *Runner) SetGoalTurnBoundaryHook(fn func(context.Context)) {
+	r.goalMu.Lock()
+	r.goalTurnBoundaryHook = fn
+	r.goalMu.Unlock()
+}
+
+func (r *Runner) invokeGoalTurnBoundaryHook(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
+	r.goalMu.RLock()
+	fn := r.goalTurnBoundaryHook
+	r.goalMu.RUnlock()
+	if fn != nil {
+		fn(ctx)
+	}
+}
+
 // evaluateGoalTurn evaluates the active goal, if any, and returns true if the
 // loop should continue to the next iteration. It emits appropriate stream events.
 func (r *Runner) evaluateGoalTurn(ctx context.Context, out chan<- ui.StreamEvent, lastAssistantText string, wroteInTurn bool) bool {
@@ -54,6 +77,11 @@ func (r *Runner) evaluateGoalTurn(ctx context.Context, out chan<- ui.StreamEvent
 	if !active {
 		return false
 	}
+
+	// Flush any staged mid-turn settings (e.g. Utility/evaluator model or
+	// Orchestrator toggle) before resolving evaluator settings and running
+	// the evaluator child.
+	r.invokeGoalTurnBoundaryHook(ctx)
 
 	r.goalMu.Lock()
 	if r.activeGoal == nil || r.activeGoal.Status != goal.StatusActive {
@@ -82,6 +110,11 @@ func (r *Runner) evaluateGoalTurn(ctx context.Context, out chan<- ui.StreamEvent
 	if !r.hasDedicatedEvaluator() {
 		r.evaluatorSelfJudgeWarned.Do(func() {
 			emitGoalStream(ctx, out, ui.StreamEvent{Type: ui.StreamInfo, Text: "Evaluator: " + r.GoalEvaluatorLabel()})
+		})
+	}
+	if r.evaluatorUsesEnterpriseWire() {
+		r.evaluatorEnterpriseWarned.Do(func() {
+			emitGoalStream(ctx, out, ui.StreamEvent{Type: ui.StreamInfo, Text: enterpriseEvaluatorWarningText})
 		})
 	}
 
@@ -141,6 +174,9 @@ func (r *Runner) evaluateGoalTurn(ctx context.Context, out chan<- ui.StreamEvent
 	specDrifted := r.checkGoalSpecDrift(updated)
 	contPrompt := buildGoalContinuationPrompt(updated, dec.Reason, specDrifted)
 	r.appendUserMessage(contPrompt, false)
+	// Flush any settings staged while the evaluator was running so the next
+	// autonomous worker turn picks them up immediately.
+	r.invokeGoalTurnBoundaryHook(ctx)
 	return true
 }
 

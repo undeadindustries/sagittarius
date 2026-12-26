@@ -61,6 +61,7 @@ func (r *Runner) Stats() ui.SessionStats {
 // when session recording is disabled.
 func (r *Runner) RotateSession() {
 	r.resetSessionScopedRuntime()
+	_ = r.SetChatSettings(nil, false)
 	if r.sessionRecorder != nil {
 		r.sessionRecorder.Rotate()
 		r.followRecorderLiveness()

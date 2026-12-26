@@ -1190,6 +1190,7 @@ func (a *AttachedApp) ComposerStatus() ui.ComposerStatus {
 		GoalActive:            st.GoalStatus != "",
 		GoalStatusText:        st.GoalStatus,
 		GoalSpecPath:          st.GoalSpecPath,
+		GoalReason:            st.GoalReason,
 		GrillActive:           st.GrillStatus != "",
 		GrillStatusText:       st.GrillStatus,
 		TitleAnnouncementText: st.TitleNotice,

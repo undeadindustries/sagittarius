@@ -120,7 +120,11 @@ func (a *App) saveModelReasoningEffort(providerID, model, level string) error {
 		return provider.SetModelReasoningEffort(s, providerID, model, level)
 	}
 
-	if a.docs != nil || a.deps.Loader != nil {
+	if a.runner != nil {
+		if err := a.persistScope(config.ScopeChat, mutate); err != nil {
+			return err
+		}
+	} else if a.docs != nil || a.deps.Loader != nil {
 		if err := a.persistGlobal(mutate); err != nil {
 			return err
 		}

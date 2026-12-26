@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/undeadindustries/sagittarius/internal/config"
 	"github.com/undeadindustries/sagittarius/internal/provider"
 	"github.com/undeadindustries/sagittarius/internal/session"
 	"github.com/undeadindustries/sagittarius/internal/trajectory"
@@ -218,7 +219,6 @@ func (h *appHooks) currentSessionID() string {
 // ref is a 1-based index from /chat list or a full session id. It returns a
 // confirmation and the target's history for the scrollback repaint.
 func (h *appHooks) ResumeSession(ctx context.Context, ref string) (string, []provider.Message, error) {
-	_ = ctx
 	if h.app == nil || h.app.runner == nil {
 		return "", nil, fmt.Errorf("runner not available")
 	}
@@ -233,6 +233,12 @@ func (h *appHooks) ResumeSession(ctx context.Context, ref string) (string, []pro
 	}
 	if err := h.app.runner.SwitchSession(res); err != nil {
 		return "", nil, err
+	}
+	if merged := h.app.mergedSettings(); merged != nil {
+		h.app.setProvidersState(config.NormalizeProviderID(merged.ActiveProvider()), "")
+	}
+	if _, _, rebuildErr := h.RebuildRunner(ctx); rebuildErr != nil {
+		slog.Warn("resume session: rebuild runner after chat settings restore failed", "err", rebuildErr)
 	}
 	history := h.app.runner.History()
 	title := strings.TrimSpace(res.Record.Summary)
@@ -253,6 +259,12 @@ func (h *appHooks) ClearHistory() error {
 	}
 	h.app.runner.ClearHistory()
 	h.app.runner.RotateSession()
+	if merged := h.app.mergedSettings(); merged != nil {
+		h.app.setProvidersState(config.NormalizeProviderID(merged.ActiveProvider()), "")
+	}
+	if _, _, rebuildErr := h.RebuildRunner(context.Background()); rebuildErr != nil {
+		slog.Warn("clear history: rebuild runner after clearing chat settings failed", "err", rebuildErr)
+	}
 	return nil
 }
 

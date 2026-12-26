@@ -1990,6 +1990,7 @@ type openManagedParams struct {
 	branchedDuringTurn    bool
 	initialHistory        []provider.Message
 	initialSummary        string
+	initialChatSettings   *config.Settings
 	autoDenyConfirmations bool
 }
 
@@ -2114,6 +2115,7 @@ func (s *Server) openManagedSession(ctx context.Context, p openManagedParams) (*
 		BranchedDuringTurn:    p.branchedDuringTurn,
 		InitialHistory:        p.initialHistory,
 		InitialSummary:        p.initialSummary,
+		InitialChatSettings:   p.initialChatSettings,
 		AutoDenyConfirmations: p.autoDenyConfirmations,
 		ApprovalMode:          approvalMode,
 		ModeOverride:          modeOverride,

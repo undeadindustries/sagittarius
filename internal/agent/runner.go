@@ -113,6 +113,9 @@ type RunnerConfig struct {
 	InitialScratchpad string
 	// InitialReadOnly seeds the standing session read-only posture.
 	InitialReadOnly *bool
+	// InitialChatSettings seeds per-chat model, reasoning/tuning, Orchestrator,
+	// mode, and subagent overrides restored from a resumed or forked session.
+	InitialChatSettings *config.Settings
 	// ExtraTools are registered into the runner's registry alongside the
 	// built-ins — used by newSubagent to give a child the shared runtime's
 	// MCP tools and activate_skill. Nil for the main agent (its catalog
@@ -375,8 +378,12 @@ type Runner struct {
 	shellStdinsMu sync.Mutex
 	shellStdins   map[string]*tools.PTYStdin
 
-	goalMu     sync.RWMutex
-	activeGoal *goal.Goal
+	goalMu               sync.RWMutex
+	activeGoal           *goal.Goal
+	goalTurnBoundaryHook func(context.Context)
+
+	chatSettingsMu sync.RWMutex
+	chatSettings   *config.Settings
 
 	grillMu     sync.RWMutex
 	activeGrill *grill.Session
@@ -414,11 +421,12 @@ type Runner struct {
 	// hook logs once per session instead of once per event.
 	hookSkipWarned sync.Map
 
-	systemPromptOverride     string
-	reasoningEffortOverride  string
-	maxToolRoundsOverride    *int
-	roundCapWrapUpPrompt     string
-	evaluatorSelfJudgeWarned sync.Once
+	systemPromptOverride      string
+	reasoningEffortOverride   string
+	maxToolRoundsOverride     *int
+	roundCapWrapUpPrompt      string
+	evaluatorSelfJudgeWarned  sync.Once
+	evaluatorEnterpriseWarned sync.Once
 
 	// sidebarMu guards pendingSidebar and sidebarCancel. It is never held
 	// across the child's network call, and it is not historyMu: injecting a
@@ -723,6 +731,9 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 	}
 	if cfg.InitialReadOnly != nil {
 		runner.readOnlyPosture = *cfg.InitialReadOnly
+	}
+	if cfg.InitialChatSettings != nil {
+		runner.chatSettings = config.SanitizeChatSettings(cfg.InitialChatSettings)
 	}
 
 	if !cfg.OmitSessionTools {
@@ -1223,47 +1234,57 @@ func (r *Runner) generator() (provider.ContentGenerator, error) {
 }
 
 // auxGenerator resolves the provider/model for auxiliary, off-band model calls
-// (goal evaluation and session titling). When sagittarius.goal.evaluatorProvider
-// or evaluatorModel is configured, it builds a fresh generator for that pair via
+// (goal evaluation and session titling).
+func (r *Runner) auxGenerator(ctx context.Context) (provider.ContentGenerator, error) {
+	gen, _, err := r.auxGeneratorAndSettings(ctx)
+	return gen, err
+}
+
+// auxGeneratorAndSettings resolves the provider generator and its matching
+// settings snapshot for auxiliary, off-band model calls (goal evaluation and
+// session titling). When sagittarius.goal.evaluatorProvider or evaluatorModel
+// is configured, it builds a fresh generator for that pair via
 // provider.NewContentGenerator against a settings clone with the pair forced
 // active — deliberately bypassing the shared GeneratorCache, since the AD-058
 // OpenAI-Responses lastResponseID chaining state lives on the generator instance
-// and an aux call must never corrupt the main conversation's chaining. When
-// neither is configured it falls back to the active generator, preserving the
-// pre-existing behavior.
-func (r *Runner) auxGenerator(ctx context.Context) (provider.ContentGenerator, error) {
+// and an aux call must never corrupt the main conversation's chaining. Returning
+// the target-pinned settings clone ensures child runners (such as the Goal
+// Evaluator) record accurate provider telemetry and resolve wire format, context
+// limits, and tool capabilities against the provider gen actually talks to.
+func (r *Runner) auxGeneratorAndSettings(ctx context.Context) (provider.ContentGenerator, *config.Settings, error) {
 	settings := r.settingsSnapshot()
 	evalProvider, evalModel := auxEvaluatorTarget(settings)
 	if evalProvider == "" && evalModel == "" {
 		if settings == nil || settings.ActiveProvider() == "" {
-			return r.generator()
+			gen, err := r.generator()
+			return gen, settings, err
 		}
 		clone, err := settingsForTarget(settings, settings.ActiveProvider(), r.Model())
 		if err != nil {
-			return nil, fmt.Errorf("aux generator: %w", err)
+			return nil, nil, fmt.Errorf("aux generator: %w", err)
 		}
 		gen, err := provider.NewContentGenerator(ctx, clone)
 		if err == nil {
-			return gen, nil
+			return gen, clone, nil
 		}
 		if mainGen, gErr := r.generator(); gErr == nil {
 			if _, chainable := mainGen.(interface{ ResetResponseChain() }); !chainable {
-				return mainGen, nil
+				return mainGen, settings, nil
 			}
 		}
-		return nil, fmt.Errorf("aux generator: %w", err)
+		return nil, nil, fmt.Errorf("aux generator: %w", err)
 	}
 
 	clone, err := settingsForTarget(settings, evalProvider, evalModel)
 	if err != nil {
-		return nil, fmt.Errorf("aux generator: %w", err)
+		return nil, nil, fmt.Errorf("aux generator: %w", err)
 	}
 
 	gen, err := provider.NewContentGenerator(ctx, clone)
 	if err != nil {
-		return nil, fmt.Errorf("aux generator: %w", err)
+		return nil, nil, fmt.Errorf("aux generator: %w", err)
 	}
-	return gen, nil
+	return gen, clone, nil
 }
 
 func (r *Runner) auxModel() string {
@@ -1441,6 +1462,36 @@ func (r *Runner) settingsSnapshot() *config.Settings {
 	r.settingsMu.RLock()
 	defer r.settingsMu.RUnlock()
 	return r.settings
+}
+
+// ChatSettings returns a sanitized deep copy of this session's per-chat model
+// and Orchestrator settings overrides, or nil when none are set.
+func (r *Runner) ChatSettings() *config.Settings {
+	if r == nil {
+		return nil
+	}
+	r.chatSettingsMu.RLock()
+	cs := r.chatSettings
+	r.chatSettingsMu.RUnlock()
+	return config.SanitizeChatSettings(cs)
+}
+
+// SetChatSettings replaces this session's per-chat model and Orchestrator
+// overrides. When persist is true and a session recorder is attached, it
+// appends a $set.chatSettings record so the overrides survive restarts and
+// resumes (writing an explicit empty object when cleared).
+func (r *Runner) SetChatSettings(cs *config.Settings, persist bool) error {
+	if r == nil {
+		return nil
+	}
+	sanitized := config.SanitizeChatSettings(cs)
+	r.chatSettingsMu.Lock()
+	r.chatSettings = sanitized
+	r.chatSettingsMu.Unlock()
+	if persist && r.sessionRecorder != nil {
+		return r.sessionRecorder.SetChatSettings(sanitized)
+	}
+	return nil
 }
 
 // providerDisplayName resolves a human-readable label for providerID (built-in

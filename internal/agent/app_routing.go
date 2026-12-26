@@ -148,7 +148,7 @@ func (a *App) cycleModel(ctx context.Context, step int) (<-chan ui.StreamEvent, 
 	out := make(chan ui.StreamEvent, 4)
 	go func() {
 		defer close(out)
-		resolvedModel, shadowNotice, switchErr := a.selectLiveModel(ctx, next.ProviderID, next.Model, config.ScopeGlobal, true)
+		resolvedModel, shadowNotice, switchErr := a.selectLiveModel(ctx, next.ProviderID, next.Model, config.ScopeChat, true)
 		if switchErr != nil {
 			out <- ui.StreamEvent{Type: ui.StreamError, Err: switchErr}
 			out <- ui.StreamEvent{Type: ui.StreamDone}
@@ -352,6 +352,17 @@ func (a *App) ResolveAgentExecutionTarget() (providerID, model string, fromMode 
 	if a == nil {
 		return "", "", false
 	}
+	return a.ResolveAgentExecutionTargetFor(a.mergedSettings(), a.baseProvider())
+}
+
+// ResolveAgentExecutionTargetFor resolves the agent-mode execution target
+// against an explicit merged settings snapshot and fallback base provider.
+// Callers inspecting simulated next-turn settings pass the simulated snapshot
+// so pending model and mode-route changes are reflected accurately.
+func (a *App) ResolveAgentExecutionTargetFor(merged *config.Settings, baseProvider string) (providerID, model string, fromMode bool) {
+	if a == nil {
+		return "", "", false
+	}
 	eff := a.effectiveSettings()
 	if a.runner != nil {
 		if a.runner.ModelPinned() {
@@ -366,13 +377,6 @@ func (a *App) ResolveAgentExecutionTarget() (providerID, model string, fromMode 
 		}
 	}
 
-	var merged *config.Settings
-	if a.docs != nil {
-		merged = a.docs.Merged()
-	}
-	if merged == nil {
-		merged = a.deps.Settings
-	}
 	if merged == nil {
 		merged = eff
 	}
@@ -386,7 +390,7 @@ func (a *App) ResolveAgentExecutionTarget() (providerID, model string, fromMode 
 
 	targetProvider := modeProv
 	if targetProvider == "" {
-		targetProvider = a.baseProvider()
+		targetProvider = config.NormalizeProviderID(baseProvider)
 	}
 	if targetProvider == "" && merged != nil {
 		targetProvider = config.NormalizeProviderID(merged.ActiveProvider())
@@ -459,13 +463,7 @@ func (a *App) SwitchToAgentForPlan(ctx context.Context, providerID, model string
 		return restore, nil
 	}
 
-	var merged *config.Settings
-	if a.docs != nil {
-		merged = a.docs.Merged()
-	}
-	if merged == nil {
-		merged = a.deps.Settings
-	}
+	merged := a.mergedSettings()
 	if merged == nil {
 		merged = a.effectiveSettings()
 	}
@@ -728,18 +726,34 @@ func (a *App) setSubagentOverride(slot, providerID, model string, scope config.S
 		if a.scopeDocument(scope) == nil {
 			return nil
 		}
-		return a.persistScope(scope, func(s *config.Settings) error {
+		if err := a.persistScope(scope, func(s *config.Settings) error {
 			config.ClearSubagentOverride(s, slot)
 			return nil
-		})
+		}); err != nil {
+			return err
+		}
+		if a.runner != nil {
+			if eff := a.effectiveSettings(); eff != nil {
+				a.runner.SetSettings(eff)
+			}
+		}
+		return nil
 	}
-	return a.persistScope(scope, func(s *config.Settings) error {
+	if err := a.persistScope(scope, func(s *config.Settings) error {
 		return config.SetSubagentOverride(s, slot, providerID, model)
-	})
+	}); err != nil {
+		return err
+	}
+	if a.runner != nil {
+		if eff := a.effectiveSettings(); eff != nil {
+			a.runner.SetSettings(eff)
+		}
+	}
+	return nil
 }
 
 func (a *App) resetSubagentOverrides(scope config.SettingScope) (string, error) {
-	if a.docs == nil {
+	if a.docs == nil && scope != config.ScopeChat {
 		return "", fmt.Errorf("settings not loaded")
 	}
 	if scope == config.ScopeProject && !a.docs.ProjectAvailable() {
@@ -762,6 +776,11 @@ func (a *App) resetSubagentOverrides(scope config.SettingScope) (string, error) 
 	}); err != nil {
 		return "", err
 	}
+	if a.runner != nil {
+		if eff := a.effectiveSettings(); eff != nil {
+			a.runner.SetSettings(eff)
+		}
+	}
 	return fmt.Sprintf("Subagent routing reset in %s settings (all slots use defaults).", scope), nil
 }
 
@@ -769,12 +788,7 @@ func (h *appHooks) SubagentRoutingText() string {
 	if h.app == nil {
 		return "Subagent routing unavailable."
 	}
-	var s *config.Settings
-	if h.app.docs != nil {
-		s = h.app.docs.Merged()
-	} else {
-		s = h.app.deps.Settings
-	}
+	s := h.app.mergedSettings()
 	var b strings.Builder
 	for _, slot := range config.SubagentSlots {
 		prov, model := subagentSlotValues(s, slot)
@@ -844,6 +858,14 @@ func (a *App) SetOrchestratorEnabled(ctx context.Context, enabled bool, scope co
 		}
 	}
 
+	// Clear any shadowing chat-level Orchestrator pin when the user explicitly
+	// updates Project or Global scope from this chat so the change takes effect.
+	if targetScope != config.ScopeChat {
+		_ = a.persistChat(func(s *config.Settings) error {
+			config.ClearOrchestratorEnabled(s)
+			return nil
+		})
+	}
 	if err := a.persistScope(targetScope, func(s *config.Settings) error {
 		config.SetOrchestratorEnabled(s, enabled)
 		return nil
@@ -925,10 +947,98 @@ func (a *App) pauseOrchestratorIfActive(scope config.SettingScope) error {
 			targetScope = config.ScopeProject
 		}
 	}
+	if targetScope != config.ScopeChat {
+		_ = a.persistChat(func(s *config.Settings) error {
+			config.ClearOrchestratorEnabled(s)
+			return nil
+		})
+	}
 	return a.persistScope(targetScope, func(s *config.Settings) error {
 		config.SetOrchestratorEnabled(s, false)
 		return nil
 	})
+}
+
+// ClearOrchestratorOverride removes an explicit orchestrator.enabled pin from
+// scope so this tier inherits from the lower tier (Chat -> Project -> Global).
+func (a *App) ClearOrchestratorOverride(ctx context.Context, scope config.SettingScope) (string, error) {
+	if scope == config.ScopeProject && (a.docs == nil || !a.docs.ProjectAvailable()) {
+		return "", fmt.Errorf("save project settings: %w", config.ErrNoProjectScope)
+	}
+	if err := a.persistScope(scope, func(s *config.Settings) error {
+		config.ClearOrchestratorEnabled(s)
+		return nil
+	}); err != nil {
+		return "", err
+	}
+	if a.runner != nil {
+		a.runner.SetAgentExecModelOverride("", "")
+	}
+	a.syncRuntimeProviderForMode()
+	_, resolvedModel, err := a.deps.Hooks.RebuildRunner(ctx)
+	if err != nil {
+		return "", err
+	}
+	return resolvedModel, nil
+}
+
+// SetSubagentEnabled sets or clears the enablement boolean for a subagent class
+// (research, coding, reviewer) in scope and rebuilds the runner catalog so
+// task / code_task tool registration updates immediately. Passing enabled == nil
+// clears the override in scope so it inherits from the lower tier.
+func (a *App) SetSubagentEnabled(ctx context.Context, class config.SubagentClass, enabled *bool, scope config.SettingScope) error {
+	if scope == config.ScopeProject && (a.docs == nil || !a.docs.ProjectAvailable()) {
+		return fmt.Errorf("save project settings: %w", config.ErrNoProjectScope)
+	}
+	if err := a.persistScope(scope, func(s *config.Settings) error {
+		if s.Sagittarius == nil {
+			if enabled == nil {
+				return nil
+			}
+			s.Sagittarius = &config.SagittariusSettings{}
+		}
+		if s.Sagittarius.Subagents == nil {
+			if enabled == nil {
+				return nil
+			}
+			s.Sagittarius.Subagents = &config.SagittariusSubagents{}
+		}
+		setClass := func(slot **config.SagittariusSubagentClass) {
+			if enabled == nil {
+				if *slot != nil {
+					(*slot).Enabled = nil
+					if (*slot).Provider == "" && (*slot).Model == "" {
+						*slot = nil
+					}
+				}
+				return
+			}
+			if *slot == nil {
+				*slot = &config.SagittariusSubagentClass{}
+			}
+			v := *enabled
+			(*slot).Enabled = &v
+		}
+		switch class {
+		case config.SubagentResearch:
+			setClass(&s.Sagittarius.Subagents.Research)
+		case config.SubagentCoding:
+			setClass(&s.Sagittarius.Subagents.Coding)
+		case config.SubagentReviewer:
+			setClass(&s.Sagittarius.Subagents.Reviewer)
+		default:
+			return fmt.Errorf("unknown subagent class %q", class)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if a.deps.Hooks != nil {
+		if _, _, err := a.deps.Hooks.RebuildRunner(ctx); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // selectCurrentModel validates a pick and routes through selectLiveModel.
@@ -1009,6 +1119,15 @@ func (a *App) selectLiveModel(ctx context.Context, providerID, model string, sco
 		if err := a.persistScope(scope, writeFn); err != nil {
 			return "", "", err
 		}
+	}
+
+	if scope != config.ScopeChat {
+		// Clear any shadowing chat-level active model pin on this chat so a
+		// Project or Global pick from the quick popover takes immediate effect.
+		_ = a.persistChat(func(s *config.Settings) error {
+			config.ClearChatActiveModelPin(s, providerID)
+			return nil
+		})
 	}
 
 	if pauseOrchestrator {

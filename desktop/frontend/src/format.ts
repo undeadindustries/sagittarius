@@ -197,10 +197,12 @@ export function modelEffortOptions(item: ActiveModelItem): string[] {
 }
 
 /**
- * Resolves the active effort pin configured on an ActiveModelItem (project
- * override wins over global, falling back to "").
+ * Resolves the active effort pin configured on an ActiveModelItem (chat
+ * override wins over project, which wins over global, falling back to "").
  */
 export function configuredModelEffort(item: ActiveModelItem): string {
+  const chat = (item.chatSettings?.["reasoningEffort"] ?? "").trim();
+  if (chat) return chat;
   const proj = (item.projectSettings?.["reasoningEffort"] ?? "").trim();
   if (proj) return proj;
   return (item.globalSettings?.["reasoningEffort"] ?? "").trim();

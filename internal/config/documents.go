@@ -11,12 +11,13 @@ import (
 	"sync"
 )
 
-// SettingScope identifies which settings file a change should be applied to.
+// SettingScope identifies which settings tier a change should be applied to.
 type SettingScope int
 
 const (
 	ScopeGlobal  SettingScope = iota // ~/.sagittarius/settings.json
 	ScopeProject                     // <workDir>/.sagittarius/settings.json
+	ScopeChat                        // per-session JSONL ($set.chatSettings)
 )
 
 // ErrNoProjectScope is returned by a project-scoped save when the session has
@@ -26,10 +27,14 @@ var ErrNoProjectScope = errors.New("no project settings for this directory (the 
 
 // String returns a human-readable label for the scope.
 func (s SettingScope) String() string {
-	if s == ScopeProject {
+	switch s {
+	case ScopeProject:
 		return "project"
+	case ScopeChat:
+		return "chat"
+	default:
+		return "global"
 	}
-	return "global"
 }
 
 // Documents holds both settings tiers (global + optional project) and a merged

@@ -57,7 +57,7 @@ func (e pendingEntry) slotKey() string {
 	case pendingKindMode:
 		return "mode"
 	case pendingKindModel:
-		return "model"
+		return fmt.Sprintf("model:%s", e.scope.String())
 	case pendingKindPrompt:
 		return fmt.Sprintf("prompt:%s", e.scope.String())
 	case pendingKindModelSetting:
@@ -69,12 +69,15 @@ func (e pendingEntry) slotKey() string {
 			e.scope.String(),
 		)
 	case pendingKindModeRoute:
+		if e.target == "orchestrator" {
+			return fmt.Sprintf("orchestrator:%s", e.scope.String())
+		}
 		if e.resetAll {
 			return fmt.Sprintf("modeRoute:%s:*:%s", e.target, e.scope.String())
 		}
 		return fmt.Sprintf("modeRoute:%s:%s:%s", e.target, e.slot, e.scope.String())
 	case pendingKindOrchestrator:
-		return "orchestrator"
+		return fmt.Sprintf("orchestrator:%s", e.scope.String())
 	default:
 		return ""
 	}
@@ -122,6 +125,35 @@ func (ms *managedSession) clonePending() []pendingEntry {
 		return nil
 	}
 	return slices.Clone(ms.pending)
+}
+
+// hasPending reports whether any next-turn configuration mutation is currently
+// staged. Safe for concurrent calls; acquires ms.mu.
+func (ms *managedSession) hasPending() bool {
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+	return len(ms.pending) > 0
+}
+
+// flushPendingAtGoalBoundary applies any staged next-turn settings between
+// autonomous /goal turns (before evaluation and before the next worker turn)
+// so mid-goal Orchestrator, subagent, evaluator, or model edits take effect
+// without waiting for the entire multi-turn goal to stop.
+func (ms *managedSession) flushPendingAtGoalBoundary(ctx context.Context) {
+	if ms == nil || !ms.hasPending() {
+		return
+	}
+	ms.opMu.Lock()
+	ms.mu.Lock()
+	open := !ms.closed && ms.ctx.Err() == nil
+	ms.mu.Unlock()
+	if !open {
+		ms.opMu.Unlock()
+		return
+	}
+	ms.applyPendingNextTurnLocked(ctx)
+	ms.opMu.Unlock()
+	ms.emitCurrentStatus()
 }
 
 // applyPendingNextTurnLocked drains ms.pending and applies every staged entry
@@ -204,6 +236,23 @@ func (ms *managedSession) applyPendingEntriesLocked(ctx context.Context, entries
 			}
 
 		case pendingKindModeRoute:
+			if e.target == "subagents_enabled" {
+				var val *bool
+				if !e.clear {
+					v := e.enabled
+					val = &v
+				}
+				if err := ms.app.SetSubagentEnabled(ctx, config.SubagentClass(e.slot), val, e.scope); err != nil {
+					ms.emitPendingApplyError("subagent enablement", err)
+				}
+				continue
+			}
+			if e.target == "orchestrator" && e.clear {
+				if _, err := ms.app.ClearOrchestratorOverride(ctx, e.scope); err != nil {
+					ms.emitPendingApplyError("orchestrator override", err)
+				}
+				continue
+			}
 			deps := ms.app.ModesDialogDeps()
 			if e.target == "subagents" {
 				deps = ms.app.SubagentsDialogDeps()
@@ -245,6 +294,10 @@ func (ms *managedSession) emitPendingApplyError(what string, err error) {
 
 type nextTurnSimulation struct {
 	entries         []pendingEntry
+	simGlobal       *config.Settings
+	simProject      *config.Settings
+	simChat         *config.Settings
+	merged          *config.Settings
 	effective       *config.Settings
 	mode            modes.Mode
 	providerID      string
@@ -266,12 +319,15 @@ func (ms *managedSession) simulateNextTurn() nextTurnSimulation {
 	if ms != nil && ms.eng != nil {
 		docs = ms.eng.Docs
 	}
-	var simGlobal, simProject *config.Settings
+	var simGlobal, simProject, simChat *config.Settings
 	if docs != nil {
 		simGlobal, _ = config.CloneSettings(docs.GlobalSnapshot())
 		if docs.ProjectAvailable() {
 			simProject, _ = config.CloneSettings(docs.ProjectSnapshot())
 		}
+	}
+	if ms != nil && ms.app != nil {
+		simChat = ms.app.ChatSettingsSnapshot()
 	}
 	if simGlobal == nil {
 		if ms != nil && ms.app != nil && ms.app.SlashHooks() != nil {
@@ -283,7 +339,11 @@ func (ms *managedSession) simulateNextTurn() nextTurnSimulation {
 	}
 
 	mergedView := func() *config.Settings {
-		return docs.PreviewMerged(simGlobal, simProject)
+		base := docs.PreviewMerged(simGlobal, simProject)
+		if simChat != nil {
+			return config.OverlaySettings(base, simChat)
+		}
+		return base
 	}
 
 	liveMode := modes.ModeAgent
@@ -305,6 +365,16 @@ func (ms *managedSession) simulateNextTurn() nextTurnSimulation {
 	simRuntimeProv := config.NormalizeProviderID(ms.app.RuntimeProviderID())
 
 	withTargetDoc := func(scope config.SettingScope, fn func(*config.Settings)) {
+		if scope == config.ScopeChat {
+			if simChat == nil {
+				simChat = &config.Settings{}
+			}
+			restore := lendCustomDefsPreview(simChat, simGlobal)
+			fn(simChat)
+			restore()
+			simChat = config.SanitizeChatSettings(simChat)
+			return
+		}
 		if scope == config.ScopeProject && docs != nil && docs.ProjectAvailable() {
 			if simProject == nil {
 				simProject = &config.Settings{}
@@ -375,11 +445,21 @@ func (ms *managedSession) simulateNextTurn() nextTurnSimulation {
 			} else {
 				withTargetDoc(e.scope, writeFn)
 			}
+			if e.scope != config.ScopeChat && simChat != nil {
+				withTargetDoc(config.ScopeChat, func(s *config.Settings) {
+					config.ClearChatActiveModelPin(s, e.providerID)
+				})
+			}
 			if m := mergedView(); m != nil && config.OrchestratorActive(m.Sagittarius) {
 				targetScope := e.scope
 				if e.scope == config.ScopeGlobal && simProject != nil && simProject.Sagittarius != nil &&
 					simProject.Sagittarius.Orchestrator != nil && simProject.Sagittarius.Orchestrator.Enabled != nil {
 					targetScope = config.ScopeProject
+				}
+				if targetScope != config.ScopeChat && simChat != nil {
+					withTargetDoc(config.ScopeChat, func(s *config.Settings) {
+						config.ClearOrchestratorEnabled(s)
+					})
 				}
 				withTargetDoc(targetScope, func(s *config.Settings) {
 					config.SetOrchestratorEnabled(s, false)
@@ -397,6 +477,11 @@ func (ms *managedSession) simulateNextTurn() nextTurnSimulation {
 			if e.scope == config.ScopeGlobal && simProject != nil && simProject.Sagittarius != nil &&
 				simProject.Sagittarius.Orchestrator != nil && simProject.Sagittarius.Orchestrator.Enabled != nil {
 				targetScope = config.ScopeProject
+			}
+			if targetScope != config.ScopeChat && simChat != nil {
+				withTargetDoc(config.ScopeChat, func(s *config.Settings) {
+					config.ClearOrchestratorEnabled(s)
+				})
 			}
 			withTargetDoc(targetScope, func(s *config.Settings) {
 				config.SetOrchestratorEnabled(s, e.enabled)
@@ -420,6 +505,20 @@ func (ms *managedSession) simulateNextTurn() nextTurnSimulation {
 			applySystemPromptPreview(withTargetDoc, e.presetID, e.scope)
 
 		case pendingKindModeRoute:
+			if e.target == "orchestrator" && e.clear {
+				hasOrchestrator = true
+				withTargetDoc(e.scope, func(s *config.Settings) {
+					config.ClearOrchestratorEnabled(s)
+				})
+				updateModeRuntimeProvider(simMode)
+				continue
+			}
+			if e.target == "subagents_enabled" {
+				withTargetDoc(e.scope, func(s *config.Settings) {
+					applySubagentEnabledPreview(s, config.SubagentClass(e.slot), e.clear, e.enabled)
+				})
+				continue
+			}
 			withTargetDoc(e.scope, func(s *config.Settings) {
 				if e.target == "subagents" {
 					switch {
@@ -449,7 +548,8 @@ func (ms *managedSession) simulateNextTurn() nextTurnSimulation {
 		}
 	}
 
-	eff := mergedView()
+	merged := mergedView()
+	eff := merged
 	if simRuntimeProv != "" {
 		eff = provider.WithActiveProvider(eff, simRuntimeProv)
 	}
@@ -484,6 +584,10 @@ func (ms *managedSession) simulateNextTurn() nextTurnSimulation {
 
 	return nextTurnSimulation{
 		entries:         entries,
+		simGlobal:       simGlobal,
+		simProject:      simProject,
+		simChat:         simChat,
+		merged:          merged,
 		effective:       eff,
 		mode:            simMode,
 		providerID:      nextProvID,
@@ -494,6 +598,75 @@ func (ms *managedSession) simulateNextTurn() nextTurnSimulation {
 		hasOrchestrator: hasOrchestrator,
 		hasTargetEffort: hasTargetEffort,
 	}
+}
+
+func applySubagentEnabledPreview(s *config.Settings, class config.SubagentClass, clearVal, enabled bool) {
+	if s == nil {
+		return
+	}
+	if s.Sagittarius == nil {
+		if clearVal {
+			return
+		}
+		s.Sagittarius = &config.SagittariusSettings{}
+	}
+	if s.Sagittarius.Subagents == nil {
+		if clearVal {
+			return
+		}
+		s.Sagittarius.Subagents = &config.SagittariusSubagents{}
+	}
+	setSlot := func(slot **config.SagittariusSubagentClass) {
+		if clearVal {
+			if *slot != nil {
+				(*slot).Enabled = nil
+				if (*slot).Provider == "" && (*slot).Model == "" {
+					*slot = nil
+				}
+			}
+			return
+		}
+		if *slot == nil {
+			*slot = &config.SagittariusSubagentClass{}
+		}
+		v := enabled
+		(*slot).Enabled = &v
+	}
+	switch class {
+	case config.SubagentResearch:
+		setSlot(&s.Sagittarius.Subagents.Research)
+	case config.SubagentCoding:
+		setSlot(&s.Sagittarius.Subagents.Coding)
+	case config.SubagentReviewer:
+		setSlot(&s.Sagittarius.Subagents.Reviewer)
+	}
+}
+
+func pendingModeRouteAffected(entries []pendingEntry, target, slot string) bool {
+	normSlot := strings.ToLower(strings.TrimSpace(slot))
+	for _, e := range entries {
+		if e.kind != pendingKindModeRoute || e.target != target {
+			continue
+		}
+		if e.resetAll || strings.ToLower(strings.TrimSpace(e.slot)) == normSlot {
+			return true
+		}
+	}
+	return false
+}
+
+func pendingModelSettingAffected(entries []pendingEntry, providerID, model string) bool {
+	normProv := config.NormalizeProviderID(providerID)
+	normModel := strings.TrimSpace(model)
+	for _, e := range entries {
+		if e.kind != pendingKindModelSetting {
+			continue
+		}
+		if config.NormalizeProviderID(e.providerID) == normProv && strings.TrimSpace(e.model) == normModel {
+			return true
+		}
+	}
+	return false
 }
 
 func (ms *managedSession) computePendingConfig(liveProvID, liveModel, liveDetail string) *protocol.PendingConfig {
@@ -565,18 +738,6 @@ func simProjectOwnsModel(project *config.Settings, providerID string) bool {
 	}
 	inst := provider.InstanceConfig(project, norm)
 	return inst != nil && (inst.Model != "" || len(inst.ActiveModels) > 0)
-}
-
-func projectDefinesModelReasoningEffort(project *config.Settings, providerID, model string) bool {
-	if project == nil {
-		return false
-	}
-	inst := project.ProviderInstance(config.NormalizeProviderID(providerID))
-	if inst == nil {
-		return false
-	}
-	mc, ok := config.LookupModelConfig(inst, strings.TrimSpace(model))
-	return ok && strings.TrimSpace(mc.ReasoningEffort) != ""
 }
 
 func lendCustomDefsPreview(project, global *config.Settings) func() {
@@ -717,11 +878,44 @@ func validateModesSetParams(eff *config.Settings, in protocol.ModesSetParams) (t
 		target = "modes"
 	case "subagents":
 		target = "subagents"
+	case "subagents_enabled":
+		target = "subagents_enabled"
+	case "orchestrator":
+		target = "orchestrator"
 	default:
 		return "", "", "", "", false, &jsonrpc.RPCError{
 			Code:    jsonrpc.ErrInvalidParams,
-			Message: fmt.Sprintf("unknown modes/set target %q (expected \"modes\" or \"subagents\")", in.Target),
+			Message: fmt.Sprintf("unknown modes/set target %q (expected \"modes\", \"subagents\", \"subagents_enabled\", or \"orchestrator\")", in.Target),
 		}
+	}
+
+	if target == "orchestrator" {
+		if !in.Clear {
+			return "", "", "", "", false, &jsonrpc.RPCError{
+				Code:    jsonrpc.ErrInvalidParams,
+				Message: "modes/set target \"orchestrator\" requires clear=true (use models/select to enable/disable)",
+			}
+		}
+		return target, "", "", "", true, nil
+	}
+
+	if target == "subagents_enabled" {
+		slot = strings.ToLower(strings.TrimSpace(in.Slot))
+		switch config.SubagentClass(slot) {
+		case config.SubagentResearch, config.SubagentCoding, config.SubagentReviewer:
+		default:
+			return "", "", "", "", false, &jsonrpc.RPCError{
+				Code:    jsonrpc.ErrInvalidParams,
+				Message: fmt.Sprintf("unknown subagent class %q (expected research, coding, reviewer)", in.Slot),
+			}
+		}
+		if !in.Clear && in.Enabled == nil {
+			return "", "", "", "", false, &jsonrpc.RPCError{
+				Code:    jsonrpc.ErrInvalidParams,
+				Message: "modes/set target \"subagents_enabled\" requires enabled or clear=true",
+			}
+		}
+		return target, slot, "", "", in.Clear, nil
 	}
 
 	if in.ResetAll {

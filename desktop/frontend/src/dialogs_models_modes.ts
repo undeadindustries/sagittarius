@@ -15,7 +15,7 @@ import type {
   ModesGetResult,
 } from "./types.ts";
 
-export type SettingsScope = "global" | "project";
+export type SettingsScope = "chat" | "project" | "global";
 
 export interface ModelsModesCallbacks {
   root?: string;
@@ -188,10 +188,19 @@ export function resolveReasoningEffortDefaultLabel(
   scope: SettingsScope,
   globalVal: string,
   defaultEffort: string,
+  projectVal = "",
 ): string {
+  const p = projectVal.trim();
   const g = globalVal.trim();
   const d = defaultEffort.trim();
-  if (scope === "project" && g !== "") {
+  if (scope === "chat") {
+    if (p !== "") {
+      return `(inherit project: ${p})`;
+    }
+    if (g !== "") {
+      return `(inherit global: ${g})`;
+    }
+  } else if (scope === "project" && g !== "") {
     return `(inherit global: ${g})`;
   }
   if (d !== "") {
@@ -202,13 +211,18 @@ export function resolveReasoningEffortDefaultLabel(
 
 /**
  * Counts how many of the 7 per-model tuning keys are explicitly set in the
- * requested scope ("global" or "project").
+ * requested scope ("chat", "project", or "global").
  */
 export function countModelOverrides(
   item: ActiveModelItem,
   scope: SettingsScope,
 ): number {
-  const settings = scope === "project" ? item.projectSettings : item.globalSettings;
+  const settings =
+    scope === "chat"
+      ? item.chatSettings
+      : scope === "project"
+        ? item.projectSettings
+        : item.globalSettings;
   if (!settings) return 0;
   let count = 0;
   for (const key of PER_MODEL_KEYS) {
@@ -316,8 +330,7 @@ function buildScopeSegment(
   projectAvailable: boolean,
   disabled: boolean,
   onChange: (next: SettingsScope) => void,
-): HTMLElement | null {
-  if (!projectAvailable) return null;
+): HTMLElement {
   const makeScopeBtn = (val: SettingsScope, label: string): HTMLButtonElement => {
     const b = btn(
       label,
@@ -331,13 +344,18 @@ function buildScopeSegment(
     b.disabled = disabled;
     return b;
   };
+  const buttons: HTMLButtonElement[] = [makeScopeBtn("chat", "Chat")];
+  if (projectAvailable) {
+    buttons.push(makeScopeBtn("project", "Project"));
+  }
+  buttons.push(makeScopeBtn("global", "Global"));
   return el(
     "div",
     {
       className: "sag-prov-scope-seg",
       attrs: { role: "group", "aria-label": "Target settings scope" },
     },
-    [makeScopeBtn("global", "Global"), makeScopeBtn("project", "Project")],
+    buttons,
   );
 }
 
@@ -364,12 +382,54 @@ function renderScopeProvenanceBadges(
   globalVal: string,
   projectVal: string,
   unsetLabel?: string,
+  chatVal = "",
 ): HTMLElement[] {
   const badges: HTMLElement[] = [];
+  const c = chatVal.trim();
   const g = globalVal.trim();
   const p = projectVal.trim();
 
-  if (scope === "project") {
+  if (scope === "chat") {
+    if (c !== "") {
+      badges.push(el("span", { className: "badge text-bg-info", text: "Set in this chat" }));
+      if (p !== "") {
+        badges.push(
+          el("span", {
+            className: "small text-secondary font-monospace",
+            text: `project: ${p}`,
+          }),
+        );
+      } else if (g !== "") {
+        badges.push(
+          el("span", {
+            className: "small text-secondary font-monospace",
+            text: `global: ${g}`,
+          }),
+        );
+      }
+    } else if (p !== "") {
+      badges.push(
+        el("span", {
+          className: "badge text-bg-dark border border-secondary text-secondary",
+          text: "Inherited from project",
+        }),
+      );
+    } else if (g !== "") {
+      badges.push(
+        el("span", {
+          className: "badge text-bg-dark border border-secondary text-secondary",
+          text: "Inherited from global",
+        }),
+      );
+    } else if (unsetLabel) {
+      badges.push(
+        el("span", {
+          className: "badge text-bg-dark border border-secondary text-secondary",
+          text: unsetLabel,
+        }),
+      );
+    }
+  } else if (scope === "project") {
     if (p !== "") {
       badges.push(el("span", { className: "badge text-bg-info", text: "Set in this scope" }));
       if (g !== "") {
@@ -395,11 +455,28 @@ function renderScopeProvenanceBadges(
         }),
       );
     }
+    if (c !== "" && c !== p) {
+      badges.push(
+        el("span", {
+          className: "badge text-bg-warning",
+          text: "Shadowed by this chat",
+          title: `Chat override: ${c}`,
+        }),
+      );
+    }
   } else {
     if (g !== "") {
       badges.push(el("span", { className: "badge text-bg-info", text: "Set in this scope" }));
     }
-    if (p !== "" && p !== g) {
+    if (c !== "" && c !== g) {
+      badges.push(
+        el("span", {
+          className: "badge text-bg-warning",
+          text: "Shadowed by this chat",
+          title: `Chat override: ${c}`,
+        }),
+      );
+    } else if (p !== "" && p !== g) {
       badges.push(
         el("span", {
           className: "badge text-bg-warning",
@@ -481,7 +558,7 @@ export async function renderModelsSettingsTab(
   sessionId: string,
   callbacks?: ModelsModesCallbacks,
 ): Promise<void> {
-  let scope: SettingsScope = "project";
+  let scope: SettingsScope = "chat";
   let selectedKey = "";
   let modelFilter = "";
   let busy = false;
@@ -578,8 +655,8 @@ export async function renderModelsSettingsTab(
 
     latestData = data;
     sortedModels = sortActiveModels(data.models);
-    if (!data.projectAvailable) {
-      scope = "global";
+    if (!data.projectAvailable && scope === "project") {
+      scope = "chat";
     }
 
     if (!selectedKey && sortedModels.length > 0) {
@@ -660,11 +737,16 @@ export async function renderModelsSettingsTab(
   const renderFieldRow = (target: ActiveModelItem, spec: TuningFieldSpec): HTMLElement => {
     const globalVal = (target.globalSettings?.[spec.key] ?? "").trim();
     const projectVal = (target.projectSettings?.[spec.key] ?? "").trim();
-    const curVal = scope === "project" ? projectVal : globalVal;
+    const chatVal = (target.chatSettings?.[spec.key] ?? "").trim();
+    const curVal = scope === "chat" ? chatVal : scope === "project" ? projectVal : globalVal;
     const draftKey = `${scope}:${modelKeyOf(target)}:${spec.key}`;
     const inputId = `sag-pm-${spec.key}`;
     const inheritHint =
-      scope === "project" && globalVal !== "" ? `(inherit global: ${globalVal})` : "(inherit)";
+      scope === "chat" && projectVal !== ""
+        ? `(inherit project: ${projectVal})`
+        : (scope === "chat" || scope === "project") && globalVal !== ""
+          ? `(inherit global: ${globalVal})`
+          : "(inherit)";
 
     const inlineErrorEl = el("div", {
       className: "small text-danger mt-1 d-none",
@@ -718,6 +800,7 @@ export async function renderModelsSettingsTab(
         scope,
         globalVal,
         target.defaultEffort ?? "",
+        projectVal,
       );
       const opts = Array.from(new Set(target.reasoningEfforts ?? []));
       if (curVal && !opts.includes(curVal)) opts.push(curVal);
@@ -794,6 +877,7 @@ export async function renderModelsSettingsTab(
         scope,
         globalVal,
         target.defaultEffort ?? "",
+        projectVal,
       );
       const savedDraft = dirtyDrafts.get(draftKey);
       const initialVal = savedDraft !== undefined ? savedDraft : curVal;
@@ -952,7 +1036,13 @@ export async function renderModelsSettingsTab(
       actionButtons.push(resetBtn);
     }
 
-    const provenanceBadges = renderScopeProvenanceBadges(scope, globalVal, projectVal);
+    const provenanceBadges = renderScopeProvenanceBadges(
+      scope,
+      globalVal,
+      projectVal,
+      undefined,
+      chatVal,
+    );
 
     return el("div", { className: "px-3 py-2 border-bottom border-secondary-subtle" }, [
       el("div", { className: "row g-2 align-items-start" }, [
@@ -1093,6 +1183,15 @@ export async function renderModelsSettingsTab(
         const badges: HTMLElement[] = [];
         if (isCurrent) {
           badges.push(el("span", { className: "badge text-bg-success", text: "Active" }));
+        }
+        if (m.pending) {
+          badges.push(
+            el("span", {
+              className: "badge text-bg-warning",
+              text: "Next turn",
+              title: "Queued setting change; applies automatically once the active turn finishes",
+            }),
+          );
         }
         if (overrides > 0) {
           badges.push(
@@ -1258,6 +1357,7 @@ function openRouteModelPickerModal(opts: {
   currentProvider: string;
   currentModel: string;
   globalRoute: string;
+  projectRoute?: string;
   models: readonly ActiveModelItem[];
 }): Promise<RoutePickerSelection | null> {
   return new Promise((resolve) => {
@@ -1299,7 +1399,12 @@ function openRouteModelPickerModal(opts: {
         el("h4", { className: "h6 fw-semibold mb-0", text: `Select Model for ${opts.slotLabel}` }),
         el("span", {
           className: "badge text-bg-secondary",
-          text: opts.scope === "project" ? "Project scope" : "Global scope",
+          text:
+            opts.scope === "chat"
+              ? "Chat scope"
+              : opts.scope === "project"
+                ? "Project scope"
+                : "Global scope",
         }),
       ]),
       closeBtn,
@@ -1351,10 +1456,16 @@ function openRouteModelPickerModal(opts: {
       optionButtons = [];
 
       const isDefaultCurrent = opts.currentProvider === "" && opts.currentModel === "";
-      const defaultSubtitle =
-        opts.scope === "project" && opts.globalRoute !== ""
-          ? `Inherit global override (${opts.globalRoute})`
-          : "Use the active session model";
+      let defaultSubtitle = "Use the active session model";
+      if (opts.scope === "chat") {
+        if (opts.projectRoute) {
+          defaultSubtitle = `Inherit project override (${opts.projectRoute})`;
+        } else if (opts.globalRoute !== "") {
+          defaultSubtitle = `Inherit global override (${opts.globalRoute})`;
+        }
+      } else if (opts.scope === "project" && opts.globalRoute !== "") {
+        defaultSubtitle = `Inherit global override (${opts.globalRoute})`;
+      }
       const defaultOpt: RoutePickerOption = {
         clear: true,
         providerId: "",
@@ -1517,7 +1628,7 @@ export async function renderModesAndSubagentsTab(
   callbacks?: ModelsModesCallbacks,
 ): Promise<void> {
   let subTab: "modes" | "subagents" = initialSubTab;
-  let scope: SettingsScope = "project";
+  let scope: SettingsScope = "chat";
   let busy = false;
   let busySlot = "";
   let reloadSeq = 0;
@@ -1706,6 +1817,27 @@ export async function renderModesAndSubagentsTab(
         toggleBtn.disabled = busy;
       }
       actions.push(toggleBtn);
+      const hasOrchPinInScope =
+        (scope === "chat" && latestData.chatOrchestrator !== undefined) ||
+        (scope === "project" && latestData.projectOrchestrator !== undefined);
+      if (hasOrchPinInScope) {
+        const clearOrchBtn = btn("Reset", "btn btn-sm btn-outline-secondary", () => {
+          void runModesMutation("__orchestrator_clear__", async () => {
+            const res = await rpc.modesSet({
+              sessionId,
+              target: "orchestrator",
+              scope,
+              clear: true,
+            });
+            if (res.deferred) {
+              return `Queued clearing Orchestrator override (${scope}) for next turn.`;
+            }
+            return `Cleared Orchestrator override in ${scope} scope.`;
+          });
+        });
+        clearOrchBtn.disabled = busy;
+        actions.push(clearOrchBtn);
+      }
     }
 
     orchestratorSlot.appendChild(
@@ -1718,6 +1850,15 @@ export async function renderModesAndSubagentsTab(
                 text: "Orchestrator Auto-Routing",
               }),
               el("span", { className: badgeClass, text: badgeText }),
+              ...(latestData.orchestratorPending
+                ? [
+                    el("span", {
+                      className: "badge text-bg-warning",
+                      text: "Next turn",
+                      title: "Queued Orchestrator change; applies automatically on the next turn",
+                    }),
+                  ]
+                : []),
             ]),
             el("div", { className: "sag-prov-row-meta", text: descText }),
           ]),
@@ -1738,35 +1879,62 @@ export async function renderModesAndSubagentsTab(
 
     const toggles: Array<{
       id: string;
+      slot: "research" | "coding" | "reviewer";
       key: string;
       label: string;
       description: string;
       enabled: boolean;
       projectOwned: boolean;
+      chatOwned: boolean;
+      pending: boolean;
     }> = [
       {
         id: "sag-sub-research",
+        slot: "research",
         key: "sagittarius.subagents.research.enabled",
         label: "Research subagents (task)",
         description: "Read-only parallel investigation children",
-        enabled: latestData.researchEnabled ?? chipMap.get("research") ?? false,
+        enabled:
+          scope === "chat"
+            ? (latestData.researchEnabled ?? chipMap.get("research") ?? false)
+            : scope === "project"
+              ? (latestData.researchProjectEnabled ?? latestData.researchEnabled ?? chipMap.get("research") ?? false)
+              : (latestData.researchGlobalEnabled ?? latestData.researchEnabled ?? chipMap.get("research") ?? false),
         projectOwned: Boolean(latestData.researchProjectOwned),
+        chatOwned: Boolean(latestData.researchChatOwned),
+        pending: Boolean(latestData.researchPending),
       },
       {
         id: "sag-sub-coding",
+        slot: "coding",
         key: "sagittarius.subagents.coding.enabled",
         label: "Coding subagents (code_task)",
         description: "Parallel write-capable children with disjoint file leases",
-        enabled: latestData.codingEnabled ?? chipMap.get("coding") ?? false,
+        enabled:
+          scope === "chat"
+            ? (latestData.codingEnabled ?? chipMap.get("coding") ?? false)
+            : scope === "project"
+              ? (latestData.codingProjectEnabled ?? latestData.codingEnabled ?? chipMap.get("coding") ?? false)
+              : (latestData.codingGlobalEnabled ?? latestData.codingEnabled ?? chipMap.get("coding") ?? false),
         projectOwned: Boolean(latestData.codingProjectOwned),
+        chatOwned: Boolean(latestData.codingChatOwned),
+        pending: Boolean(latestData.codingPending),
       },
       {
         id: "sag-sub-reviewer",
+        slot: "reviewer",
         key: "sagittarius.subagents.reviewer.enabled",
         label: "Batch reviewer",
         description: "Cross-file contract review after a coding batch writes files",
-        enabled: latestData.reviewerEnabled ?? chipMap.get("reviewer") ?? false,
+        enabled:
+          scope === "chat"
+            ? (latestData.reviewerEnabled ?? chipMap.get("reviewer") ?? false)
+            : scope === "project"
+              ? (latestData.reviewerProjectEnabled ?? latestData.reviewerEnabled ?? chipMap.get("reviewer") ?? false)
+              : (latestData.reviewerGlobalEnabled ?? latestData.reviewerEnabled ?? chipMap.get("reviewer") ?? false),
         projectOwned: Boolean(latestData.reviewerProjectOwned),
+        chatOwned: Boolean(latestData.reviewerChatOwned),
+        pending: Boolean(latestData.reviewerPending),
       },
     ];
 
@@ -1783,27 +1951,31 @@ export async function renderModesAndSubagentsTab(
       input.disabled = busy;
       input.addEventListener("change", () => {
         const next = input.checked;
-        const { writeScope, redirected } = resolveSubagentSwitchWriteScope(
-          scope,
-          item.projectOwned,
-          Boolean(latestData?.projectAvailable),
-        );
+        const writeScope: SettingsScope =
+          scope === "chat"
+            ? "chat"
+            : resolveSubagentSwitchWriteScope(
+                scope,
+                item.projectOwned,
+                Boolean(latestData?.projectAvailable),
+              ).writeScope;
+        const redirected = scope === "global" && writeScope === "project";
         void runModesMutation(item.key, async () => {
-          const res = await rpc.settingsSet({
+          const res = await rpc.modesSet({
+            sessionId,
+            target: "subagents_enabled",
+            slot: item.slot,
+            enabled: next,
             scope: writeScope,
-            ...(callbacks?.root ? { root: callbacks.root } : {}),
-            ...(callbacks?.hostId ? { hostId: callbacks.hostId } : {}),
-            key: item.key,
-            value: String(next),
           });
           const verb = next ? "enabled" : "disabled";
-          let msg = redirected
-            ? `${item.label} ${verb} (project settings own this toggle; updated project).`
-            : `${item.label} ${verb} (${writeScope}).`;
-          if (res.notice) {
-            msg += ` ${res.notice}`;
+          if (res.deferred) {
+            return `Queued ${item.label} ${verb} (${writeScope}) for next turn.`;
           }
-          return msg;
+          if (redirected) {
+            return `${item.label} ${verb} (project settings own this toggle; updated project).`;
+          }
+          return `${item.label} ${verb} (${writeScope}).`;
         });
       });
 
@@ -1813,20 +1985,56 @@ export async function renderModesAndSubagentsTab(
         attrs: { for: item.id },
       });
 
+      const rowBadges: HTMLElement[] = [];
+      if (item.pending) {
+        rowBadges.push(el("span", { className: "badge text-bg-warning", text: "Next turn" }));
+      }
+      if (item.chatOwned && scope !== "chat") {
+        rowBadges.push(el("span", { className: "badge text-bg-warning", text: "Chat override" }));
+      } else if (item.chatOwned && scope === "chat") {
+        rowBadges.push(el("span", { className: "badge text-bg-info", text: "Set in this chat" }));
+      } else if (item.projectOwned && scope === "global") {
+        rowBadges.push(el("span", { className: "badge text-bg-secondary", text: "Project override" }));
+      }
+
       const labelRow =
-        item.projectOwned && scope === "global"
+        rowBadges.length > 0
           ? el("div", { className: "d-flex flex-wrap align-items-center gap-2" }, [
               labelEl,
-              el("span", { className: "badge text-bg-secondary", text: "Project override" }),
+              ...rowBadges,
             ])
           : labelEl;
+
+      const controlItems: HTMLElement[] = [];
+      const canResetInScope =
+        (scope === "chat" && item.chatOwned) || (scope === "project" && item.projectOwned);
+      if (canResetInScope) {
+        const resetSwitchBtn = btn("Reset", "btn btn-sm btn-outline-secondary py-0 px-2", () => {
+          void runModesMutation(`${item.key}:clear`, async () => {
+            const res = await rpc.modesSet({
+              sessionId,
+              target: "subagents_enabled",
+              slot: item.slot,
+              scope,
+              clear: true,
+            });
+            if (res.deferred) {
+              return `Queued clearing ${item.label} override (${scope}) for next turn.`;
+            }
+            return `Cleared ${item.label} override in ${scope} scope.`;
+          });
+        });
+        resetSwitchBtn.disabled = busy;
+        controlItems.push(resetSwitchBtn);
+      }
+      controlItems.push(el("div", { className: "form-check form-switch m-0 flex-shrink-0" }, [input]));
 
       return el("div", { className: "d-flex align-items-center justify-content-between gap-3 py-1" }, [
         el("div", undefined, [
           labelRow,
           el("div", { className: "small text-secondary", text: item.description }),
         ]),
-        el("div", { className: "form-check form-switch m-0 flex-shrink-0" }, [input]),
+        el("div", { className: "d-flex align-items-center gap-2 flex-shrink-0" }, controlItems),
       ]);
     });
 
@@ -1885,13 +2093,27 @@ export async function renderModesAndSubagentsTab(
       row.projectProvider && row.projectModel
         ? formatProviderModelLabel(row.projectProvider, row.projectModel)
         : "";
+    const chatRoute =
+      row.chatProvider && row.chatModel
+        ? formatProviderModelLabel(row.chatProvider, row.chatModel)
+        : "";
     const effectiveRoute =
       row.provider && row.model
         ? formatProviderModelLabel(row.provider, row.model)
         : "";
 
-    const scopeProv = scope === "project" ? (row.projectProvider ?? "") : (row.globalProvider ?? "");
-    const scopeMod = scope === "project" ? (row.projectModel ?? "") : (row.globalModel ?? "");
+    const scopeProv =
+      scope === "chat"
+        ? (row.chatProvider ?? "")
+        : scope === "project"
+          ? (row.projectProvider ?? "")
+          : (row.globalProvider ?? "");
+    const scopeMod =
+      scope === "chat"
+        ? (row.chatModel ?? "")
+        : scope === "project"
+          ? (row.projectModel ?? "")
+          : (row.globalModel ?? "");
     const hasScopeOverride = scopeProv !== "" && scopeMod !== "";
 
     const provenanceBadges = renderScopeProvenanceBadges(
@@ -1899,6 +2121,7 @@ export async function renderModesAndSubagentsTab(
       globalRoute,
       projectRoute,
       "Uses active model",
+      chatRoute,
     );
 
     const changeBtn = btn("Change", "btn btn-sm btn-outline-light", () => {
@@ -1908,24 +2131,28 @@ export async function renderModesAndSubagentsTab(
         currentProvider: scopeProv,
         currentModel: scopeMod,
         globalRoute,
+        projectRoute,
         models: pickerModels,
       }).then((selection) => {
         if (!selection) return;
         if (selection.clear) {
           void runModesMutation(row.slot, async () => {
-            await rpc.modesSet({
+            const res = await rpc.modesSet({
               sessionId,
               target: subTab,
               slot: row.slot,
               scope,
               clear: true,
             });
+            if (res.deferred) {
+              return `Queued clearing ${meta.label} override (${scope}) for next turn.`;
+            }
             return `Cleared ${meta.label} override in ${scope} scope.`;
           });
           return;
         }
         void runModesMutation(row.slot, async () => {
-          await rpc.modesSet({
+          const res = await rpc.modesSet({
             sessionId,
             target: subTab,
             slot: row.slot,
@@ -1933,11 +2160,15 @@ export async function renderModesAndSubagentsTab(
             model: selection.model,
             scope,
           });
+          const label = formatProviderModelLabel(selection.providerId, selection.model);
+          if (res.deferred) {
+            return `Queued ${meta.label} (${scope}) → ${label} for next turn.`;
+          }
           const pausedNote =
             latestData?.orchestratorConfigured && !latestData?.orchestratorEnabled
               ? " (Orchestrator is paused; click Enable Orchestrator above to activate.)"
               : "";
-          return `Updated ${meta.label} (${scope}) to ${formatProviderModelLabel(selection.providerId, selection.model)}.${pausedNote}`;
+          return `Updated ${meta.label} (${scope}) to ${label}.${pausedNote}`;
         });
       });
     });
@@ -1952,13 +2183,16 @@ export async function renderModesAndSubagentsTab(
     if (hasScopeOverride) {
       const clearBtn = btn("Clear", "btn btn-sm btn-outline-secondary", () => {
         void runModesMutation(row.slot, async () => {
-          await rpc.modesSet({
+          const res = await rpc.modesSet({
             sessionId,
             target: subTab,
             slot: row.slot,
             scope,
             clear: true,
           });
+          if (res.deferred) {
+            return `Queued clearing ${meta.label} override (${scope}) for next turn.`;
+          }
           return `Cleared ${meta.label} override in ${scope} scope.`;
         });
       });
@@ -1974,6 +2208,15 @@ export async function renderModesAndSubagentsTab(
             className: "small text-secondary font-monospace",
             text: row.slot,
           }),
+          ...(row.pending
+            ? [
+                el("span", {
+                  className: "badge text-bg-warning",
+                  text: "Next turn",
+                  title: "Queued route change; applies automatically on the next turn",
+                }),
+              ]
+            : []),
         ]),
         el("div", { className: "small text-secondary", text: meta.description }),
         el("div", { className: "d-flex flex-wrap align-items-center gap-2 mt-1" }, [
@@ -2084,9 +2327,11 @@ export async function renderModesAndSubagentsTab(
     // Footer Reset All button
     clearNode(footerSlot);
     const overridesInScope = rows.filter((r) =>
-      scope === "project"
-        ? Boolean(r.projectProvider && r.projectModel)
-        : Boolean(r.globalProvider && r.globalModel),
+      scope === "chat"
+        ? Boolean(r.chatProvider && r.chatModel)
+        : scope === "project"
+          ? Boolean(r.projectProvider && r.projectModel)
+          : Boolean(r.globalProvider && r.globalModel),
     ).length;
 
     const resetLabel =
@@ -2109,6 +2354,9 @@ export async function renderModesAndSubagentsTab(
             scope,
             resetAll: true,
           });
+          if (res.deferred) {
+            return `Queued resetting all ${targetName} overrides (${scope}) for next turn.`;
+          }
           return res.info || `Reset all ${targetName} overrides in ${scope} scope.`;
         });
       });
@@ -2142,8 +2390,8 @@ export async function renderModesAndSubagentsTab(
     if (seq !== reloadSeq) return;
 
     latestData = data;
-    if (!data.projectAvailable) {
-      scope = "global";
+    if (!data.projectAvailable && scope === "project") {
+      scope = "chat";
     }
     if (flashMsg) {
       setFlash(flashMsg, isErr);

@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/undeadindustries/sagittarius/internal/config"
 )
 
 // LoadSession reads a single session JSONL file and returns a ConversationRecord.
@@ -79,6 +81,7 @@ func loadSessionWithLimit(filePath string, maxLineBytes int) (*ConversationRecor
 		Constraints:         derefConstraints(meta.Constraints),
 		ReadOnly:            meta.ReadOnly,
 		Yolo:                meta.Yolo,
+		ChatSettings:        config.SanitizeChatSettings(meta.ChatSettings),
 		Scratchpad:          derefString(meta.Scratchpad),
 		Archived:            derefBool(meta.Archived),
 		Temporary:           derefBool(meta.Temporary),
@@ -1027,6 +1030,9 @@ func applyMetaUpdate(dst, src *MetadataRecord) {
 	}
 	if src.Yolo != nil {
 		dst.Yolo = src.Yolo
+	}
+	if src.ChatSettings != nil {
+		dst.ChatSettings = src.ChatSettings
 	}
 	if src.Scratchpad != nil {
 		dst.Scratchpad = src.Scratchpad

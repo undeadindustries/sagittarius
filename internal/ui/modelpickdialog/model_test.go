@@ -57,28 +57,42 @@ func TestModelPickScopeByProjectAvailability(t *testing.T) {
 	tests := []struct {
 		name             string
 		projectAvailable bool
-		pressTab         bool
+		tabPresses       int
 		wantScope        config.SettingScope
 		wantScopeVisible bool
 	}{
 		{
-			name:             "home directory hides scope bar and saves global",
+			name:             "home directory defaults to chat and shows Chat/Global toggle",
 			projectAvailable: false,
-			pressTab:         true, // Tab must be ignored when disabled
-			wantScope:        config.ScopeGlobal,
-			wantScopeVisible: false,
+			tabPresses:       0,
+			wantScope:        config.ScopeChat,
+			wantScopeVisible: true,
 		},
 		{
-			name:             "project directory defaults to project scope",
+			name:             "home directory Tab switches from chat to global",
+			projectAvailable: false,
+			tabPresses:       1,
+			wantScope:        config.ScopeGlobal,
+			wantScopeVisible: true,
+		},
+		{
+			name:             "project directory defaults to chat scope",
 			projectAvailable: true,
-			pressTab:         false,
+			tabPresses:       0,
+			wantScope:        config.ScopeChat,
+			wantScopeVisible: true,
+		},
+		{
+			name:             "project directory Tab switches chat -> project -> global",
+			projectAvailable: true,
+			tabPresses:       1,
 			wantScope:        config.ScopeProject,
 			wantScopeVisible: true,
 		},
 		{
-			name:             "project directory Tab switches to global scope",
+			name:             "project directory two Tabs switch to global scope",
 			projectAvailable: true,
-			pressTab:         true,
+			tabPresses:       2,
 			wantScope:        config.ScopeGlobal,
 			wantScopeVisible: true,
 		},
@@ -101,7 +115,7 @@ func TestModelPickScopeByProjectAvailability(t *testing.T) {
 				t.Fatalf("scope bar visible = %v, want %v; view:\n%s", gotVisible, tt.wantScopeVisible, view)
 			}
 
-			if tt.pressTab {
+			for range tt.tabPresses {
 				var cmd tea.Cmd
 				m, cmd = m.Update(tea.KeyMsg{Type: tea.KeyTab})
 				for _, msg := range runBatchMsgs(cmd) {

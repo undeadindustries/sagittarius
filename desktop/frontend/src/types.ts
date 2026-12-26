@@ -155,6 +155,7 @@ export interface StatusSnapshot {
   warmingUp?: boolean;
   goalStatus?: string;
   goalSpecPath?: string;
+  goalReason?: string;
   grillStatus?: string;
   titleNotice?: string;
   hostId?: string;
@@ -493,6 +494,7 @@ export interface ProviderItem {
   effectiveSettings?: Record<string, string>;
   globalSettings?: Record<string, string>;
   projectSettings?: Record<string, string>;
+  chatSettings?: Record<string, string>;
   activeModels?: string[];
   globalActiveModels?: string[];
   projectActiveModels?: string[];
@@ -538,10 +540,12 @@ export interface ActiveModelItem {
   switchWarning?: string;
   globalSettings?: Record<string, string>;
   projectSettings?: Record<string, string>;
+  chatSettings?: Record<string, string>;
   capabilityHint?: string;
   reasoningEfforts?: string[];
   defaultEffort?: string;
   reasoningKnown?: boolean;
+  pending?: boolean;
 }
 
 export interface ModelsListResult {
@@ -550,6 +554,7 @@ export interface ModelsListResult {
   orchestratorEnabled?: boolean;
   orchestratorConfigured?: boolean;
   orchestratorSummary?: string;
+  orchestratorPending?: boolean;
   agentTargetProviderId?: string;
   agentTargetModel?: string;
   agentTargetFromMode?: boolean;
@@ -578,6 +583,9 @@ export interface ModeRouteItem {
   globalModel?: string;
   projectProvider?: string;
   projectModel?: string;
+  chatProvider?: string;
+  chatModel?: string;
+  pending?: boolean;
 }
 
 export interface ModeModelChoice {
@@ -592,12 +600,28 @@ export interface ModesGetResult {
   orchestratorEnabled?: boolean;
   orchestratorConfigured?: boolean;
   orchestratorSummary?: string;
+  orchestratorPending?: boolean;
+  chatOrchestrator?: boolean;
+  projectOrchestrator?: boolean;
+  globalOrchestrator?: boolean;
   researchEnabled?: boolean;
   codingEnabled?: boolean;
   reviewerEnabled?: boolean;
+  researchProjectEnabled?: boolean;
+  codingProjectEnabled?: boolean;
+  reviewerProjectEnabled?: boolean;
+  researchGlobalEnabled?: boolean;
+  codingGlobalEnabled?: boolean;
+  reviewerGlobalEnabled?: boolean;
   researchProjectOwned?: boolean;
   codingProjectOwned?: boolean;
   reviewerProjectOwned?: boolean;
+  researchChatOwned?: boolean;
+  codingChatOwned?: boolean;
+  reviewerChatOwned?: boolean;
+  researchPending?: boolean;
+  codingPending?: boolean;
+  reviewerPending?: boolean;
   subagentsHeader?: string;
   modes: ModeRouteItem[];
   subagents: ModeRouteItem[];

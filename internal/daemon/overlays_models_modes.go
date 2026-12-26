@@ -31,11 +31,33 @@ func (s *Server) handleModelsList(_ context.Context, raw json.RawMessage) (any, 
 	projAvail := pickDeps.ProjectAvailable()
 	entries := pickDeps.AllActiveModels()
 
+	hasPending := ms.hasPending()
+	var sim nextTurnSimulation
+	if hasPending {
+		sim = ms.simulateNextTurn()
+	}
+
 	items := make([]protocol.ActiveModelItem, 0, len(entries))
 	for _, e := range entries {
-		var projSettings map[string]string
-		if projAvail {
-			projSettings = cfgDeps.GetModelSettings(e.ProviderID, e.Model, config.ScopeProject)
+		var globalSettings, projSettings, chatSettings map[string]string
+		var itemPending bool
+		if hasPending {
+			if sim.simGlobal != nil {
+				globalSettings = provider.ModelConfigValues(sim.simGlobal, e.ProviderID, e.Model)
+			}
+			if projAvail && sim.simProject != nil {
+				projSettings = provider.ModelConfigValues(sim.simProject, e.ProviderID, e.Model)
+			}
+			if sim.simChat != nil {
+				chatSettings = provider.ModelConfigValues(sim.simChat, e.ProviderID, e.Model)
+			}
+			itemPending = pendingModelSettingAffected(sim.entries, e.ProviderID, e.Model)
+		} else {
+			globalSettings = cfgDeps.GetModelSettings(e.ProviderID, e.Model, config.ScopeGlobal)
+			if projAvail {
+				projSettings = cfgDeps.GetModelSettings(e.ProviderID, e.Model, config.ScopeProject)
+			}
+			chatSettings = cfgDeps.GetModelSettings(e.ProviderID, e.Model, config.ScopeChat)
 		}
 		efforts, defEffort, known := cfgDeps.ReasoningOptions(e.ProviderID, e.Model)
 		items = append(items, protocol.ActiveModelItem{
@@ -45,22 +67,35 @@ func (s *Server) handleModelsList(_ context.Context, raw json.RawMessage) (any, 
 			Model:            e.Model,
 			ToolsEnabled:     ms.app.ProviderToolsEnabled(e.ProviderID),
 			SwitchWarning:    pickDeps.ModelSwitchWarning(e.ProviderID, e.Model),
-			GlobalSettings:   cfgDeps.GetModelSettings(e.ProviderID, e.Model, config.ScopeGlobal),
+			GlobalSettings:   globalSettings,
 			ProjectSettings:  projSettings,
+			ChatSettings:     chatSettings,
 			CapabilityHint:   cfgDeps.ReasoningCapabilityHint(e.ProviderID, e.Model),
 			ReasoningEfforts: efforts,
 			DefaultEffort:    defEffort,
 			ReasoningKnown:   known,
+			Pending:          itemPending,
 		})
 	}
 	agentProv, agentModel, agentFromMode := ms.app.ResolveAgentExecutionTarget()
 	orchActive, orchConfigured, orchSummary, _ := ms.app.OrchestratorStatus()
+	orchPending := false
+	if hasPending && sim.merged != nil {
+		agentProv, agentModel, agentFromMode = ms.app.ResolveAgentExecutionTargetFor(sim.merged, sim.providerID)
+		liveOrch := orchActive
+		sag := sim.merged.Sagittarius
+		orchActive = config.OrchestratorActive(sag)
+		orchConfigured = config.HasRoutingOverrides(sag)
+		orchSummary = config.OrchestratorSummary(sag)
+		orchPending = sim.hasOrchestrator || orchActive != liveOrch
+	}
 	return protocol.ModelsListResult{
 		CurrentProviderID:      pickDeps.CurrentProviderID(),
 		CurrentModel:           pickDeps.CurrentModel(),
 		OrchestratorEnabled:    orchActive,
 		OrchestratorConfigured: orchConfigured,
 		OrchestratorSummary:    orchSummary,
+		OrchestratorPending:    orchPending,
 		AgentTargetProviderID:  agentProv,
 		AgentTargetModel:       agentModel,
 		AgentTargetFromMode:    agentFromMode,
@@ -79,7 +114,7 @@ func (s *Server) handleModelsSelect(ctx context.Context, raw json.RawMessage) (a
 		return nil, err
 	}
 	deps := ms.app.ModelPickDialogDeps()
-	scope, err := resolveEffectiveScope(in.Scope, deps.ProjectAvailable())
+	scope, err := resolveChatAwareScope(in.Scope, deps.ProjectAvailable())
 	if err != nil {
 		return nil, err
 	}
@@ -143,13 +178,9 @@ func (s *Server) handleModelsSetting(ctx context.Context, raw json.RawMessage) (
 		return nil, err
 	}
 	deps := ms.app.ModelsDialogDeps()
-	scope := config.ScopeGlobal
-	if strings.TrimSpace(in.Scope) != "" {
-		var sErr error
-		scope, sErr = resolveEffectiveScope(in.Scope, deps.ProjectAvailable())
-		if sErr != nil {
-			return nil, sErr
-		}
+	scope, err := resolveChatAwareScope(in.Scope, deps.ProjectAvailable())
+	if err != nil {
+		return nil, err
 	}
 	busy, err := ms.lockOpState(ctx)
 	if err != nil {
@@ -210,16 +241,11 @@ func (s *Server) handleReasoningCycle(ctx context.Context, raw json.RawMessage) 
 		if cErr != nil {
 			return nil, cErr
 		}
-		scope := config.ScopeGlobal
-		if ms.eng != nil && ms.eng.Docs != nil && ms.eng.Docs.ProjectAvailable() &&
-			projectDefinesModelReasoningEffort(ms.eng.Docs.ProjectSnapshot(), sim.providerID, sim.model) {
-			scope = config.ScopeProject
-		}
 		ms.stagePending(pendingEntry{
 			kind:       pendingKindModelSetting,
 			providerID: sim.providerID,
 			model:      sim.model,
-			scope:      scope,
+			scope:      config.ScopeChat,
 			key:        "reasoningEffort",
 			value:      nextLevel,
 			clear:      nextLevel == "",
@@ -269,37 +295,91 @@ func (s *Server) handleModesGet(_ context.Context, raw json.RawMessage) (any, er
 	if hp, ok := subDeps.(modesdialog.HeaderProvider); ok {
 		header = hp.Header()
 	}
-	var globalSettings, projectSettings *config.Settings
+	var globalSettings, projectSettings, chatSettings, mergedSub *config.Settings
 	if ms.eng != nil && ms.eng.Docs != nil {
 		globalSettings = ms.eng.Docs.GlobalSnapshot()
 		projectSettings = ms.eng.Docs.ProjectSnapshot()
+		mergedSub = ms.eng.Docs.Merged()
 	}
+	chatSettings = ms.app.ChatSettingsSnapshot()
+	if chatSettings != nil {
+		mergedSub = config.OverlaySettings(mergedSub, chatSettings)
+	}
+	orchActive, orchConfigured, orchSummary, _ := ms.app.OrchestratorStatus()
+	orchPending := false
+
+	hasPending := ms.hasPending()
+	var sim nextTurnSimulation
+	if hasPending {
+		sim = ms.simulateNextTurn()
+		globalSettings = sim.simGlobal
+		projectSettings = sim.simProject
+		chatSettings = sim.simChat
+		if sim.merged != nil {
+			mergedSub = sim.merged
+			liveOrch := orchActive
+			sag := sim.merged.Sagittarius
+			orchActive = config.OrchestratorActive(sag)
+			orchConfigured = config.HasRoutingOverrides(sag)
+			orchSummary = config.OrchestratorSummary(sag)
+			orchPending = sim.hasOrchestrator || orchActive != liveOrch
+		}
+	}
+
 	modeItems := make([]protocol.ModeRouteItem, 0, 4)
 	for _, m := range mDeps.ListModes() {
 		gp, gm := modeRouteInSettings(globalSettings, m.Mode)
 		pp, pm := modeRouteInSettings(projectSettings, m.Mode)
+		cp, cm := modeRouteInSettings(chatSettings, m.Mode)
+		effProv, effMod := m.Provider, m.Model
+		pending := false
+		if hasPending {
+			pending = pendingModeRouteAffected(sim.entries, "modes", m.Mode)
+			if mergedSub != nil {
+				effProv, effMod = modeRouteInSettings(mergedSub, m.Mode)
+			}
+		} else if mergedSub != nil {
+			effProv, effMod = modeRouteInSettings(mergedSub, m.Mode)
+		}
 		modeItems = append(modeItems, protocol.ModeRouteItem{
 			Slot:            m.Mode,
-			Provider:        m.Provider,
-			Model:           m.Model,
+			Provider:        effProv,
+			Model:           effMod,
 			GlobalProvider:  gp,
 			GlobalModel:     gm,
 			ProjectProvider: pp,
 			ProjectModel:    pm,
+			ChatProvider:    cp,
+			ChatModel:       cm,
+			Pending:         pending,
 		})
 	}
 	subItems := make([]protocol.ModeRouteItem, 0, 4)
 	for _, m := range subDeps.ListModes() {
 		gp, gm := subagentRouteInSettings(globalSettings, m.Mode)
 		pp, pm := subagentRouteInSettings(projectSettings, m.Mode)
+		cp, cm := subagentRouteInSettings(chatSettings, m.Mode)
+		effProv, effMod := m.Provider, m.Model
+		pending := false
+		if hasPending {
+			pending = pendingModeRouteAffected(sim.entries, "subagents", m.Mode)
+			if mergedSub != nil {
+				effProv, effMod = subagentRouteInSettings(mergedSub, m.Mode)
+			}
+		} else if mergedSub != nil {
+			effProv, effMod = subagentRouteInSettings(mergedSub, m.Mode)
+		}
 		subItems = append(subItems, protocol.ModeRouteItem{
 			Slot:            m.Mode,
-			Provider:        m.Provider,
-			Model:           m.Model,
+			Provider:        effProv,
+			Model:           effMod,
 			GlobalProvider:  gp,
 			GlobalModel:     gm,
 			ProjectProvider: pp,
 			ProjectModel:    pm,
+			ChatProvider:    cp,
+			ChatModel:       cm,
+			Pending:         pending,
 		})
 	}
 	choices := mDeps.AllActiveModels()
@@ -312,22 +392,48 @@ func (s *Server) handleModesGet(_ context.Context, raw json.RawMessage) (any, er
 			IsClear:    c.IsClear,
 		})
 	}
-	orchActive, orchConfigured, orchSummary, _ := ms.app.OrchestratorStatus()
-	var mergedSub *config.Settings
-	if ms.eng != nil && ms.eng.Docs != nil {
-		mergedSub = ms.eng.Docs.Merged()
+	projectMerged := config.OverlaySettings(globalSettings, projectSettings)
+	if mergedSub != nil {
+		onOff := func(v bool) string {
+			if v {
+				return "on"
+			}
+			return "off"
+		}
+		header = fmt.Sprintf(
+			"research %s · coding %s · reviewer %s — switches in /settings",
+			onOff(config.ResearchSubagentsEnabled(mergedSub, nil)),
+			onOff(config.CodingSubagentsEnabled(mergedSub, nil)),
+			onOff(config.ReviewSubagentsEnabled(mergedSub, nil)),
+		)
 	}
 	return protocol.ModesGetResult{
 		ProjectAvailable:       mDeps.ProjectAvailable(),
 		OrchestratorEnabled:    orchActive,
 		OrchestratorConfigured: orchConfigured,
 		OrchestratorSummary:    orchSummary,
+		OrchestratorPending:    orchPending,
+		ChatOrchestrator:       orchestratorExplicitBool(chatSettings),
+		ProjectOrchestrator:    orchestratorExplicitBool(projectSettings),
+		GlobalOrchestrator:     orchestratorExplicitBool(globalSettings),
 		ResearchEnabled:        config.ResearchSubagentsEnabled(mergedSub, nil),
 		CodingEnabled:          config.CodingSubagentsEnabled(mergedSub, nil),
 		ReviewerEnabled:        config.ReviewSubagentsEnabled(mergedSub, nil),
+		ResearchProjectEnabled: config.ResearchSubagentsEnabled(projectMerged, nil),
+		CodingProjectEnabled:   config.CodingSubagentsEnabled(projectMerged, nil),
+		ReviewerProjectEnabled: config.ReviewSubagentsEnabled(projectMerged, nil),
+		ResearchGlobalEnabled:  config.ResearchSubagentsEnabled(globalSettings, nil),
+		CodingGlobalEnabled:    config.CodingSubagentsEnabled(globalSettings, nil),
+		ReviewerGlobalEnabled:  config.ReviewSubagentsEnabled(globalSettings, nil),
 		ResearchProjectOwned:   config.SubagentClassExplicitlySet(projectSettings, config.SubagentResearch),
 		CodingProjectOwned:     config.SubagentClassExplicitlySet(projectSettings, config.SubagentCoding),
 		ReviewerProjectOwned:   config.SubagentClassExplicitlySet(projectSettings, config.SubagentReviewer),
+		ResearchChatOwned:      config.SubagentClassExplicitlySet(chatSettings, config.SubagentResearch),
+		CodingChatOwned:        config.SubagentClassExplicitlySet(chatSettings, config.SubagentCoding),
+		ReviewerChatOwned:      config.SubagentClassExplicitlySet(chatSettings, config.SubagentReviewer),
+		ResearchPending:        hasPending && pendingModeRouteAffected(sim.entries, "subagents_enabled", string(config.SubagentResearch)),
+		CodingPending:          hasPending && pendingModeRouteAffected(sim.entries, "subagents_enabled", string(config.SubagentCoding)),
+		ReviewerPending:        hasPending && pendingModeRouteAffected(sim.entries, "subagents_enabled", string(config.SubagentReviewer)),
 		SubagentsHeader:        header,
 		Modes:                  modeItems,
 		Subagents:              subItems,
@@ -345,17 +451,17 @@ func (s *Server) handleModesSet(ctx context.Context, raw json.RawMessage) (any, 
 		return nil, err
 	}
 	rawTarget := strings.ToLower(strings.TrimSpace(in.Target))
-	if rawTarget != "" && rawTarget != "modes" && rawTarget != "subagents" {
+	if rawTarget != "" && rawTarget != "modes" && rawTarget != "subagents" && rawTarget != "subagents_enabled" && rawTarget != "orchestrator" {
 		return nil, &jsonrpc.RPCError{
 			Code:    jsonrpc.ErrInvalidParams,
-			Message: fmt.Sprintf("unknown modes/set target %q (expected \"modes\" or \"subagents\")", in.Target),
+			Message: fmt.Sprintf("unknown modes/set target %q (expected \"modes\", \"subagents\", \"subagents_enabled\", or \"orchestrator\")", in.Target),
 		}
 	}
 	deps := ms.app.ModesDialogDeps()
 	if rawTarget == "subagents" {
 		deps = ms.app.SubagentsDialogDeps()
 	}
-	scope, err := resolveEffectiveScope(in.Scope, deps.ProjectAvailable())
+	scope, err := resolveChatAwareScope(in.Scope, deps.ProjectAvailable())
 	if err != nil {
 		return nil, err
 	}
@@ -370,6 +476,10 @@ func (s *Server) handleModesSet(ctx context.Context, raw json.RawMessage) (any, 
 		if vErr != nil {
 			return nil, vErr
 		}
+		enabledVal := false
+		if in.Enabled != nil {
+			enabledVal = *in.Enabled
+		}
 		ms.stagePending(pendingEntry{
 			kind:       pendingKindModeRoute,
 			target:     target,
@@ -379,12 +489,43 @@ func (s *Server) handleModesSet(ctx context.Context, raw json.RawMessage) (any, 
 			scope:      scope,
 			clear:      clearSlot,
 			resetAll:   in.ResetAll,
+			enabled:    enabledVal,
 		})
 		ms.emitCurrentStatus()
 		return protocol.OKResult{OK: true, Deferred: true}, nil
 	}
 
 	ms.applyPendingNextTurnLocked(ctx)
+	if rawTarget == "orchestrator" {
+		if !in.Clear {
+			return nil, &jsonrpc.RPCError{
+				Code:    jsonrpc.ErrInvalidParams,
+				Message: "modes/set target \"orchestrator\" requires clear=true",
+			}
+		}
+		if _, err := ms.app.ClearOrchestratorOverride(ctx, scope); err != nil {
+			return nil, err
+		}
+		ms.emitCurrentStatus()
+		return protocol.OKResult{OK: true}, nil
+	}
+	if rawTarget == "subagents_enabled" {
+		target, slot, _, _, clearSlot, vErr := validateModesSetParams(ms.effectiveSettingsSnapshot(), in)
+		if vErr != nil {
+			return nil, vErr
+		}
+		_ = target
+		var val *bool
+		if !clearSlot {
+			v := *in.Enabled
+			val = &v
+		}
+		if err := ms.app.SetSubagentEnabled(ctx, config.SubagentClass(slot), val, scope); err != nil {
+			return nil, err
+		}
+		ms.emitCurrentStatus()
+		return protocol.OKResult{OK: true}, nil
+	}
 	var info string
 	switch {
 	case in.ResetAll:
@@ -470,4 +611,12 @@ func subagentRouteInSettings(s *config.Settings, slot string) (providerID, model
 		}
 	}
 	return "", ""
+}
+
+func orchestratorExplicitBool(s *config.Settings) *bool {
+	if s == nil || s.Sagittarius == nil || s.Sagittarius.Orchestrator == nil || s.Sagittarius.Orchestrator.Enabled == nil {
+		return nil
+	}
+	v := *s.Sagittarius.Orchestrator.Enabled
+	return &v
 }

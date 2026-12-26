@@ -446,7 +446,74 @@ func TestGoalOneAndDoneHidesCompletedBadgeAndAutoPausesOnStreamError(t *testing.
 		MaxTurns:  5,
 	})
 	cs := app.ComposerStatus()
-	if cs.GoalActive || cs.GoalStatusText != "" {
-		t.Fatalf("expected completed goal badge to hide, got GoalActive=%v GoalStatusText=%q", cs.GoalActive, cs.GoalStatusText)
+	if cs.GoalActive || cs.GoalStatusText != "" || cs.GoalReason != "" {
+		t.Fatalf("expected completed goal badge to hide, got GoalActive=%v GoalStatusText=%q GoalReason=%q", cs.GoalActive, cs.GoalStatusText, cs.GoalReason)
+	}
+}
+
+func TestComposerStatusGoalReason(t *testing.T) {
+	t.Parallel()
+
+	runner, err := NewRunner(RunnerConfig{
+		Generator: &fakeGenerator{},
+		Model:     "test-model",
+		WorkDir:   t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+	defer func() { _ = runner.Close() }()
+	app := &App{runner: runner}
+
+	longReason := strings.Repeat("x", maxGoalStatusReasonRunes+50)
+	cases := []struct {
+		name       string
+		lastReason string
+		note       string
+		want       string
+	}{
+		{
+			name:       "evaluator error only",
+			lastReason: "evaluator failed: malformed tool call",
+			want:       "evaluator failed: malformed tool call",
+		},
+		{
+			name: "note only",
+			note: "Canceled — run '/goal resume' to continue",
+			want: "Canceled — run '/goal resume' to continue",
+		},
+		{
+			name:       "distinct reason and note combined",
+			lastReason: "missing tests",
+			note:       "Paused by user",
+			want:       "missing tests\nPaused by user",
+		},
+		{
+			name:       "identical reason and note deduplicated",
+			lastReason: "same text",
+			note:       "same text",
+			want:       "same text",
+		},
+		{
+			name:       "long reason truncated cleanly",
+			lastReason: longReason,
+			want:       strings.Repeat("x", maxGoalStatusReasonRunes-1) + "…",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			runner.SetGoal(&goal.Goal{
+				Objective:  "test objective",
+				Status:     goal.StatusPaused,
+				TurnCount:  1,
+				MaxTurns:   10,
+				LastReason: tc.lastReason,
+				Note:       tc.note,
+			})
+			if got := app.ComposerStatus().GoalReason; got != tc.want {
+				t.Fatalf("ComposerStatus().GoalReason = %q (len %d), want %q (len %d)", got, len([]rune(got)), tc.want, len([]rune(tc.want)))
+			}
+		})
 	}
 }

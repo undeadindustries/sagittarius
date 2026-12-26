@@ -78,7 +78,8 @@ func (m Model) settingsHeading() string {
 }
 
 // settingRows shows a value set in the selected scope as "= v" and, in the
-// project view, a global value it inherits as "(global: v)".
+// chat or project view, a lower-tier value it inherits as "(project: v)" or
+// "(global: v)".
 func (m Model) settingRows() []string {
 	dim := m.th.Dim
 	rows := make([]string, len(m.settingItems))
@@ -88,7 +89,11 @@ func (m Model) settingRows() []string {
 			if v := m.settingValues[item.key]; v != "" {
 				label += dim.Render("  = " + v)
 			} else if v := m.inheritedValues[item.key]; v != "" {
-				label += dim.Render("  (global: " + v + ")")
+				src := m.inheritedSources[item.key]
+				if src == "" {
+					src = "global"
+				}
+				label += dim.Render("  (" + src + ": " + v + ")")
 			}
 		}
 		rows[i] = overlay.Row(m.th, label, i == m.cursor)

@@ -286,8 +286,8 @@ func (r *Runner) runAgentLoop(ctx context.Context, userInput string, out chan<- 
 		close(out)
 	}()
 
-	gen, err := r.generator()
-	if err != nil {
+	var gen provider.ContentGenerator
+	if _, err := r.generator(); err != nil {
 		out <- ui.StreamEvent{Type: ui.StreamError, Err: err}
 		return
 	}
@@ -342,6 +342,12 @@ func (r *Runner) runAgentLoop(ctx context.Context, userInput string, out chan<- 
 
 outerLoop:
 	for {
+		var genErr error
+		gen, genErr = r.generator()
+		if genErr != nil {
+			out <- ui.StreamEvent{Type: ui.StreamError, Err: genErr}
+			return
+		}
 		for round := 0; uncapped || round < maxRounds; round++ {
 			if err := ctx.Err(); err != nil {
 				r.verboseLog.LogError(err)

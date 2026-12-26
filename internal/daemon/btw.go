@@ -106,14 +106,17 @@ func (s *Server) handleSessionFork(ctx context.Context, raw json.RawMessage) (an
 		}
 	}
 
+	parentChatSettings := parentMS.eng.Runner.ChatSettings()
 	modelOverride := ""
-	if m := strings.TrimSpace(parentMS.eng.Runner.Model()); m != "" && m != agent.PlaceholderModel() {
-		activeProv := config.NormalizeProviderID(parentMS.eng.Runner.ActiveProviderID())
-		baseProv := config.NormalizeProviderID(parentMS.eng.BaseProviderID)
-		if activeProv != "" && activeProv != baseProv {
-			modelOverride = activeProv + "/" + m
-		} else {
-			modelOverride = m
+	if parentMS.eng.Runner.ModelPinned() {
+		if m := strings.TrimSpace(parentMS.eng.Runner.Model()); m != "" && m != agent.PlaceholderModel() {
+			activeProv := config.NormalizeProviderID(parentMS.eng.Runner.ActiveProviderID())
+			baseProv := config.NormalizeProviderID(parentMS.eng.BaseProviderID)
+			if activeProv != "" && activeProv != baseProv {
+				modelOverride = activeProv + "/" + m
+			} else {
+				modelOverride = m
+			}
 		}
 	}
 
@@ -136,6 +139,7 @@ func (s *Server) handleSessionFork(ctx context.Context, raw json.RawMessage) (an
 		branchedDuringTurn:    snap.BranchedDuringTurn,
 		initialHistory:        snap.Messages,
 		initialSummary:        title,
+		initialChatSettings:   parentChatSettings,
 		autoDenyConfirmations: in.AutoDenyConfirmations,
 	}
 
@@ -166,6 +170,7 @@ func (s *Server) handleSessionFork(ctx context.Context, raw json.RawMessage) (an
 			BranchedFromPreview: preview,
 			BranchedDuringTurn:  snap.BranchedDuringTurn,
 			SessionGrants:       parentMS.eng.Runner.SessionGrants(),
+			ChatSettings:        parentChatSettings,
 		}
 		path, err := session.WriteHistoryWithMeta(chatsDir, meta, snap.Messages)
 		if err != nil {

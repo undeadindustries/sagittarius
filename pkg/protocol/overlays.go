@@ -231,10 +231,12 @@ type ActiveModelItem struct {
 	SwitchWarning    string            `json:"switchWarning,omitempty"`
 	GlobalSettings   map[string]string `json:"globalSettings,omitempty"`
 	ProjectSettings  map[string]string `json:"projectSettings,omitempty"`
+	ChatSettings     map[string]string `json:"chatSettings,omitempty"`
 	CapabilityHint   string            `json:"capabilityHint,omitempty"`
 	ReasoningEfforts []string          `json:"reasoningEfforts,omitempty"`
 	DefaultEffort    string            `json:"defaultEffort,omitempty"`
 	ReasoningKnown   bool              `json:"reasoningKnown,omitempty"`
+	Pending          bool              `json:"pending,omitempty"`
 }
 
 // ModelsListResult returns all activated models across providers, together
@@ -246,6 +248,7 @@ type ModelsListResult struct {
 	OrchestratorEnabled    bool              `json:"orchestratorEnabled,omitempty"`
 	OrchestratorConfigured bool              `json:"orchestratorConfigured,omitempty"`
 	OrchestratorSummary    string            `json:"orchestratorSummary,omitempty"`
+	OrchestratorPending    bool              `json:"orchestratorPending,omitempty"`
 	AgentTargetProviderID  string            `json:"agentTargetProviderId,omitempty"`
 	AgentTargetModel       string            `json:"agentTargetModel,omitempty"`
 	AgentTargetFromMode    bool              `json:"agentTargetFromMode,omitempty"`
@@ -301,6 +304,9 @@ type ModeRouteItem struct {
 	GlobalModel     string `json:"globalModel,omitempty"`
 	ProjectProvider string `json:"projectProvider,omitempty"`
 	ProjectModel    string `json:"projectModel,omitempty"`
+	ChatProvider    string `json:"chatProvider,omitempty"`
+	ChatModel       string `json:"chatModel,omitempty"`
+	Pending         bool   `json:"pending,omitempty"`
 }
 
 // ModeModelChoice describes one selectable (provider, model) option in /modes
@@ -319,20 +325,36 @@ type ModesGetResult struct {
 	OrchestratorEnabled    bool              `json:"orchestratorEnabled,omitempty"`
 	OrchestratorConfigured bool              `json:"orchestratorConfigured,omitempty"`
 	OrchestratorSummary    string            `json:"orchestratorSummary,omitempty"`
+	OrchestratorPending    bool              `json:"orchestratorPending,omitempty"`
+	ChatOrchestrator       *bool             `json:"chatOrchestrator,omitempty"`
+	ProjectOrchestrator    *bool             `json:"projectOrchestrator,omitempty"`
+	GlobalOrchestrator     *bool             `json:"globalOrchestrator,omitempty"`
 	ResearchEnabled        bool              `json:"researchEnabled"`
 	CodingEnabled          bool              `json:"codingEnabled"`
 	ReviewerEnabled        bool              `json:"reviewerEnabled"`
+	ResearchProjectEnabled bool              `json:"researchProjectEnabled"`
+	CodingProjectEnabled   bool              `json:"codingProjectEnabled"`
+	ReviewerProjectEnabled bool              `json:"reviewerProjectEnabled"`
+	ResearchGlobalEnabled  bool              `json:"researchGlobalEnabled"`
+	CodingGlobalEnabled    bool              `json:"codingGlobalEnabled"`
+	ReviewerGlobalEnabled  bool              `json:"reviewerGlobalEnabled"`
 	ResearchProjectOwned   bool              `json:"researchProjectOwned,omitempty"`
 	CodingProjectOwned     bool              `json:"codingProjectOwned,omitempty"`
 	ReviewerProjectOwned   bool              `json:"reviewerProjectOwned,omitempty"`
+	ResearchChatOwned      bool              `json:"researchChatOwned,omitempty"`
+	CodingChatOwned        bool              `json:"codingChatOwned,omitempty"`
+	ReviewerChatOwned      bool              `json:"reviewerChatOwned,omitempty"`
+	ResearchPending        bool              `json:"researchPending,omitempty"`
+	CodingPending          bool              `json:"codingPending,omitempty"`
+	ReviewerPending        bool              `json:"reviewerPending,omitempty"`
 	SubagentsHeader        string            `json:"subagentsHeader,omitempty"`
 	Modes                  []ModeRouteItem   `json:"modes"`
 	Subagents              []ModeRouteItem   `json:"subagents"`
 	ActiveModels           []ModeModelChoice `json:"activeModels"`
 }
 
-// ModesSetParams sets, clears, or resets routing overrides for Target ("modes"
-// or "subagents").
+// ModesSetParams sets, clears, or resets routing overrides for Target ("modes",
+// "subagents", "subagents_enabled", or "orchestrator").
 type ModesSetParams struct {
 	SessionID  string `json:"sessionId"`
 	Target     string `json:"target"`
@@ -342,6 +364,7 @@ type ModesSetParams struct {
 	Scope      string `json:"scope,omitempty"`
 	Clear      bool   `json:"clear,omitempty"`
 	ResetAll   bool   `json:"resetAll,omitempty"`
+	Enabled    *bool  `json:"enabled,omitempty"`
 }
 
 // MCPServerForm carries the editable configuration fields for an MCP server.

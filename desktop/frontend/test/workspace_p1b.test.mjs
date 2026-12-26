@@ -16,6 +16,8 @@ async function loadWorkspaceHelpers() {
         defaultPopoverScopeForWorkspace,
         filterActiveModels,
         goalBadgeChoices,
+        goalBadgeModalBody,
+        goalBadgeTooltip,
         grillBadgeChoices,
       } from "./workspace.ts";
       export {
@@ -45,6 +47,8 @@ const {
   defaultPopoverScopeForWorkspace,
   filterActiveModels,
   goalBadgeChoices,
+  goalBadgeModalBody,
+  goalBadgeTooltip,
   grillBadgeChoices,
   resolveGlobalActiveModels,
   resolveScopedActiveModels,
@@ -132,6 +136,30 @@ test("goalBadgeChoices and grillBadgeChoices switch Pause vs Resume based on sta
   assert.deepEqual(
     grillBadgeChoices("Grill 3 - paused").map((c) => c.id),
     ["resume", "done", "clear"],
+  );
+});
+
+test("goalBadgeTooltip and goalBadgeModalBody surface pause/evaluator reasons", () => {
+  assert.equal(goalBadgeTooltip(), "Manage active goal (/goal)");
+  assert.equal(goalBadgeTooltip("   "), "Manage active goal (/goal)");
+  assert.equal(
+    goalBadgeTooltip("evaluator failed: malformed tool call"),
+    "Manage active goal (/goal)\nevaluator failed: malformed tool call",
+  );
+  const longReason = "r".repeat(300);
+  const tooltip = goalBadgeTooltip(longReason);
+  assert.ok(tooltip.startsWith("Manage active goal (/goal)\n"));
+  assert.ok(tooltip.endsWith("…"));
+  assert.equal(tooltip.split("\n")[1].length, 240);
+
+  assert.equal(goalBadgeModalBody("Goal 1/500 — paused", false), "Goal 1/500 — paused");
+  assert.equal(
+    goalBadgeModalBody("Goal 1/500 — paused", false, "evaluator failed: HTTP 404"),
+    "Goal 1/500 — paused\n\nReason: evaluator failed: HTTP 404",
+  );
+  assert.equal(
+    goalBadgeModalBody("Goal 1/500 — active", true, "still checking"),
+    "Goal 1/500 — active\n\nReason: still checking\n\nActive turn running — Pause or Stop first before marking done or clearing.",
   );
 });
 

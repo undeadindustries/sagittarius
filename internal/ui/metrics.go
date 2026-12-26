@@ -155,6 +155,10 @@ type ComposerStatus struct {
 	// GoalSpecPath holds the workspace-relative spec path when a goal has a
 	// generated specification document (e.g. docs/plans/<slug>-goal.md).
 	GoalSpecPath string
+	// GoalReason carries the latest evaluator/pause/block reason for the active
+	// or paused goal so UI surfaces can explain why a goal paused or stalled
+	// even after a session reload or tab switch.
+	GoalReason string
 	// GrillActive is true if there is a grill-me session currently active or paused.
 	GrillActive bool
 	// GrillStatusText summarizes the grill state (e.g. "Grill: 3 questions").

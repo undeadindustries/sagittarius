@@ -66,18 +66,35 @@ func TestModesDialogScopeByProjectAvailability(t *testing.T) {
 	tests := []struct {
 		name             string
 		projectAvailable bool
+		tabPresses       int
 		wantScope        config.SettingScope
 		wantScopeVisible bool
 	}{
 		{
-			name:             "without project tier saves clear and reset to global",
+			name:             "without project tier defaults to chat and shows Chat/Global toggle",
 			projectAvailable: false,
-			wantScope:        config.ScopeGlobal,
-			wantScopeVisible: false,
+			tabPresses:       0,
+			wantScope:        config.ScopeChat,
+			wantScopeVisible: true,
 		},
 		{
-			name:             "with project tier defaults to project",
+			name:             "without project tier Tab switches from chat to global",
+			projectAvailable: false,
+			tabPresses:       1,
+			wantScope:        config.ScopeGlobal,
+			wantScopeVisible: true,
+		},
+		{
+			name:             "with project tier defaults to chat",
 			projectAvailable: true,
+			tabPresses:       0,
+			wantScope:        config.ScopeChat,
+			wantScopeVisible: true,
+		},
+		{
+			name:             "with project tier Tab cycles chat -> project -> global",
+			projectAvailable: true,
+			tabPresses:       1,
 			wantScope:        config.ScopeProject,
 			wantScopeVisible: true,
 		},
@@ -99,6 +116,13 @@ func TestModesDialogScopeByProjectAvailability(t *testing.T) {
 			view := m.View()
 			if gotVisible := strings.Contains(view, "Save to:"); gotVisible != tt.wantScopeVisible {
 				t.Fatalf("scope bar visible = %v, want %v", gotVisible, tt.wantScopeVisible)
+			}
+			for range tt.tabPresses {
+				var tCmd tea.Cmd
+				m, tCmd = m.Update(tea.KeyMsg{Type: tea.KeyTab})
+				if tCmd != nil {
+					m, _ = m.Update(tCmd())
+				}
 			}
 
 			// 1. Set override on first row: Enter opens picker (cursor 0 is clear sentinel), Down selects model, Enter applies.
