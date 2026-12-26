@@ -377,6 +377,22 @@
     "defaultValue": "true"
   },
   {
+    "label": "Team Lead",
+    "kind": "header"
+  },
+  {
+    "key": "sagittarius.team.requirePlanBeforeEdits",
+    "label": "Require plan before member edits",
+    "kind": "bool",
+    "defaultValue": "true"
+  },
+  {
+    "key": "sagittarius.team.maxMemberTurns",
+    "label": "Max delegated member turns",
+    "kind": "int",
+    "defaultValue": "60"
+  },
+  {
     "label": "Web",
     "kind": "header"
   },

@@ -326,8 +326,11 @@ func (a *App) HandleInput(ctx context.Context, input string) (<-chan ui.StreamEv
 	return a.runner.RunTurn(ctx, input)
 }
 
-// HandlePrompt implements ui.PromptApp for multimodal turns.
+// HandlePrompt implements ui.PromptApp for multimodal and origin-tagged turns.
 func (a *App) HandlePrompt(ctx context.Context, prompt ui.Prompt) (<-chan ui.StreamEvent, error) {
+	if prompt.Origin != "" {
+		return a.runner.RunTurnParts(ctx, prompt)
+	}
 	if len(prompt.Images) == 0 || slash.IsBangInput(prompt.Text) || slash.IsSlashInput(prompt.Text) {
 		return a.HandleInput(ctx, prompt.Text)
 	}

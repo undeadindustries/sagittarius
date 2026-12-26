@@ -41,6 +41,7 @@ func HasRoutingOverrides(cfg *SagittariusSettings) bool {
 			cfg.Modes.Plan,
 			cfg.Modes.Ask,
 			cfg.Modes.Debug,
+			cfg.Modes.TeamLead,
 		} {
 			if mc != nil && (strings.TrimSpace(mc.Model) != "" || strings.TrimSpace(mc.Provider) != "") {
 				return true
@@ -120,6 +121,9 @@ func orchestratorSummaryParts(cfg *SagittariusSettings) []string {
 		}
 		if cfg.Modes.Debug != nil {
 			appendSlot("Debug", cfg.Modes.Debug.Provider, cfg.Modes.Debug.Model)
+		}
+		if cfg.Modes.TeamLead != nil {
+			appendSlot("Team Lead", cfg.Modes.TeamLead.Provider, cfg.Modes.TeamLead.Model)
 		}
 	}
 	if cfg.Subagents != nil {

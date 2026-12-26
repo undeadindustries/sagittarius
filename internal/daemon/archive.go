@@ -83,6 +83,7 @@ func (s *Server) handleSessionArchive(ctx context.Context, raw json.RawMessage) 
 		ms.opMu.Unlock()
 
 		if in.Archived {
+			s.team.OnSessionClosing(ms.id)
 			if closeErr := ms.Close("archived"); closeErr != nil {
 				slog.Warn("daemon: close archived session failed", "session", sid, "err", closeErr)
 			}

@@ -10,6 +10,7 @@ export type SlashIconKind =
   | "ask"
   | "debug"
   | "agent"
+  | "team"
   | "grill"
   | "goal"
   | "btw"
@@ -24,7 +25,7 @@ export type SlashIconKind =
 
 export type SlashItemKind = "command" | "skill";
 export type SlashSelectBehavior = "chip" | "immediate";
-export type ModeTarget = "plan" | "ask" | "debug" | "agent";
+export type ModeTarget = "plan" | "ask" | "debug" | "agent" | "team-lead";
 
 /** One inline pill currently mounted inside the composer input box. */
 export interface ComposerSlashChip {
@@ -81,6 +82,7 @@ const MODE_SHORTCUTS: Readonly<Record<string, ModeTarget>> = {
   ask: "ask",
   debug: "debug",
   agent: "agent",
+  "team-lead": "team-lead",
 };
 
 /**
@@ -92,6 +94,7 @@ const CHIP_WORKFLOW_OPS = new Set<string>([
   "ask",
   "debug",
   "agent",
+  "team-lead",
   "proceed",
   "goal",
   "goal start",
@@ -108,6 +111,7 @@ const DEFAULT_PRIORITY_OPS: readonly string[] = [
   "plan",
   "grill",
   "goal",
+  "team-lead",
   "btw",
   "ask",
   "debug",
@@ -149,6 +153,15 @@ export function iconKindForCommand(opPath: string): SlashIconKind {
   if (root === "ask" || norm === "mode ask") return "ask";
   if (root === "debug" || norm === "mode debug") return "debug";
   if (root === "agent" || norm === "mode agent") return "agent";
+  if (
+    root === "team-lead" ||
+    root === "team" ||
+    root === "takeover" ||
+    norm === "mode team-lead" ||
+    norm === "mode lead"
+  ) {
+    return "team";
+  }
   if (root === "grill") return "grill";
   if (root === "goal") return "goal";
   if (root === "btw") return "btw";
@@ -549,10 +562,11 @@ const VALID_SLASH_ICON_KINDS = new Set<SlashIconKind>([
   "tools",
   "info",
   "memory",
+  "team",
   "command",
 ]);
 
-const VALID_MODE_TARGETS = new Set<ModeTarget>(["plan", "ask", "debug", "agent"]);
+const VALID_MODE_TARGETS = new Set<ModeTarget>(["plan", "ask", "debug", "agent", "team-lead"]);
 
 function parseDraftChip(raw: unknown): ComposerSlashChip | null {
   if (!raw || typeof raw !== "object") return null;

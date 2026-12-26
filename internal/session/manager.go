@@ -297,8 +297,9 @@ func convertMessagesToProviderHistory(messages []MessageRecord) []provider.Messa
 				continue
 			}
 			history = append(history, provider.Message{
-				Role:  provider.RoleUser,
-				Parts: parts,
+				Role:   provider.RoleUser,
+				Origin: msg.Origin,
+				Parts:  parts,
 			})
 
 		case MessageTypeModel:
@@ -481,6 +482,7 @@ func messageToRecord(msg provider.Message) MessageRecord {
 	rec := MessageRecord{
 		ID:        newID(),
 		Timestamp: now(),
+		Origin:    msg.Origin,
 		Content:   providerPartsToParts(msg.Parts),
 	}
 	if msg.Role == provider.RoleModel {

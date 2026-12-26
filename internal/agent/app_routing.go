@@ -521,6 +521,48 @@ func (h *appHooks) SetInteractionMode(ctx context.Context, mode modes.Mode) (str
 	if h.app == nil || h.app.runner == nil {
 		return "", fmt.Errorf("runner not available")
 	}
+	if h.app.runner.IsLeasedMember() {
+		title := "Team Lead"
+		if tc := h.app.runner.TeamController(); tc != nil && tc.LeasedByTitle() != "" {
+			title = tc.LeasedByTitle()
+		}
+		return "", fmt.Errorf("session is controlled by %s; click Take Over or run /takeover first", title)
+	}
+	return h.app.setInteractionModeInternal(ctx, mode)
+}
+
+// SetInteractionModeByLead switches mode on behalf of the daemon TeamCoordinator
+// (allowing mode transitions on leased Team Members while keeping Orchestrator
+// provider/model routing identical to human mode switches).
+func (a *App) SetInteractionModeByLead(ctx context.Context, mode modes.Mode) (string, error) {
+	if a == nil || a.runner == nil {
+		return "", fmt.Errorf("runner not available")
+	}
+	return a.setInteractionModeInternal(ctx, mode)
+}
+
+func (a *App) setInteractionModeInternal(ctx context.Context, mode modes.Mode) (string, error) {
+	if a == nil || a.runner == nil {
+		return "", fmt.Errorf("runner not available")
+	}
+	prevMode := a.runner.InteractionMode()
+	if prevMode == modes.ModeTeamLead && mode != modes.ModeTeamLead {
+		if tc := a.runner.TeamController(); tc != nil {
+			if err := tc.ReleaseMember(ctx, TeamReleaseMemberReq{MemberID: "all"}); err != nil {
+				return "", fmt.Errorf("release team members before leaving team-lead mode: %w", err)
+			}
+		}
+	}
+	if mode == modes.ModeTeamLead {
+		tc := a.runner.TeamController()
+		if tc == nil {
+			return "", ErrNoTeamController
+		}
+		if err := tc.EnsureInitialized(ctx); err != nil {
+			return "", err
+		}
+	}
+	h := &appHooks{app: a}
 
 	// Every explicit mode switch (including agent -> agent via /agent, /mode
 	// agent, or modes.agent edits) clears any session-ephemeral plan-execution
@@ -666,7 +708,7 @@ func (a *App) resetModeOverrides(ctx context.Context, scope config.SettingScope)
 	if scope == config.ScopeProject && !a.docs.ProjectAvailable() {
 		return "", fmt.Errorf("save project settings: %w", config.ErrNoProjectScope)
 	}
-	modeNames := []string{"agent", "ask", "debug", "plan"}
+	modeNames := []string{"agent", "ask", "debug", "plan", "team-lead"}
 	var modesCfg *config.SagittariusModes
 	if doc := a.scopeDocument(scope); doc != nil && doc.Sagittarius != nil {
 		modesCfg = doc.Sagittarius.Modes
@@ -699,12 +741,12 @@ func (a *App) resetModeOverrides(ctx context.Context, scope config.SettingScope)
 // override for the mode they are currently in. This ensures the main screen
 // reflects the change immediately without requiring them to switch modes.
 func (a *App) maybeRebuildActiveMode(ctx context.Context, modifiedModeName string) {
-	if a.runner == nil || a.deps.Hooks == nil {
+	if a.runner == nil {
 		return
 	}
 	currentMode := a.runner.InteractionMode()
 	if strings.EqualFold(currentMode.String(), modifiedModeName) {
-		_, _ = a.deps.Hooks.SetInteractionMode(ctx, currentMode)
+		_, _ = a.setInteractionModeInternal(ctx, currentMode)
 		return
 	}
 	if strings.EqualFold(modifiedModeName, modes.ModeAgent.String()) {

@@ -1018,6 +1018,9 @@
         "lspSessionId": {
           "type": "string"
         },
+        "origin": {
+          "type": "string"
+        },
         "overflow": {
           "type": "boolean"
         },
@@ -3215,6 +3218,9 @@
         "kind": {
           "type": "string"
         },
+        "memberName": {
+          "type": "string"
+        },
         "oneShotOnly": {
           "type": "boolean"
         },
@@ -3229,6 +3235,9 @@
         },
         "recommended": {
           "type": "integer"
+        },
+        "sessionId": {
+          "type": "string"
         },
         "text": {
           "type": "string"
@@ -4655,6 +4664,25 @@
       ],
       "type": "object"
     },
+    "ProjectLockInfo": {
+      "additionalProperties": false,
+      "properties": {
+        "leadSessionId": {
+          "type": "string"
+        },
+        "leadTitle": {
+          "type": "string"
+        },
+        "teamId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "leadSessionId",
+        "teamId"
+      ],
+      "type": "object"
+    },
     "ProjectOpenParams": {
       "additionalProperties": false,
       "properties": {
@@ -5920,8 +5948,14 @@
         "hostId": {
           "type": "string"
         },
+        "isTeamLead": {
+          "type": "boolean"
+        },
         "latestSeq": {
           "type": "integer"
+        },
+        "leasedBySessionId": {
+          "type": "string"
         },
         "loadedMemoryFiles": {
           "items": {
@@ -5961,6 +5995,9 @@
         },
         "status": {
           "$ref": "#/$defs/StatusSnapshot"
+        },
+        "teamMemberName": {
+          "type": "string"
         },
         "yolo": {
           "type": "boolean"
@@ -6360,6 +6397,12 @@
         "hostId": {
           "type": "string"
         },
+        "isTeamLead": {
+          "type": "boolean"
+        },
+        "leasedBySessionId": {
+          "type": "string"
+        },
         "live": {
           "type": "boolean"
         },
@@ -6388,6 +6431,9 @@
           "type": "boolean"
         },
         "slug": {
+          "type": "string"
+        },
+        "teamMemberName": {
           "type": "string"
         },
         "temporary": {
@@ -6750,6 +6796,9 @@
         "hostState": {
           "type": "string"
         },
+        "leasedBy": {
+          "$ref": "#/$defs/TeamLeaseInfo"
+        },
         "left": {
           "type": "string"
         },
@@ -6783,6 +6832,9 @@
         "pendingChangesCount": {
           "type": "integer"
         },
+        "projectLockedBy": {
+          "$ref": "#/$defs/ProjectLockInfo"
+        },
         "provider": {
           "type": "string"
         },
@@ -6812,6 +6864,9 @@
         },
         "systemPromptId": {
           "type": "string"
+        },
+        "team": {
+          "$ref": "#/$defs/TeamLeadStatus"
         },
         "temporary": {
           "type": "boolean"
@@ -6886,6 +6941,258 @@
       },
       "required": [
         "active"
+      ],
+      "type": "object"
+    },
+    "TeamConfigureParams": {
+      "additionalProperties": false,
+      "properties": {
+        "attachRoleName": {
+          "type": "string"
+        },
+        "attachSessionId": {
+          "type": "string"
+        },
+        "grantHostId": {
+          "type": "string"
+        },
+        "grantRoot": {
+          "type": "string"
+        },
+        "releaseMember": {
+          "type": "string"
+        },
+        "requirePlanBeforeEdits": {
+          "type": "boolean"
+        },
+        "revokeHostId": {
+          "type": "string"
+        },
+        "revokeRoot": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "TeamConfigureResult": {
+      "additionalProperties": false,
+      "properties": {
+        "status": {
+          "$ref": "#/$defs/StatusSnapshot"
+        }
+      },
+      "required": [
+        "status"
+      ],
+      "type": "object"
+    },
+    "TeamLeadStatus": {
+      "additionalProperties": false,
+      "properties": {
+        "grants": {
+          "items": {
+            "$ref": "#/$defs/TeamWorkspaceGrant"
+          },
+          "type": "array"
+        },
+        "maxMemberTurns": {
+          "type": "integer"
+        },
+        "memberTurnsUsed": {
+          "type": "integer"
+        },
+        "members": {
+          "items": {
+            "$ref": "#/$defs/TeamMemberSummary"
+          },
+          "type": "array"
+        },
+        "pendingConfirms": {
+          "items": {
+            "$ref": "#/$defs/TeamPendingConfirm"
+          },
+          "type": "array"
+        },
+        "requirePlanBeforeEdits": {
+          "type": "boolean"
+        },
+        "teamId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "maxMemberTurns",
+        "memberTurnsUsed",
+        "requirePlanBeforeEdits",
+        "teamId"
+      ],
+      "type": "object"
+    },
+    "TeamLeaseInfo": {
+      "additionalProperties": false,
+      "properties": {
+        "leadSessionId": {
+          "type": "string"
+        },
+        "leadTitle": {
+          "type": "string"
+        },
+        "memberName": {
+          "type": "string"
+        },
+        "planApproved": {
+          "type": "boolean"
+        },
+        "requirePlanBeforeEdits": {
+          "type": "boolean"
+        },
+        "teamId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "leadSessionId",
+        "requirePlanBeforeEdits",
+        "teamId"
+      ],
+      "type": "object"
+    },
+    "TeamMemberSummary": {
+      "additionalProperties": false,
+      "properties": {
+        "approvedPlanPath": {
+          "type": "string"
+        },
+        "hostId": {
+          "type": "string"
+        },
+        "mode": {
+          "type": "string"
+        },
+        "model": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "orchestrator": {
+          "type": "boolean"
+        },
+        "pendingApprovals": {
+          "type": "integer"
+        },
+        "planApproved": {
+          "type": "boolean"
+        },
+        "provider": {
+          "type": "string"
+        },
+        "root": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        },
+        "state": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "mode",
+        "name",
+        "root",
+        "sessionId",
+        "state"
+      ],
+      "type": "object"
+    },
+    "TeamPendingConfirm": {
+      "additionalProperties": false,
+      "properties": {
+        "hostId": {
+          "type": "string"
+        },
+        "interaction": {
+          "$ref": "#/$defs/InteractionPayload"
+        },
+        "memberName": {
+          "type": "string"
+        },
+        "memberSessionId": {
+          "type": "string"
+        },
+        "root": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "interaction",
+        "memberName",
+        "memberSessionId",
+        "root"
+      ],
+      "type": "object"
+    },
+    "TeamTakeOverParams": {
+      "additionalProperties": false,
+      "properties": {
+        "cancelTurn": {
+          "type": "boolean"
+        },
+        "hostId": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        },
+        "unlockRoot": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "TeamTakeOverResult": {
+      "additionalProperties": false,
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "status": {
+          "$ref": "#/$defs/StatusSnapshot"
+        }
+      },
+      "required": [
+        "ok"
+      ],
+      "type": "object"
+    },
+    "TeamWorkspaceGrant": {
+      "additionalProperties": false,
+      "properties": {
+        "activeTurnSessionId": {
+          "type": "string"
+        },
+        "hostId": {
+          "type": "string"
+        },
+        "lockedById": {
+          "type": "string"
+        },
+        "root": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "root"
       ],
       "type": "object"
     },
@@ -7230,6 +7537,9 @@
           "type": "integer"
         },
         "messageId": {
+          "type": "string"
+        },
+        "origin": {
           "type": "string"
         },
         "plan": {

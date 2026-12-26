@@ -60,6 +60,7 @@ type FunctionResponse struct {
 // to an incompatible endpoint.
 type Message struct {
 	Role     Role
+	Origin   string
 	Parts    []Part
 	Provider string
 	Model    string

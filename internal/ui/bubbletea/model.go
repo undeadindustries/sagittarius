@@ -93,6 +93,7 @@ type scrollRole int
 
 const (
 	roleUser scrollRole = iota
+	roleTeamLead
 	roleResponse
 	roleInfo
 	roleError
@@ -262,6 +263,12 @@ type model struct {
 	// card renders the numbered menu in scrollback until the user picks a
 	// choice. The decision is once / session / deny.
 	confirmReply chan ui.ConfirmDecision
+	// confirmCard is the specific tool card currently awaiting confirmation
+	// (distinct from activeCard when a mirrored Team Member confirm arrives).
+	confirmCard *toolCard
+	// pendingConfirms queues additional StreamToolConfirm events that arrive
+	// while another confirmation prompt is already on screen.
+	pendingConfirms []ui.StreamEvent
 	// confirmChoice is the highlighted option in the confirming card's menu
 	// (0=once, 1=session, 2=no; or 0=once, 1=no when confirmOneShot is true).
 	confirmChoice int

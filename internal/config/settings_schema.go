@@ -493,6 +493,22 @@ func SettingsSchema(docs *Documents) []SettingDescriptor {
 			Kind:         KindBool,
 		},
 
+		{Label: "Team Lead", Kind: KindHeader},
+		{
+			Key:          "sagittarius.team.requirePlanBeforeEdits",
+			Label:        "Require plan before member edits",
+			Description:  "Require Team Members to write and get Team Lead approval on a plan before entering agent or debug mode",
+			DefaultValue: fmtSchemaBool(DefaultTeamRequirePlanBeforeEdits),
+			Kind:         KindBool,
+		},
+		{
+			Key:          "sagittarius.team.maxMemberTurns",
+			Label:        "Max delegated member turns",
+			Description:  "Cap on delegated Team Member turns per Team Lead session before pausing for check-in (default 60, 0 = unlimited)",
+			DefaultValue: strconv.Itoa(DefaultTeamMaxMemberTurns),
+			Kind:         KindInt,
+		},
+
 		{Label: "Web", Kind: KindHeader},
 		{
 			Key:          "sagittarius.web.searchEnabled",

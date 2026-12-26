@@ -186,6 +186,11 @@ type ComposerStatus struct {
 	// RemoteHostState reports the live SSH link state ("ready", "reconnecting",
 	// "down", "connecting") for a remote workspace.
 	RemoteHostState string
+	// TeamStatusText summarizes active Team Lead state (e.g. "Team: 3 members · 2 projects").
+	TeamStatusText string
+	// LeasedStatusText reports when this session is controlled by a Team Lead
+	// or sits in a write-locked project (e.g. "Leased by Team Lead (/takeover)").
+	LeasedStatusText string
 }
 
 // ComposerStatusProvider is an optional capability the TUI uses to render the

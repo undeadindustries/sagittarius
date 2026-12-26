@@ -620,3 +620,72 @@ func TestStreamToolConfirmContinueSessionSettles(t *testing.T) {
 		t.Errorf("card body = %q, want %q", m.activeCard.body, continueSessionBody)
 	}
 }
+
+func TestMirroredConfirmCardLifecycleAndQueue(t *testing.T) {
+	m := newTestModel()
+	m.width = 100
+	m.height = 30
+
+	// Start a Lead tool card so we verify mirrored confirms do not hijack it.
+	m.startToolCard(ui.StreamEvent{Type: ui.StreamToolStart, ToolName: "team_wait", ToolCallID: "lead-wait-1", Text: "waiting"})
+	leadCard := m.activeCard
+
+	reply1 := make(chan ui.ConfirmDecision, 1)
+	reply2 := make(chan ui.ConfirmDecision, 1)
+
+	m.handleStream(ui.StreamEvent{
+		Type:            ui.StreamToolConfirm,
+		ToolName:        wireWriteFile,
+		ToolCallID:      "mem-call-1",
+		Diff:            "@@ -1 +1 @@\n-old\n+new\n",
+		MemberName:      "coder",
+		MirroredConfirm: true,
+		ConfirmReply:    reply1,
+	})
+	m.handleStream(ui.StreamEvent{
+		Type:            ui.StreamToolConfirm,
+		ToolName:        wireShell,
+		ToolCallID:      "mem-call-2",
+		Text:            "go test ./...",
+		MemberName:      "qa",
+		MirroredConfirm: true,
+		ConfirmReply:    reply2,
+	})
+
+	if leadCard.phase != toolRunning {
+		t.Fatalf("expected Lead's own tool card to remain toolRunning, got %v", leadCard.phase)
+	}
+	if m.confirmCard == nil || m.confirmCard == leadCard {
+		t.Fatal("expected mirrored confirm to allocate a dedicated toolCard")
+	}
+	if len(m.pendingConfirms) != 1 {
+		t.Fatalf("expected 1 queued confirm, got %d", len(m.pendingConfirms))
+	}
+	rendered := strings.Join(m.toolConfirmBody(m.confirmCard, 80), "\n")
+	if !strings.Contains(rendered, "[Team member: coder]") {
+		t.Fatalf("expected member label even when diff is non-empty, got:\n%s", rendered)
+	}
+
+	firstCard := m.confirmCard
+	m.sendConfirm(ui.ConfirmOnce)
+	if d := <-reply1; d != ui.ConfirmOnce {
+		t.Fatalf("first decision = %v, want ConfirmOnce", d)
+	}
+	if firstCard.phase != toolSuccess {
+		t.Fatalf("expected mirrored confirm card to settle immediately to toolSuccess, got %v", firstCard.phase)
+	}
+	if m.confirmCard == nil || m.confirmCard.memberName != "qa" {
+		t.Fatalf("expected queued confirm for 'qa' to activate next, got %+v", m.confirmCard)
+	}
+	secondCard := m.confirmCard
+	m.sendConfirm(ui.ConfirmDeny)
+	if d := <-reply2; d != ui.ConfirmDeny {
+		t.Fatalf("second decision = %v, want ConfirmDeny", d)
+	}
+	if secondCard.phase != toolError {
+		t.Fatalf("expected denied mirrored confirm card to settle to toolError, got %v", secondCard.phase)
+	}
+	if m.confirmReply != nil || len(m.pendingConfirms) != 0 {
+		t.Fatal("expected confirm state to be completely drained")
+	}
+}

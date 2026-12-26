@@ -205,6 +205,26 @@ func (c *Client) PlanRespond(ctx context.Context, params protocol.PlanRespondPar
 	return &out, nil
 }
 
+// TeamConfigure updates Team Lead workspace grants, attached chats, released
+// members, or plan-before-edits settings.
+func (c *Client) TeamConfigure(ctx context.Context, params protocol.TeamConfigureParams) (*protocol.TeamConfigureResult, error) {
+	var out protocol.TeamConfigureResult
+	if err := c.conn.Call(ctx, protocol.MethodTeamConfigure, params, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// TeamTakeOver revokes Team Lead control over a leased member session or
+// unlocks a project workspace.
+func (c *Client) TeamTakeOver(ctx context.Context, params protocol.TeamTakeOverParams) (*protocol.TeamTakeOverResult, error) {
+	var out protocol.TeamTakeOverResult
+	if err := c.conn.Call(ctx, protocol.MethodTeamTakeOver, params, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // ModesSet sets, clears, or resets a mode or subagent routing override.
 func (c *Client) ModesSet(ctx context.Context, p protocol.ModesSetParams) (*protocol.OKResult, error) {
 	var out protocol.OKResult

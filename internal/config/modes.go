@@ -18,6 +18,8 @@ func modeSlot(m *SagittariusModes, modeName string) **SagittariusModeConfig {
 		return &m.Ask
 	case "debug":
 		return &m.Debug
+	case "team-lead":
+		return &m.TeamLead
 	default:
 		return nil
 	}
@@ -42,7 +44,7 @@ func SetModeOverride(s *Settings, modeName, providerID, model string) error {
 		return fmt.Errorf("set mode override: nil settings")
 	}
 	if modeSlot(&SagittariusModes{}, modeName) == nil {
-		return fmt.Errorf("unknown mode %q (expected agent, plan, ask, debug)", modeName)
+		return fmt.Errorf("unknown mode %q (expected agent, plan, ask, debug, team-lead)", modeName)
 	}
 	if model == "" {
 		ClearModeOverride(s, modeName)

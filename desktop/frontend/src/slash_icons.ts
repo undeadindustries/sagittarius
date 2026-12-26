@@ -86,6 +86,13 @@ export function createSlashIconSvg(kind: SlashIconKind, className: string): SVGS
       // Lightning bolt.
       addPath("M9 1.75 3.75 9h4l-.75 5.25L12.25 7h-4L9 1.75Z");
       break;
+    case "team":
+      // Hub-and-spoke team coordination nodes.
+      addCircle("8", "4", "1.75");
+      addCircle("4", "11.5", "1.75");
+      addCircle("12", "11.5", "1.75");
+      addPath("M7.1 5.5 4.9 9.9M8.9 5.5l2.2 4.4M5.75 11.5h4.5");
+      break;
     case "shell":
       // Terminal prompt `>_`.
       addRect("2", "2.75", "12", "10.5", "2");

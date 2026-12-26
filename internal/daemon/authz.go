@@ -179,6 +179,9 @@ var daemonMethodPolicies = map[string]methodPolicy{
 	protocol.MethodPlanGet:     {kind: policyCap, cap: tlsca.CapRead},
 	protocol.MethodPlanRespond: {kind: policyCap, cap: tlsca.CapPrompt},
 
+	protocol.MethodTeamConfigure: {kind: policyCap, cap: tlsca.CapApprove},
+	protocol.MethodTeamTakeOver:  {kind: policyCap, cap: tlsca.CapPrompt},
+
 	protocol.MethodMCPList:          {kind: policyCap, cap: tlsca.CapRead},
 	protocol.MethodMCPSave:          {kind: policyCap, cap: tlsca.CapAdmin},
 	protocol.MethodMCPRemove:        {kind: policyCap, cap: tlsca.CapAdmin},
@@ -467,6 +470,29 @@ func (s *Server) requiredCapsForCall(method string, base tlsca.Cap, raw json.Raw
 			}
 		}
 
+	case protocol.MethodTeamTakeOver:
+		var in protocol.TeamTakeOverParams
+		if len(raw) > 0 {
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+			}
+		}
+		if strings.TrimSpace(in.UnlockRoot) != "" || isRemoteWorkspaceRef(in.HostID, in.UnlockRoot) {
+			require(tlsca.CapApprove)
+		}
+		if sid := strings.TrimSpace(in.SessionID); sid != "" {
+			if s.lookupProxiedSession(sid) != nil {
+				require(tlsca.CapApprove)
+			} else {
+				s.mu.Lock()
+				ms := s.sessions[sid]
+				s.mu.Unlock()
+				if ms != nil && (ms.isRemoteWorkspace() || ms.isElevatedApproval()) {
+					require(tlsca.CapApprove)
+				}
+			}
+		}
+
 	case protocol.MethodSessionList:
 		var in protocol.SessionListParams
 		if len(raw) > 0 {
@@ -688,14 +714,24 @@ func isPromptSafeOp(path []string, rawOp string) bool {
 }
 
 // isApproveOp reports whether the invoked slash operation mutates workspace
-// files on disk via snapshot rollback (/undo), which requires CapApprove to
-// match MethodChangesUndo rather than CapPrompt or CapAdmin-only.
+// files on disk (/undo) or Team Lead project grants/members (/team grant|revoke|attach|release|plan-gate),
+// requiring CapApprove rather than CapPrompt or CapAdmin-only.
 func isApproveOp(path []string, rawOp string) bool {
 	parts := parseOpParts(path, rawOp)
 	if len(parts) == 0 {
 		return false
 	}
-	return strings.EqualFold(strings.TrimSpace(parts[0]), "undo")
+	head := strings.ToLower(strings.TrimSpace(parts[0]))
+	if head == "undo" {
+		return true
+	}
+	if head == "team" && len(parts) >= 2 {
+		switch strings.ToLower(strings.TrimSpace(parts[1])) {
+		case "grant", "revoke", "attach", "release", "plan-gate":
+			return true
+		}
+	}
+	return false
 }
 
 func parseOpParts(path []string, rawOp string) []string {

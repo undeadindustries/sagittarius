@@ -1844,6 +1844,8 @@ dialog.sag-dialog.sag-dialog-wide .sag-dialog-body {
 .btn.sag-send-btn[data-mode="ask"]   { --mode-c: var(--sag-green); }
 .sag-mode-pill[data-mode="debug"],
 .btn.sag-send-btn[data-mode="debug"] { --mode-c: var(--sag-red); }
+.sag-mode-pill[data-mode="team-lead"],
+.btn.sag-send-btn[data-mode="team-lead"] { --mode-c: var(--sag-blue); }
 
 /* Composer focus gradient: brand gradient in agent mode, mode-weighted gradient otherwise */
 .sag-composer-box,
@@ -1877,6 +1879,158 @@ dialog.sag-dialog.sag-dialog-wide .sag-dialog-body {
     color-mix(in srgb, var(--sag-red) 72%, #847ace),
     color-mix(in srgb, var(--sag-red) 58%, #c3677f)
   );
+}
+.sag-composer-box[data-mode="team-lead"] {
+  --composer-mode-c: var(--sag-blue);
+  --composer-focus-grad: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--sag-blue) 68%, #4796e4),
+    color-mix(in srgb, var(--sag-blue) 74%, #847ace),
+    color-mix(in srgb, var(--sag-blue) 58%, #5fd7af)
+  );
+}
+
+/* ── Team Lead control bar, spectator lock banner, and sidebar badges ───── */
+.sag-team-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 0.375rem;
+  padding: 0.5rem 0.625rem;
+  margin-bottom: 0.5rem;
+  border-radius: 0.5rem;
+  background-color: var(--sag-bg-surface);
+  border: 1px solid color-mix(in srgb, var(--sag-blue) 32%, var(--sag-border));
+}
+
+.sag-team-strip-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.375rem;
+}
+
+.sag-team-strip-label {
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--sag-blue);
+  margin-right: 0.125rem;
+}
+
+.sag-team-grant-chip,
+.sag-team-member-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.15rem 0.45rem;
+  font-size: 0.75rem;
+  line-height: 1.3;
+  border-radius: 999px;
+  background-color: var(--sag-bg-elevated);
+  border: 1px solid var(--sag-border);
+  color: var(--bs-body-color);
+}
+
+.sag-team-member-pill {
+  cursor: pointer;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.sag-team-member-pill:hover {
+  border-color: var(--sag-blue);
+  background-color: color-mix(in srgb, var(--sag-blue) 14%, var(--sag-bg-elevated));
+}
+
+.sag-team-member-pill:focus-visible,
+.sag-team-action-btn:focus-visible {
+  outline: 2px solid var(--sag-blue);
+  outline-offset: 2px;
+}
+
+.sag-team-grant-remove {
+  border: 0;
+  background: transparent;
+  color: var(--bs-secondary-color);
+  padding: 0 0.15rem;
+  font-size: 0.8rem;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.sag-team-grant-remove:hover {
+  color: var(--sag-red);
+}
+
+.sag-team-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.15rem 0.5rem;
+  font-size: 0.74rem;
+  line-height: 1.3;
+  border-radius: 999px;
+  border: 1px dashed color-mix(in srgb, var(--sag-blue) 45%, var(--sag-border));
+  background: transparent;
+  color: var(--sag-blue);
+  cursor: pointer;
+}
+
+.sag-team-action-btn:hover:not(:disabled) {
+  background-color: color-mix(in srgb, var(--sag-blue) 14%, transparent);
+  border-style: solid;
+}
+
+.sag-team-action-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.sag-lease-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.5rem 0.75rem;
+  margin-bottom: 0.5rem;
+  border-radius: 0.5rem;
+  background-color: color-mix(in srgb, var(--sag-blue) 12%, var(--sag-bg-surface));
+  border: 1px solid color-mix(in srgb, var(--sag-blue) 38%, var(--sag-border));
+  font-size: 0.8rem;
+}
+
+.sag-lease-banner.is-project-lock {
+  background-color: color-mix(in srgb, var(--sag-yellow) 10%, var(--sag-bg-surface));
+  border-color: color-mix(in srgb, var(--sag-yellow) 36%, var(--sag-border));
+}
+
+.sag-badge-team-lead {
+  background-color: color-mix(in srgb, var(--sag-blue) 22%, var(--sag-bg-elevated));
+  color: var(--sag-blue);
+  border: 1px solid color-mix(in srgb, var(--sag-blue) 45%, transparent);
+  font-weight: 600;
+}
+
+.sag-session-team-tag {
+  font-size: 0.65rem;
+  font-weight: 600;
+  padding: 0.05rem 0.35rem;
+  border-radius: 0.25rem;
+  background-color: color-mix(in srgb, var(--sag-blue) 18%, var(--sag-bg-elevated));
+  color: var(--sag-blue);
+  border: 1px solid color-mix(in srgb, var(--sag-blue) 38%, transparent);
+}
+
+.sag-session-member-tag {
+  font-size: 0.65rem;
+  font-weight: 500;
+  max-width: 7.5rem;
+  padding: 0.05rem 0.35rem;
+  border-radius: 0.25rem;
+  background-color: var(--sag-bg-elevated);
+  color: var(--sag-teal);
+  border: 1px solid color-mix(in srgb, var(--sag-teal) 35%, var(--sag-border));
 }
 
 .sag-mode-pill:hover { color: var(--mode-c, var(--bs-body-color)); }

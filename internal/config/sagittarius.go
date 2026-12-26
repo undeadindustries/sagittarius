@@ -115,6 +115,8 @@ type SagittariusSettings struct {
 	Goal *SagittariusGoalConfig `json:"goal,omitempty"`
 	// Grill configures the /grill interrogation mode parameters.
 	Grill *SagittariusGrillConfig `json:"grill,omitempty"`
+	// Team configures Team Lead orchestration guardrails.
+	Team *SagittariusTeamConfig `json:"team,omitempty"`
 	// ReadOnly forces the agent into a read-only inspection mode.
 	ReadOnly *bool `json:"readOnly,omitzero"`
 	// Sessions configures conversation metadata (auto-titling).
@@ -296,6 +298,45 @@ type SagittariusGoalConfig struct {
 	// DefaultBudget sets the token budget if not specified at creation.
 	DefaultBudget *int                       `json:"defaultBudget,omitzero"`
 	Extra         map[string]json.RawMessage `json:",embed"`
+}
+
+// Default Team Lead configuration values.
+const (
+	DefaultTeamRequirePlanBeforeEdits = true
+	DefaultTeamMaxMemberTurns         = 60
+	MaxTeamMaxMemberTurns             = 500
+)
+
+// SagittariusTeamConfig configures Team Lead mode guardrails.
+type SagittariusTeamConfig struct {
+	// RequirePlanBeforeEdits enforces a plan review step before a leased Team
+	// Member can switch into agent or debug mode (default true).
+	RequirePlanBeforeEdits *bool `json:"requirePlanBeforeEdits,omitzero"`
+	// MaxMemberTurns caps total delegated member turns per Team Lead session
+	// before pausing for human check-in (default 60; 0 = unlimited).
+	MaxMemberTurns *int                       `json:"maxMemberTurns,omitzero"`
+	Extra          map[string]json.RawMessage `json:",embed"`
+}
+
+// ResolveTeamRequirePlanBeforeEdits returns whether Team Lead requires plan
+// approval before member edits (default true).
+func ResolveTeamRequirePlanBeforeEdits(s *SagittariusSettings) bool {
+	if s == nil || s.Team == nil || s.Team.RequirePlanBeforeEdits == nil {
+		return DefaultTeamRequirePlanBeforeEdits
+	}
+	return *s.Team.RequirePlanBeforeEdits
+}
+
+// ResolveTeamMaxMemberTurns returns the delegated member-turn cap (default 60;
+// 0 = unlimited).
+func ResolveTeamMaxMemberTurns(s *SagittariusSettings) int {
+	if s == nil || s.Team == nil || s.Team.MaxMemberTurns == nil {
+		return DefaultTeamMaxMemberTurns
+	}
+	if *s.Team.MaxMemberTurns < 0 {
+		return DefaultTeamMaxMemberTurns
+	}
+	return *s.Team.MaxMemberTurns
 }
 
 // SagittariusGrillConfig configures the /grill interrogation mode parameters.
@@ -510,11 +551,12 @@ type SagittariusUtilityConfig struct {
 
 // SagittariusModes holds per-interaction-mode overrides.
 type SagittariusModes struct {
-	Plan  *SagittariusModeConfig     `json:"plan,omitempty"`
-	Ask   *SagittariusModeConfig     `json:"ask,omitempty"`
-	Debug *SagittariusModeConfig     `json:"debug,omitempty"`
-	Agent *SagittariusModeConfig     `json:"agent,omitempty"`
-	Extra map[string]json.RawMessage `json:",embed"`
+	Plan     *SagittariusModeConfig     `json:"plan,omitempty"`
+	Ask      *SagittariusModeConfig     `json:"ask,omitempty"`
+	Debug    *SagittariusModeConfig     `json:"debug,omitempty"`
+	Agent    *SagittariusModeConfig     `json:"agent,omitempty"`
+	TeamLead *SagittariusModeConfig     `json:"team-lead,omitempty"`
+	Extra    map[string]json.RawMessage `json:",embed"`
 }
 
 // SagittariusModeConfig configures one interaction mode.
@@ -698,6 +740,11 @@ func ValidateSagittariusSettings(s *SagittariusSettings) error {
 	if s.Goal != nil && s.Goal.EvaluatorMaxToolRounds != nil {
 		if n := *s.Goal.EvaluatorMaxToolRounds; n < 1 || n > 30 {
 			return fmt.Errorf("sagittarius.goal.evaluatorMaxToolRounds must be 1-30, got %d", n)
+		}
+	}
+	if s.Team != nil && s.Team.MaxMemberTurns != nil {
+		if n := *s.Team.MaxMemberTurns; n < 0 || n > MaxTeamMaxMemberTurns {
+			return fmt.Errorf("sagittarius.team.maxMemberTurns must be 0-%d, got %d", MaxTeamMaxMemberTurns, n)
 		}
 	}
 	return nil

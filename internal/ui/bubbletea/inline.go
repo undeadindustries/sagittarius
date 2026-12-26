@@ -315,7 +315,7 @@ func (m *model) inlineChunk(from int, onlyFinal bool) (string, int) {
 		}
 		text := inlinePrintRows(m.renderBlockLines(m.blocks[i], m.wrapWidth()))
 		if n > 0 {
-			if m.blocks[i].role == roleUser && i > 0 {
+			if (m.blocks[i].role == roleUser || m.blocks[i].role == roleTeamLead) && i > 0 {
 				b.WriteString("\n\n")
 			} else {
 				b.WriteString("\n")
@@ -357,7 +357,7 @@ func (m *model) blockFinal(i int) bool {
 	}
 	blk := m.blocks[i]
 	switch blk.role {
-	case roleUser, roleInfo, roleError:
+	case roleUser, roleTeamLead, roleInfo, roleError:
 		return true
 	case roleResponse:
 		return i != m.openResponseIdx

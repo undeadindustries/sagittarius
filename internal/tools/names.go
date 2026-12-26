@@ -28,6 +28,15 @@ const (
 	// internal/agent, not NewBuiltinRegistry, so its name lives here for the
 	// scheduler's interaction-mode gate).
 	PresentPlanToolName = "present_plan"
+
+	// Team Lead orchestration tools (registered by internal/agent when a daemon
+	// TeamController is bound; gated strictly to ModeTeamLead by Scheduler).
+	TeamStatusToolName          = "team_status"
+	TeamCreateMemberToolName    = "team_create_member"
+	TeamConfigureMemberToolName = "team_configure_member"
+	TeamSendToolName            = "team_send"
+	TeamWaitToolName            = "team_wait"
+	TeamReleaseMemberToolName   = "team_release_member"
 )
 
 const (
@@ -119,4 +128,20 @@ func IsFileMutatingTool(name string) bool {
 func IsSubagentTool(name string) bool {
 	c := canonicalToolName(name)
 	return c == TaskToolName || c == CodeTaskToolName
+}
+
+// IsTeamTool reports whether name is one of the Team Lead session-coordination
+// tools gated strictly to ModeTeamLead.
+func IsTeamTool(name string) bool {
+	switch canonicalToolName(name) {
+	case TeamStatusToolName,
+		TeamCreateMemberToolName,
+		TeamConfigureMemberToolName,
+		TeamSendToolName,
+		TeamWaitToolName,
+		TeamReleaseMemberToolName:
+		return true
+	default:
+		return false
+	}
 }

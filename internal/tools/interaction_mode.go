@@ -139,6 +139,9 @@ func InteractionModeAllowTool(
 		}
 		return planModeAllow(canonical, args, ws, tool)
 	}
+	if IsTeamTool(canonical) && mode != modes.ModeTeamLead {
+		return false, fmt.Sprintf("%s is only available in team-lead mode", canonical)
+	}
 	switch mode {
 	case modes.ModeAgent, modes.ModeDebug:
 		return true, ""
@@ -146,6 +149,8 @@ func InteractionModeAllowTool(
 		return askModeAllow(canonical, args, tool)
 	case modes.ModePlan:
 		return planModeAllow(canonical, args, ws, tool)
+	case modes.ModeTeamLead:
+		return teamLeadModeAllow(canonical, args, ws, tool)
 	default:
 		return true, ""
 	}
@@ -180,6 +185,8 @@ func askModeAllow(name string, args map[string]any, tool Tool) (bool, string) {
 		return true, ""
 	}
 	switch name {
+	case AskUserToolName:
+		return true, ""
 	case WriteFileToolName:
 		return false, "ask mode: writing files is not allowed; switch to agent mode to make changes"
 	case ShellToolName:
@@ -281,7 +288,7 @@ const goalInterviewExit = " — finish discovery and call update_goal with statu
 // while direct workspace edits and mutating shell/MCP calls are blocked.
 func goalInterviewAllow(name string, args map[string]any, tool Tool) (bool, string) {
 	switch name {
-	case AskUserToolName, "get_goal", "update_goal":
+	case AskUserToolName, "get_goal", "update_goal", TeamStatusToolName:
 		return true, ""
 	}
 	if name == ProjectChecksToolName && projectChecksFixRequested(args) {
@@ -336,6 +343,8 @@ func planModeAllow(name string, args map[string]any, ws *Workspace, tool Tool) (
 		return true, ""
 	}
 	switch name {
+	case AskUserToolName:
+		return true, ""
 	case WriteFileToolName, EditToolName:
 		if args == nil {
 			return true, ""
@@ -371,4 +380,49 @@ func planModeAllow(name string, args map[string]any, ws *Workspace, tool Tool) (
 		}
 		return false, fmt.Sprintf("plan mode: tool %q is not allowed", name)
 	}
+}
+
+func teamLeadModeAllow(name string, args map[string]any, ws *Workspace, tool Tool) (bool, string) {
+	if IsTeamTool(name) {
+		return true, ""
+	}
+	switch name {
+	case AskUserToolName, "get_goal", "update_goal":
+		return true, ""
+	case TaskToolName, CodeTaskToolName:
+		return false, "team-lead mode: delegate work to Team Members via team_create_member and team_send instead of ephemeral subagents"
+	case ShellToolName:
+		return false, "team-lead mode: shell execution is disabled on Team Lead; delegate shell/build/test runs to a Team Member"
+	case WaitUntilToolName:
+		return false, "team-lead mode: wait_until is disabled on Team Lead; use team_wait to await Team Member turns"
+	case EditToolName:
+		return false, "team-lead mode: direct source edits are disabled on Team Lead; delegate edits to a Team Member or use write_file under docs/plans/ or .sagittarius/team/"
+	case SaveMemoryToolName:
+		return false, "team-lead mode: modifying MEMORY.md directly is disabled"
+	case WriteFileToolName:
+		if args == nil {
+			return true, ""
+		}
+		path, err := stringArg(args, ParamFilePath)
+		if err != nil {
+			return false, err.Error()
+		}
+		if err := validatePlanWritePath(path, ws); err != nil {
+			return false, "team-lead mode: " + err.Error()
+		}
+		return true, ""
+	}
+	if name == ProjectChecksToolName && projectChecksFixRequested(args) {
+		return false, "team-lead mode: run_project_checks fix mode rewrites files and is not allowed; run check-only (fix=false) or delegate fixes to a Team Member"
+	}
+	if readOnlyBuiltinTools[name] {
+		return true, ""
+	}
+	if strings.HasPrefix(name, "mcp_") {
+		if toolIsReadOnly(tool) {
+			return true, ""
+		}
+		return false, "team-lead mode: MCP tool " + name + " is not marked read-only; delegate mutating MCP calls to a Team Member"
+	}
+	return false, fmt.Sprintf("team-lead mode: tool %q is not allowed", name)
 }

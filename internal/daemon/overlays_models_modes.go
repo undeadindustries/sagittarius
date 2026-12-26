@@ -113,6 +113,9 @@ func (s *Server) handleModelsSelect(ctx context.Context, raw json.RawMessage) (a
 	if err != nil {
 		return nil, err
 	}
+	if err := s.team.CheckHumanMutationAllowed(ms); err != nil {
+		return nil, err
+	}
 	deps := ms.app.ModelPickDialogDeps()
 	scope, err := resolveChatAwareScope(in.Scope, deps.ProjectAvailable())
 	if err != nil {
@@ -177,6 +180,9 @@ func (s *Server) handleModelsSetting(ctx context.Context, raw json.RawMessage) (
 	if err != nil {
 		return nil, err
 	}
+	if err := s.team.CheckHumanMutationAllowed(ms); err != nil {
+		return nil, err
+	}
 	deps := ms.app.ModelsDialogDeps()
 	scope, err := resolveChatAwareScope(in.Scope, deps.ProjectAvailable())
 	if err != nil {
@@ -227,6 +233,9 @@ func (s *Server) handleReasoningCycle(ctx context.Context, raw json.RawMessage) 
 	}
 	ms, err := s.lookupSession(in.SessionID)
 	if err != nil {
+		return nil, err
+	}
+	if err := s.team.CheckHumanMutationAllowed(ms); err != nil {
 		return nil, err
 	}
 	busy, err := ms.lockOpState(ctx)
@@ -450,6 +459,9 @@ func (s *Server) handleModesSet(ctx context.Context, raw json.RawMessage) (any, 
 	if err != nil {
 		return nil, err
 	}
+	if err := s.team.CheckHumanMutationAllowed(ms); err != nil {
+		return nil, err
+	}
 	rawTarget := strings.ToLower(strings.TrimSpace(in.Target))
 	if rawTarget != "" && rawTarget != "modes" && rawTarget != "subagents" && rawTarget != "subagents_enabled" && rawTarget != "orchestrator" {
 		return nil, &jsonrpc.RPCError{
@@ -565,6 +577,8 @@ func modeRouteInSettings(s *config.Settings, slot string) (providerID, model str
 		mc = s.Sagittarius.Modes.Ask
 	case "debug":
 		mc = s.Sagittarius.Modes.Debug
+	case "team-lead":
+		mc = s.Sagittarius.Modes.TeamLead
 	}
 	if mc == nil {
 		return "", ""

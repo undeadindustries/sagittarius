@@ -179,8 +179,9 @@ func (r *Runner) RunTurnParts(ctx context.Context, promptIn ui.Prompt) (<-chan u
 	r.historyMu.Lock()
 	r.turnStartHistoryIdx = len(r.history)
 	r.history = append(r.history, provider.Message{
-		Role:  provider.RoleUser,
-		Parts: parts,
+		Role:   provider.RoleUser,
+		Origin: promptIn.Origin,
+		Parts:  parts,
 	})
 	turnNum := countUserTurns(r.history)
 	r.hookTurnIndex++
@@ -190,9 +191,9 @@ func (r *Runner) RunTurnParts(ctx context.Context, promptIn ui.Prompt) (<-chan u
 	}
 	if r.sessionRecorder != nil {
 		if len(images) == 0 {
-			r.sessionRecorder.RecordUserMessage(userInput)
+			r.sessionRecorder.RecordUserMessageWithOrigin(userInput, promptIn.Origin)
 		} else if r.sessionRecorder.Kind() == sessionKindEvaluator {
-			r.sessionRecorder.RecordUserMessage(fmt.Sprintf("%s\n\n[Attached %d in-memory worker image(s) omitted from evaluator JSONL]", userInput, len(images)))
+			r.sessionRecorder.RecordUserMessageWithOrigin(fmt.Sprintf("%s\n\n[Attached %d in-memory worker image(s) omitted from evaluator JSONL]", userInput, len(images)), promptIn.Origin)
 		} else {
 			recordParts := make([]provider.Part, 0, len(images)+1)
 			recordParts = append(recordParts, provider.Part{Text: userInput})
@@ -204,7 +205,7 @@ func (r *Runner) RunTurnParts(ctx context.Context, promptIn ui.Prompt) (<-chan u
 					Height:   img.Height,
 				}})
 			}
-			r.sessionRecorder.RecordUserParts(recordParts)
+			r.sessionRecorder.RecordUserPartsWithOrigin(recordParts, promptIn.Origin)
 		}
 	}
 
@@ -868,7 +869,7 @@ outerLoop:
 					Text: "Repeated identical tool call detected; nudging model to change approach.",
 				})
 			}
-			if containsSuccessfulWrite(responses) || containsSuccessfulCodeTaskWrite(responses) {
+			if containsSuccessfulWrite(responses) || containsSuccessfulCodeTaskWrite(responses) || containsVerifiedTeamMemberWrite(responses) {
 				wroteInTurn = true
 			}
 			if id, findings := needsChangesBatch(responses); id != "" {

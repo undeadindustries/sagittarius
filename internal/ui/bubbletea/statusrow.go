@@ -250,6 +250,8 @@ func (m *model) statusRowParts() (left, right string) {
 			right = prependStatus(right, "TEMP")
 		}
 		right = prependStatus(right, formatRemoteHostBadge(cs.RemoteHostID, cs.RemoteHostState))
+		right = prependStatus(right, cs.TeamStatusText)
+		right = prependStatus(right, cs.LeasedStatusText)
 		right = prependStatus(right, cs.GoalStatusText)
 		right = prependStatus(right, cs.GrillStatusText)
 		if !m.titleDismissed {

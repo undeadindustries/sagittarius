@@ -12,6 +12,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime/debug"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,6 +24,7 @@ import (
 	"github.com/undeadindustries/sagittarius/internal/engine"
 	"github.com/undeadindustries/sagittarius/internal/planflow"
 	"github.com/undeadindustries/sagittarius/internal/promptimg"
+	"github.com/undeadindustries/sagittarius/internal/session"
 	"github.com/undeadindustries/sagittarius/internal/slash"
 	"github.com/undeadindustries/sagittarius/internal/storage"
 	"github.com/undeadindustries/sagittarius/internal/tools"
@@ -64,6 +66,7 @@ type managedSession struct {
 	id             string
 	eng            *engine.Session
 	app            *agent.App
+	team           *teamCoordinator
 	logger         *slog.Logger
 	ctx            context.Context
 	cancel         context.CancelFunc
@@ -137,6 +140,7 @@ type sessionParams struct {
 	handleID        string
 	eng             *engine.Session
 	app             *agent.App
+	team            *teamCoordinator
 	leasedRoot      string
 	hostState       string
 	remoteConn      remoteConnector
@@ -175,6 +179,7 @@ func newManagedSession(p sessionParams) *managedSession {
 		id:              handleID,
 		eng:             p.eng,
 		app:             p.app,
+		team:            p.team,
 		logger:          p.logger,
 		ctx:             ctx,
 		cancel:          cancel,
@@ -392,6 +397,11 @@ func (ms *managedSession) Handle() protocol.SessionHandle {
 		}
 	}
 	sideQ, parentID, preview, duringTurn := ms.sideQuestionMeta()
+	var isTeamLead bool
+	var leasedByID, teamMemberName string
+	if ms.team != nil {
+		isTeamLead, leasedByID, teamMemberName = ms.team.SummaryBadges(ms.id)
+	}
 	return protocol.SessionHandle{
 		SessionID:           ms.id,
 		Root:                ms.eng.Root,
@@ -411,6 +421,9 @@ func (ms *managedSession) Handle() protocol.SessionHandle {
 		BranchedDuringTurn:  duringTurn,
 		RunAsUser:           ms.runAsUser,
 		General:             ms.eng.Workspace.HostID == "" && storage.IsGeneralWorkspace(ms.eng.Root),
+		IsTeamLead:          isTeamLead,
+		LeasedBySessionID:   leasedByID,
+		TeamMemberName:      teamMemberName,
 	}
 }
 
@@ -496,7 +509,7 @@ func (ms *managedSession) cancelOrphanTimerLocked() {
 // callback acquires ms.mu only to check state, then closes the session outside
 // the lock so no mutex is ever held across I/O.
 func (ms *managedSession) maybeArmOrphanTimerLocked() {
-	if ms.closed || len(ms.subs) > 0 || !ms.isTemporary() {
+	if ms.closed || len(ms.subs) > 0 || !ms.isTemporary() || (ms.team != nil && ms.team.IsPinned(ms.id)) {
 		return
 	}
 	if ms.orphanTimer != nil {
@@ -505,7 +518,7 @@ func (ms *managedSession) maybeArmOrphanTimerLocked() {
 	var timer *time.Timer
 	timer = time.AfterFunc(ms.orphanGrace, func() {
 		ms.mu.Lock()
-		if ms.closed || len(ms.subs) > 0 || ms.orphanTimer != timer || !ms.isTemporary() {
+		if ms.closed || len(ms.subs) > 0 || ms.orphanTimer != timer || !ms.isTemporary() || (ms.team != nil && ms.team.IsPinned(ms.id)) {
 			if ms.orphanTimer == timer {
 				ms.orphanTimer = nil
 			}
@@ -764,6 +777,14 @@ func (ms *managedSession) startTurnOpWithHookLocked(
 	onClaimed func(),
 	start func(context.Context) (<-chan ui.StreamEvent, error),
 ) (string, error) {
+	return ms.startTurnOpWithHooksLocked(onClaimed, nil, start)
+}
+
+func (ms *managedSession) startTurnOpWithHooksLocked(
+	onClaimed func(),
+	onFinished func(turnID string, streamErr error, userCanceled bool),
+	start func(context.Context) (<-chan ui.StreamEvent, error),
+) (string, error) {
 	var unlockTurnStart func()
 	if ms.turnStartRLock != nil {
 		unlockTurnStart = ms.turnStartRLock()
@@ -801,16 +822,65 @@ func (ms *managedSession) startTurnOpWithHookLocked(
 	if onClaimed != nil {
 		onClaimed()
 	}
-	go ms.runSupervisedTurn(turnCtx, turnCancel, turnID, start)
+	go ms.runSupervisedTurn(turnCtx, turnCancel, turnID, onFinished, start)
 	return turnID, nil
+}
+
+// StartTeamPrompt dispatches a prompt from a Team Lead into this leased Team
+// Member session, emitting a real-time Team Lead scrollback bubble for attached
+// spectators and invoking onFinished once the turn settles.
+func (ms *managedSession) StartTeamPrompt(
+	promptText string,
+	images []ui.Image,
+	onFinished func(turnID string, streamErr error, userCanceled bool),
+) (string, error) {
+	ms.opMu.Lock()
+	defer ms.opMu.Unlock()
+
+	if err := ms.canStartTurnLocked(); err != nil {
+		return "", err
+	}
+	prePending := ms.takePending()
+	if !ms.isWarmingUp() {
+		ms.applyPendingEntriesLocked(ms.ctx, prePending)
+		prePending = nil
+		ms.refreshIfStaleLocked(ms.ctx)
+	}
+	onClaimed := func() {
+		ms.emit(protocol.Event{
+			Type:           protocol.EventScrollback,
+			ScrollbackRole: "user",
+			Origin:         session.OriginTeamLead,
+			Text:           promptText,
+		})
+	}
+	return ms.startTurnOpWithHooksLocked(onClaimed, onFinished, func(turnCtx context.Context) (<-chan ui.StreamEvent, error) {
+		if err := ms.waitWarmup(turnCtx); err != nil {
+			return nil, err
+		}
+		ms.opMu.Lock()
+		defer ms.opMu.Unlock()
+		if len(prePending) > 0 {
+			ms.applyPendingEntriesLocked(turnCtx, prePending)
+		}
+		ms.refreshIfStaleLocked(turnCtx)
+		return ms.app.HandlePrompt(turnCtx, ui.Prompt{
+			Text:   promptText,
+			Images: images,
+			Origin: session.OriginTeamLead,
+		})
+	})
 }
 
 func (ms *managedSession) runSupervisedTurn(
 	turnCtx context.Context,
 	turnCancel context.CancelFunc,
 	turnID string,
+	onFinished func(turnID string, streamErr error, userCanceled bool),
 	start func(context.Context) (<-chan ui.StreamEvent, error),
 ) {
+	var lastStreamErr error
+	turnUserCanceled := false
 	// The runner signals completion by closing its channel and does not always
 	// send StreamDone first (several error paths just return), so turn_done is
 	// guaranteed here exactly once per turn.
@@ -825,6 +895,7 @@ func (ms *managedSession) runSupervisedTurn(
 
 	defer func() {
 		r := recover()
+		wasTurnCanceled := turnCtx.Err() != nil && ms.ctx.Err() == nil
 		turnCancel()
 		if r != nil {
 			ms.mu.Lock()
@@ -848,6 +919,9 @@ func (ms *managedSession) runSupervisedTurn(
 				Text:   fmt.Sprintf("internal session crash: %v", r),
 			})
 			emitTurnDone()
+			if onFinished != nil {
+				onFinished(turnID, fmt.Errorf("panic: %v", r), false)
+			}
 			_ = ms.Close("panic")
 			if ms.onSessionDead != nil {
 				ms.onSessionDead(ms.id)
@@ -884,6 +958,12 @@ func (ms *managedSession) runSupervisedTurn(
 
 		ms.emitCurrentStatus()
 		emitTurnDone()
+		if onFinished != nil {
+			if wasTurnCanceled {
+				turnUserCanceled = true
+			}
+			onFinished(turnID, lastStreamErr, turnUserCanceled)
+		}
 		if ms.onTurnEnd != nil {
 			ms.onTurnEnd()
 		}
@@ -895,6 +975,8 @@ func (ms *managedSession) runSupervisedTurn(
 
 	if err := ms.ensureRemoteConnected(turnCtx); err != nil {
 		userCanceled := errors.Is(err, context.Canceled) && turnCtx.Err() != nil && ms.ctx.Err() == nil
+		turnUserCanceled = userCanceled
+		lastStreamErr = err
 		if !userCanceled {
 			msg := err.Error()
 			if strings.HasPrefix(msg, "cannot reach ") {
@@ -913,6 +995,8 @@ func (ms *managedSession) runSupervisedTurn(
 	events, err := start(turnCtx)
 	if err != nil {
 		userCanceled := errors.Is(err, context.Canceled) && turnCtx.Err() != nil && ms.ctx.Err() == nil
+		turnUserCanceled = userCanceled
+		lastStreamErr = err
 		if !userCanceled {
 			ms.emit(protocol.Event{
 				TurnID:  turnID,
@@ -927,6 +1011,9 @@ func (ms *managedSession) runSupervisedTurn(
 	for ev := range events {
 		if ev.Type == ui.StreamDone {
 			continue
+		}
+		if ev.Type == ui.StreamError && ev.Err != nil {
+			lastStreamErr = ev.Err
 		}
 		ms.handleStreamEvent(turnCtx, turnID, ev)
 	}
@@ -1108,6 +1195,9 @@ func (ms *managedSession) registerConfirmInteraction(turnCtx context.Context, tu
 		Type:        protocol.EventInteractionRequest,
 		Interaction: &payload,
 	})
+	if ms.team != nil {
+		ms.team.OnMemberConfirmRequested(ms.id, turnID, payload)
+	}
 
 	stopCancel := context.AfterFunc(turnCtx, func() {
 		_ = ms.resolveConfirm(id, protocol.DecisionDeny, "canceled", false)
@@ -1178,6 +1268,9 @@ func (ms *managedSession) registerAskInteraction(turnCtx context.Context, turnID
 		Type:        protocol.EventInteractionRequest,
 		Interaction: &payload,
 	})
+	if ms.team != nil {
+		ms.team.OnMemberAskRequested(ms.id, payload)
+	}
 
 	stopCancel := context.AfterFunc(turnCtx, func() {
 		_ = ms.resolveAsk(id, protocol.AskAnswerPayload{Index: -1}, "canceled", false)
@@ -1204,6 +1297,33 @@ func (ms *managedSession) PendingInteractionKind(id string) (string, bool) {
 	return pi.payload.Kind, true
 }
 
+func (ms *managedSession) pendingConfirmPayloads() []protocol.InteractionPayload {
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+	if len(ms.interactions) == 0 {
+		return nil
+	}
+	var out []protocol.InteractionPayload
+	for _, pi := range ms.interactions {
+		if !pi.resolved && pi.payload.Kind == protocol.InteractionConfirm {
+			out = append(out, pi.payload)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].InteractionID < out[j].InteractionID })
+	return out
+}
+
+func (ms *managedSession) hasPendingAsk() bool {
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+	for _, pi := range ms.interactions {
+		if !pi.resolved && pi.payload.Kind == protocol.InteractionAsk {
+			return true
+		}
+	}
+	return false
+}
+
 func (ms *managedSession) RespondInteraction(in protocol.InteractionRespondParams) error {
 	ms.mu.Lock()
 	pi, ok := ms.interactions[in.InteractionID]
@@ -1216,6 +1336,12 @@ func (ms *managedSession) RespondInteraction(in protocol.InteractionRespondParam
 		by = "client"
 	}
 	if pi.payload.Kind == protocol.InteractionAsk {
+		if ms.team != nil && ms.team.IsLeased(ms.id) {
+			return &jsonrpc.RPCError{
+				Code:    protocol.ErrCodePermissionDenied,
+				Message: "clarifying questions on leased Team Members are answered by the Team Lead (click Take Over to answer manually)",
+			}
+		}
 		ans := protocol.AskAnswerPayload{Index: -1}
 		if in.Answer != nil {
 			ans = *in.Answer
@@ -1293,6 +1419,9 @@ func (ms *managedSession) resolveConfirm(id, rawDecision, by string, timedOut bo
 		Decision:      norm,
 		AnsweredBy:    by,
 	})
+	if ms.team != nil {
+		ms.team.OnMemberConfirmResolved(ms.id, id, norm, by)
+	}
 	return nil
 }
 
@@ -1404,6 +1533,9 @@ func (ms *managedSession) CancelTurn(turnID string) {
 	for _, fn := range opCancels {
 		fn()
 	}
+	if ms.team != nil {
+		ms.team.OnLeadCancel(ms.id)
+	}
 }
 
 // rebuildTarget names the settings tier and version a rebuild must reflect.
@@ -1488,6 +1620,29 @@ func (ms *managedSession) InvokeOperation(ctx context.Context, path []string, ar
 	if err := ms.waitWarmup(opCtx); err != nil {
 		return protocol.OpsInvokeResult{}, err
 	}
+	// /team commands coordinate across sessions (for example /team attach
+	// acquires the target member's opMu) and are MidTurn-safe, so run them
+	// without holding ms.opMu to obey the single-opMu lock hierarchy.
+	if len(path) > 0 && strings.EqualFold(strings.TrimSpace(path[0]), "team") {
+		if err := opCtx.Err(); err != nil {
+			return protocol.OpsInvokeResult{}, err
+		}
+		res := ms.app.InvokeOperation(opCtx, path, args)
+		if res.Err != nil {
+			return protocol.OpsInvokeResult{}, res.Err
+		}
+		out := protocol.OpsInvokeResult{
+			Handled:  res.Handled,
+			Messages: strings.Join(res.Messages, "\n"),
+		}
+		if out.Messages != "" {
+			ms.emit(protocol.Event{Type: protocol.EventInfo, Text: out.Messages + "\n"})
+		}
+		snap := ms.statusSnapshot()
+		ms.emit(protocol.Event{Type: protocol.EventStatus, Status: &snap})
+		return out, nil
+	}
+
 	ms.opMu.Lock()
 	opLocked := true
 	defer func() {
@@ -1497,6 +1652,14 @@ func (ms *managedSession) InvokeOperation(ctx context.Context, path []string, ar
 	}()
 	if err := opCtx.Err(); err != nil {
 		return protocol.OpsInvokeResult{}, err
+	}
+	if ms.team != nil && ms.team.IsLeased(ms.id) && !isSpectatorAllowedSlashOp(path) {
+		return protocol.OpsInvokeResult{}, ms.team.CheckHumanMutationAllowed(ms)
+	}
+	if ms.team != nil && isProjectWriteSlashOp(path) {
+		if err := ms.team.CheckProjectWriteAllowed(ms); err != nil {
+			return protocol.OpsInvokeResult{}, err
+		}
 	}
 	if len(path) > 0 && strings.EqualFold(strings.TrimSpace(path[0]), "proceed") {
 		if err := ms.canStartTurnLocked(); err != nil {
@@ -1536,6 +1699,9 @@ func (ms *managedSession) InvokeOperation(ctx context.Context, path []string, ar
 	}
 	prevMode := ms.eng.Runner.InteractionMode()
 	res := ms.app.InvokeOperation(opCtx, path, args)
+	if res.Handled && len(path) > 0 && strings.EqualFold(strings.TrimSpace(path[0]), "clear") && ms.team != nil {
+		ms.team.OnSessionClosing(ms.id)
+	}
 	if res.SudoUpdate != nil {
 		return protocol.OpsInvokeResult{
 			Handled: true,
@@ -1577,6 +1743,11 @@ func (ms *managedSession) InvokeOperation(ctx context.Context, path []string, ar
 		ms.emit(protocol.Event{Type: protocol.EventFilesChanged, Paths: res.ChangedPaths})
 	}
 	if res.SubmitPrompt != "" {
+		if ms.team != nil {
+			if err := ms.team.CheckHumanPromptAllowed(ms); err != nil {
+				return protocol.OpsInvokeResult{}, err
+			}
+		}
 		submit := res.SubmitPrompt
 		completeGrill := res.CompleteGrillAfter
 		reloadMemory := res.ReloadMemoryAfter
@@ -1696,6 +1867,9 @@ func (ms *managedSession) Close(reason string) error {
 
 	if cancel != nil {
 		cancel()
+	}
+	if ms.team != nil {
+		ms.team.OnSessionClosing(ms.id)
 	}
 	for _, p := range pending {
 		if p.kind == protocol.InteractionAsk {

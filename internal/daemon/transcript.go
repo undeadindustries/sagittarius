@@ -400,7 +400,11 @@ func userTranscriptEntry(msg *session.MessageRecord) (protocol.TranscriptEntry, 
 	if displayText == "" && images > 0 {
 		displayText = "(attachment)"
 	}
-	return protocol.TranscriptEntry{Role: "user", Text: displayText, ImageCount: images}, true
+	origin := ""
+	if msg.Origin == session.OriginTeamLead {
+		origin = session.OriginTeamLead
+	}
+	return protocol.TranscriptEntry{Role: "user", Origin: origin, Text: displayText, ImageCount: images}, true
 }
 
 const (

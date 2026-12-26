@@ -61,6 +61,9 @@ func parseGoalStartArgs(raw string) (objective string, interview bool) {
 }
 
 func handleGoalStart(ctx *Context) Result {
+	if leased, title := isLeasedSession(ctx); leased {
+		return ErrorResult(fmt.Errorf("goal error: session is controlled by Team Lead %q; /goal is disabled on leased Team Members (run /takeover to resume manual control)", title))
+	}
 	if ctx.Deps.Hooks.ReadOnlyActive() {
 		return ErrorResult(fmt.Errorf("goal error: read-only mode (/readonly on) is active; run /readonly off before starting a goal"))
 	}

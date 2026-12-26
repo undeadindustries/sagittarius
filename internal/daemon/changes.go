@@ -187,6 +187,9 @@ func (s *Server) handleChangesReject(_ context.Context, raw json.RawMessage) (an
 	if err != nil {
 		return nil, err
 	}
+	if err := s.team.CheckProjectWriteAllowed(ms); err != nil {
+		return nil, err
+	}
 	snap := ms.snapshotManager()
 	if snap == nil {
 		return nil, mapChangesError(snapshot.ErrDisabled)
@@ -228,6 +231,9 @@ func (s *Server) handleChangesRejectTurn(_ context.Context, raw json.RawMessage)
 	}
 	ms, err := s.lookupSession(in.SessionID)
 	if err != nil {
+		return nil, err
+	}
+	if err := s.team.CheckProjectWriteAllowed(ms); err != nil {
 		return nil, err
 	}
 	snap := ms.snapshotManager()
@@ -310,6 +316,9 @@ func (s *Server) handleChangesUndo(_ context.Context, raw json.RawMessage) (any,
 	}
 	ms, err := s.lookupSession(in.SessionID)
 	if err != nil {
+		return nil, err
+	}
+	if err := s.team.CheckProjectWriteAllowed(ms); err != nil {
 		return nil, err
 	}
 	snap := ms.snapshotManager()

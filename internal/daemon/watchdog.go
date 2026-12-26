@@ -176,7 +176,7 @@ func (s *Server) checkLifecycle(dl *daemonListener, now time.Time, idleSince *ti
 	if s.termMgr != nil {
 		terms = s.termMgr.ActiveCount()
 	}
-	if conns > 0 || turns > 0 || bgProcs > 0 || terms > 0 {
+	if conns > 0 || turns > 0 || bgProcs > 0 || terms > 0 || (s.team != nil && s.team.HasActiveLeases()) {
 		*idleSince = time.Time{}
 		return "", false
 	}

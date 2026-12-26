@@ -533,7 +533,7 @@ func (ms *managedSession) simulateNextTurn() nextTurnSimulation {
 				}
 				switch {
 				case e.resetAll:
-					for _, name := range []string{"agent", "ask", "debug", "plan"} {
+					for _, name := range []string{"agent", "ask", "debug", "plan", "team-lead"} {
 						config.ClearModeOverride(s, name)
 					}
 				case e.clear:
@@ -927,7 +927,7 @@ func validateModesSetParams(eff *config.Settings, in protocol.ModesSetParams) (t
 		if _, mErr := modes.ParseMode(slot); mErr != nil {
 			return "", "", "", "", false, &jsonrpc.RPCError{
 				Code:    jsonrpc.ErrInvalidParams,
-				Message: fmt.Sprintf("unknown mode %q (expected agent, plan, ask, debug)", in.Slot),
+				Message: fmt.Sprintf("unknown mode %q (expected agent, plan, ask, debug, team-lead)", in.Slot),
 			}
 		}
 	} else if !config.ValidSubagentSlot(slot) {
@@ -966,7 +966,7 @@ func parseMidTurnModeSwitch(path []string, args string) (target modes.Mode, isMo
 	}
 	root := strings.ToLower(strings.TrimSpace(path[0]))
 	switch root {
-	case "agent", "plan", "ask", "debug":
+	case "agent", "plan", "ask", "debug", "team-lead", "lead":
 		if len(path) > 1 || strings.TrimSpace(args) != "" {
 			return modes.ModeAgent, true, &jsonrpc.RPCError{
 				Code:    jsonrpc.ErrInvalidParams,
@@ -1001,7 +1001,7 @@ func parseMidTurnModeSwitch(path []string, args string) (target modes.Mode, isMo
 			if len(tokens) != 2 {
 				return modes.ModeAgent, true, &jsonrpc.RPCError{
 					Code:    jsonrpc.ErrInvalidParams,
-					Message: "Usage: /mode set <agent|plan|ask|debug>",
+					Message: "Usage: /mode set <agent|plan|ask|debug|team-lead>",
 				}
 			}
 			m, pErr := modes.ParseMode(tokens[1])
@@ -1016,7 +1016,7 @@ func parseMidTurnModeSwitch(path []string, args string) (target modes.Mode, isMo
 		if len(tokens) > 1 {
 			return modes.ModeAgent, true, &jsonrpc.RPCError{
 				Code:    jsonrpc.ErrInvalidParams,
-				Message: "Usage: /mode <agent|plan|ask|debug>",
+				Message: "Usage: /mode <agent|plan|ask|debug|team-lead>",
 			}
 		}
 		m, pErr := modes.ParseMode(head)

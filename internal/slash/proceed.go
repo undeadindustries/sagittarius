@@ -54,6 +54,12 @@ func handleProceed(ctx *Context) Result {
 	}
 
 	mode, _ := ctx.Deps.Hooks.InteractionMode()
+	if leased, title := isLeasedSession(ctx); leased {
+		return ErrorResult(fmt.Errorf("session is controlled by Team Lead %q; click Take Over or run /takeover first", title))
+	}
+	if mode == modes.ModeTeamLead {
+		return ErrorResult(fmt.Errorf("/proceed is for workspace execution chats; in Team Lead mode, approve member plans via team_configure_member"))
+	}
 	if mode != modes.ModeAgent {
 		if _, err := ctx.Deps.Hooks.SetInteractionMode(ctx.Ctx, modes.ModeAgent); err != nil {
 			return ErrorResult(fmt.Errorf("switch to agent mode: %w", err))

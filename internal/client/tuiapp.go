@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/undeadindustries/sagittarius/internal/modes"
 	"github.com/undeadindustries/sagittarius/internal/planflow"
 	"github.com/undeadindustries/sagittarius/internal/selfupdate"
 	"github.com/undeadindustries/sagittarius/internal/slash"
@@ -118,6 +119,7 @@ func AttachSession(ctx context.Context, c *pkgclient.Client, sessionID, clientID
 		app.Close()
 		return nil, nil, err
 	}
+	app.enqueuePendingInteractions(nil, targetUI, snap)
 	return app, snap, nil
 }
 
@@ -361,7 +363,48 @@ func (a *AttachedApp) Complete(input string) ui.Completions {
 var (
 	_ ui.BtwAsker                = (*AttachedApp)(nil)
 	_ ui.DaemonUpdateReconnector = (*AttachedApp)(nil)
+	_ ui.ForceCanceler           = (*AttachedApp)(nil)
 )
+
+// CycleInteractionMode advances agent -> plan -> ask -> debug -> agent via the
+// daemon's /mode operation, keeping Ctrl+Shift+M and Shift+Tab working in --attach.
+func (a *AttachedApp) CycleInteractionMode(ctx context.Context) (<-chan ui.StreamEvent, error) {
+	a.mu.Lock()
+	rawMode := a.statusSnap.Mode
+	if a.statusSnap.Pending != nil && strings.TrimSpace(a.statusSnap.Pending.Mode) != "" {
+		rawMode = a.statusSnap.Pending.Mode
+	}
+	a.mu.Unlock()
+	cur, err := modes.ParseMode(rawMode)
+	if err != nil {
+		cur = modes.ModeAgent
+	}
+	next := modes.CycleMode(cur)
+	return a.SetModeByName(ctx, next.String())
+}
+
+// SetModeByName switches directly to the named interaction mode via the daemon.
+func (a *AttachedApp) SetModeByName(ctx context.Context, name string) (<-chan ui.StreamEvent, error) {
+	return a.invokeSlash(ctx, "/mode "+strings.TrimSpace(name))
+}
+
+// ForceCancel implements ui.ForceCanceler by sending a second Cancel RPC to the
+// daemon asynchronously when the user presses Esc again during cancellation.
+func (a *AttachedApp) ForceCancel() {
+	a.mu.Lock()
+	sid := a.sessionID
+	turnID := a.activeTurn
+	cli := a.client
+	a.mu.Unlock()
+	if cli == nil || sid == "" {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), backgroundRPCTimeout)
+		defer cancel()
+		_ = cli.Cancel(ctx, sid, turnID)
+	}()
+}
 
 // HandleInput implements ui.App.
 func (a *AttachedApp) HandleInput(ctx context.Context, input string) (<-chan ui.StreamEvent, error) {
@@ -373,6 +416,17 @@ func (a *AttachedApp) HandlePrompt(ctx context.Context, prompt ui.Prompt) (<-cha
 	trimmed := strings.TrimSpace(prompt.Text)
 	if len(prompt.Images) == 0 && slash.IsSlashInput(trimmed) {
 		return a.invokeSlash(ctx, trimmed)
+	}
+
+	a.mu.Lock()
+	leased := a.statusSnap.LeasedBy
+	a.mu.Unlock()
+	if leased != nil {
+		leadLabel := strings.TrimSpace(leased.LeadTitle)
+		if leadLabel == "" {
+			leadLabel = leased.LeadSessionID
+		}
+		return nil, fmt.Errorf("session is controlled by Team Lead %q; run /takeover to resume manual control or /btw <question> for a side question", leadLabel)
 	}
 
 	var blocks []protocol.ContentBlock
@@ -625,6 +679,33 @@ func (a *AttachedApp) invokeSlash(ctx context.Context, line string) (<-chan ui.S
 		}
 		if strings.EqualFold(fields[0], "sudo") {
 			a.invokeSudo(ctx, line, out)
+			return
+		}
+		if strings.EqualFold(fields[0], "takeover") {
+			cli := a.currentClient()
+			sid := a.currentSessionID()
+			res, err := cli.TeamTakeOver(ctx, protocol.TeamTakeOverParams{
+				SessionID:  sid,
+				CancelTurn: true,
+			})
+			if err != nil {
+				out <- ui.StreamEvent{Type: ui.StreamError, Err: err}
+				out <- ui.StreamEvent{Type: ui.StreamDone}
+				return
+			}
+			if res.Status != nil {
+				stBar := statusBarFromSnapshot(*res.Status, a.Status().RunAsUser)
+				a.mu.Lock()
+				a.statusSnap = *res.Status
+				a.statusCache = stBar
+				tUI := a.targetUI
+				a.mu.Unlock()
+				if tUI != nil {
+					_ = tUI.SetStatus(stBar)
+				}
+			}
+			out <- ui.StreamEvent{Type: ui.StreamInfo, Text: "Manual control restored. Team Lead lease released.\n"}
+			out <- ui.StreamEvent{Type: ui.StreamDone}
 			return
 		}
 		path, args := a.matchOpPath(fields)
@@ -888,11 +969,39 @@ func (a *AttachedApp) resync() {
 		a.deliver(out, tUI, ui.StreamEvent{Type: ui.StreamDone}, true)
 		out = nil
 	}
+	a.enqueuePendingInteractions(out, tUI, snap)
+}
+
+func (a *AttachedApp) enqueuePendingInteractions(out chan ui.StreamEvent, tUI ui.UI, snap *protocol.SessionSnapshotResult) {
+	if snap == nil {
+		return
+	}
+	seenPending := make(map[string]bool, len(snap.Pending))
 	for i := range snap.Pending {
 		pending := snap.Pending[i]
+		seenPending[pending.InteractionID] = true
 		mapped, ok := a.toStreamEvent(protocol.Event{Type: protocol.EventInteractionRequest, Interaction: &pending})
 		if ok {
 			a.deliver(out, tUI, mapped, false)
+		}
+	}
+	if snap.Session.Status.Team != nil {
+		for _, pc := range snap.Session.Status.Team.PendingConfirms {
+			if seenPending[pc.Interaction.InteractionID] {
+				continue
+			}
+			seenPending[pc.Interaction.InteractionID] = true
+			in := pc.Interaction
+			if in.SessionID == "" {
+				in.SessionID = pc.MemberSessionID
+			}
+			if in.MemberName == "" {
+				in.MemberName = pc.MemberName
+			}
+			mapped, ok := a.toStreamEvent(protocol.Event{Type: protocol.EventInteractionRequest, Interaction: &in})
+			if ok {
+				a.deliver(out, tUI, mapped, false)
+			}
 		}
 	}
 }
@@ -972,6 +1081,10 @@ func (a *AttachedApp) toStreamEvent(ev protocol.Event) (ui.StreamEvent, bool) {
 			role = ui.ScrollbackAssistant
 		case "info":
 			role = ui.ScrollbackInfo
+		case "user":
+			if ev.Origin == "team_lead" {
+				role = ui.ScrollbackTeamLead
+			}
 		}
 		return ui.StreamEvent{Type: ui.StreamScrollback, ScrollbackRole: role, Text: ev.Text}, true
 	case protocol.EventCopyToClipboard:
@@ -983,9 +1096,23 @@ func (a *AttachedApp) toStreamEvent(ev protocol.Event) (ui.StreamEvent, bool) {
 			return ui.StreamEvent{}, false
 		}
 		in := ev.Interaction
-		eventSessID := ev.SessionID
-		if eventSessID == "" {
-			eventSessID = a.currentSessionID()
+		targetSessID := strings.TrimSpace(in.SessionID)
+		if targetSessID == "" {
+			targetSessID = ev.SessionID
+		}
+		if targetSessID == "" {
+			targetSessID = a.currentSessionID()
+		}
+		// When spectating a leased member session, ask_user prompts are routed to
+		// Team Lead rather than the terminal spectator.
+		a.mu.Lock()
+		isLeasedSpectator := a.statusSnap.LeasedBy != nil && targetSessID == a.sessionID
+		a.mu.Unlock()
+		if in.Kind == protocol.InteractionAsk && isLeasedSpectator {
+			return ui.StreamEvent{
+				Type: ui.StreamInfo,
+				Text: fmt.Sprintf("Question for Team Lead: %s", strings.TrimSpace(in.Question)),
+			}, true
 		}
 		release := a.openPrompt(in.InteractionID, in.Kind)
 		if in.Kind == protocol.InteractionAsk {
@@ -1010,7 +1137,7 @@ func (a *AttachedApp) toStreamEvent(ev protocol.Event) (ui.StreamEvent, bool) {
 					Answer:        &protocol.AskAnswerPayload{Index: ans.Index, Text: ans.Text},
 					ClientID:      a.clientID,
 				})
-			}(in.InteractionID, eventSessID)
+			}(in.InteractionID, targetSessID)
 			return ui.StreamEvent{
 				Type:           ui.StreamAskUser,
 				AskQuestion:    in.Question,
@@ -1043,15 +1170,17 @@ func (a *AttachedApp) toStreamEvent(ev protocol.Event) (ui.StreamEvent, bool) {
 				Decision:      dec,
 				ClientID:      a.clientID,
 			})
-		}(in.InteractionID, eventSessID)
+		}(in.InteractionID, targetSessID)
 		return ui.StreamEvent{
-			Type:         ui.StreamToolConfirm,
-			ToolName:     in.ToolName,
-			ToolCallID:   in.ToolCallID,
-			Text:         in.Text,
-			Diff:         in.Diff,
-			ConfirmReply: replyCh,
-			OneShotOnly:  in.OneShotOnly,
+			Type:            ui.StreamToolConfirm,
+			ToolName:        in.ToolName,
+			ToolCallID:      in.ToolCallID,
+			Text:            in.Text,
+			Diff:            in.Diff,
+			ConfirmReply:    replyCh,
+			OneShotOnly:     in.OneShotOnly,
+			MemberName:      strings.TrimSpace(in.MemberName),
+			MirroredConfirm: targetSessID != a.currentSessionID(),
 		}, true
 	case protocol.EventTurnDone, protocol.EventSessionClosed:
 		return ui.StreamEvent{Type: ui.StreamDone}, true
@@ -1180,6 +1309,25 @@ func (a *AttachedApp) ComposerStatus() ui.ComposerStatus {
 	a.mu.Lock()
 	st := a.statusSnap
 	a.mu.Unlock()
+	teamText := ""
+	if st.Team != nil {
+		mCount := len(st.Team.Members)
+		gCount := len(st.Team.Grants)
+		teamText = fmt.Sprintf("Team: %d %s · %d %s",
+			mCount, pluralWord(mCount, "member", "members"),
+			gCount, pluralWord(gCount, "project", "projects"))
+	}
+	leasedText := ""
+	if st.LeasedBy != nil {
+		role := strings.TrimSpace(st.LeasedBy.MemberName)
+		if role != "" {
+			leasedText = fmt.Sprintf("Leased (%s) · /takeover", role)
+		} else {
+			leasedText = "Leased by Team Lead · /takeover"
+		}
+	} else if st.ProjectLockedBy != nil {
+		leasedText = "Project write-locked · Ask only"
+	}
 	return ui.ComposerStatus{
 		SkillCount:            st.SkillCount,
 		SkillsDisabled:        st.SkillsDisabled,
@@ -1196,7 +1344,16 @@ func (a *AttachedApp) ComposerStatus() ui.ComposerStatus {
 		TitleAnnouncementText: st.TitleNotice,
 		RemoteHostID:          st.HostID,
 		RemoteHostState:       st.HostState,
+		TeamStatusText:        teamText,
+		LeasedStatusText:      leasedText,
 	}
+}
+
+func pluralWord(n int, singular, plural string) string {
+	if n == 1 {
+		return singular
+	}
+	return plural
 }
 
 // statusBarFromSnapshot projects a wire StatusSnapshot onto ui.StatusBar,

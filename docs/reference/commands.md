@@ -59,7 +59,7 @@ to later phases — see [Deferred commands](#deferred-commands).
 
 - **Description:** Manage autonomous run-until-done goals. Starts an objective that evaluates automatically across turns without user input until complete or blocked.
 - **Usage:**
-  - `/goal <objective>`: Starts a new one-and-done goal immediately (alias for `/goal start`), replacing any previously finished or paused goal without requiring `/goal clear`. Requires `agent` or `debug` mode and `/readonly off`.
+  - `/goal <objective>`: Starts a new one-and-done goal immediately (alias for `/goal start`), replacing any previously finished or paused goal without requiring `/goal clear`. Requires `agent`, `debug`, or `team-lead` mode and `/readonly off`.
   - `/goal --interview <objective>` (aliases `--clarify`, `-i`): Runs a bounded read-only discovery interview first (asking structured questions via `ask_user`), writes a specification and locked acceptance criteria to `docs/plans/<slug>-goal.md`, and transitions into autonomous execution (immediately under `--yolo`, or after a 1-click **Proceed with Goal** confirmation in `default`/`autoEdit` modes).
   - `/goal status`: Show current goal status, turn counts, spec path, criteria progress, and evaluator notes.
   - `/goal pause`: Pauses the active goal (or in-progress interview) so the user can intervene.
@@ -94,6 +94,19 @@ to later phases — see [Deferred commands](#deferred-commands).
 - **Config:** `sagittarius.grill.specDir` (default `docs/specs`), `maxQuestions`,
   and `recommend` (whether the agent should suggest an answer) — see
   `/settings`.
+
+### `/team-lead`, `/team`, and `/takeover`
+
+- **Description:** Coordinate specialist Team Member chats across granted workspaces from a daemon-backed session (`Sagittarius.app` or `sagittarius --attach`).
+- **Usage:**
+  - `/team-lead` (or `/mode team-lead`): Switch the current session into `team-lead` mode (auto-granting the current project root when opened inside a project).
+  - `/team` or `/team status`: Show granted projects, attached Team Members, plan-gate state, and member turn usage (`sagittarius.team.maxMemberTurns`, default `60`).
+  - `/team grant [<host>:]<path>`: Grant a local or SSH workspace root to this Team Lead.
+  - `/team revoke [<host>:]<path>`: Revoke an idle workspace grant.
+  - `/team attach <session-id> [<role-name>]`: Hand over an existing idle chat in a granted project to this Team Lead.
+  - `/team release <member-id|all>`: Release one or all leased Team Members back to manual user control.
+  - `/team plan-gate [on|off]`: Require Team Members to write and receive approval on a plan file before entering `agent` or `debug` mode (`sagittarius.team.requirePlanBeforeEdits`, default `true`).
+  - `/takeover`: Run inside a leased Team Member chat to cancel any active Team Lead turn and immediately restore manual user control.
 
 ### `/sudo`
 
@@ -594,12 +607,12 @@ again.
 - **Description:** Show the active interaction mode and its resolved model, or
   switch modes.
 - **Usage:** `/mode` or `/mode show` (display only); `/mode agent`, `/mode plan`,
-  `/mode ask`, `/mode debug` (switch); `/mode set <name>` (equivalent, explicit
-  form).
-- **Shortcuts:** `/agent`, `/plan`, `/ask`, `/debug` are top-level, argument-free
-  aliases for `/mode <name>` — the same switch, one word instead of two. Prefer
-  them when you already know which mode you want; `/mode` remains for checking
-  the current mode or scripting the explicit `set` form.
+  `/mode ask`, `/mode debug`, `/mode team-lead` (switch); `/mode set <name>`
+  (equivalent, explicit form).
+- **Shortcuts:** `/agent`, `/plan`, `/ask`, `/debug`, `/team-lead` are top-level,
+  argument-free aliases for `/mode <name>` — the same switch, one word instead of
+  two. Prefer them when you already know which mode you want; `/mode` remains for
+  checking the current mode or scripting the explicit `set` form.
 - **Context:** A mode whose override names a different model switches windows
   too, and reports the same one-line warning when the conversation no longer
   fits. This applies to `Alt+1..4` and `Ctrl+Shift+M`, which route through the
@@ -634,10 +647,10 @@ again.
 
 #### Headless mode-override subcommands
 
-- `/modes override <agent|plan|ask|debug> <Provider/Model> [global|project]`
+- `/modes override <agent|plan|ask|debug|team-lead> <Provider/Model> [global|project]`
   — Persist a mode routing override to the specified scope (defaults to project).
   Example: `--slash "/modes override plan openrouter/qwen/qwen3-235b-a22b project"`
-- `/modes clear <agent|plan|ask|debug> [global|project]`
+- `/modes clear <agent|plan|ask|debug|team-lead> [global|project]`
   — Remove the override for that mode from the specified scope.
 
 ### `/subagents`

@@ -11,11 +11,14 @@ async function loadPendingHelpers() {
   const out = await esbuild.build({
     stdin: {
       contents: `export {
+        isCanonicalMode,
         isEffectivePopoverModel,
         isMidTurnModeInvoke,
         isModalSafeShortcutAction,
         matchesOrchestratorFilter,
         matchesPendingProvider,
+        mergeEffectivePendingInteractions,
+        normalizeCanonicalMode,
         promptResetLabelForScope,
         resolveDisplayedFooterState,
         resolveEffectiveModelPopoverSelection,
@@ -37,11 +40,14 @@ async function loadPendingHelpers() {
 }
 
 const {
+  isCanonicalMode,
   isEffectivePopoverModel,
   isMidTurnModeInvoke,
   isModalSafeShortcutAction,
   matchesOrchestratorFilter,
   matchesPendingProvider,
+  mergeEffectivePendingInteractions,
+  normalizeCanonicalMode,
   promptResetLabelForScope,
   resolveDisplayedFooterState,
   resolveEffectiveModelPopoverSelection,
@@ -562,4 +568,55 @@ test("isModalSafeShortcutAction blocks mutating global shortcuts behind open dia
   );
   assert.match(wsSrc, /this\.closePlanExecModelMenu\(\{\s*restoreFocus:\s*true\s*\}\);/);
   assert.match(wsSrc, /focusFirstItem:\s*true/);
+});
+
+test("Team Lead mode normalization, bubbled pending confirmations, and scrollback origin work end-to-end", () => {
+  assert.equal(isCanonicalMode("team-lead"), true);
+  assert.equal(normalizeCanonicalMode("team-lead"), "team-lead");
+  assert.equal(normalizeCanonicalMode("lead"), "team-lead");
+  assert.equal(isMidTurnModeInvoke("/mode", "team-lead"), true);
+  assert.equal(isMidTurnModeInvoke("mode", "lead"), true);
+
+  const footer = resolveDisplayedFooterState(
+    baseHandle({
+      handle: { mode: "team-lead" },
+      status: { mode: "team-lead" },
+    }),
+  );
+  assert.equal(footer.liveMode, "team-lead");
+  assert.equal(footer.composerMode, "team-lead");
+
+  const merged = mergeEffectivePendingInteractions(
+    "lead-1",
+    [{ interactionId: "i-1", kind: "confirm", sessionId: "mem-a", memberName: "coder" }],
+    [
+      {
+        memberSessionId: "mem-a",
+        memberName: "coder",
+        root: "/repo",
+        interaction: { interactionId: "i-1", kind: "confirm", toolName: "run_shell_command" },
+      },
+      {
+        memberSessionId: "mem-b",
+        memberName: "qa",
+        root: "/repo",
+        interaction: { interactionId: "i-2", kind: "confirm", toolName: "run_shell_command" },
+      },
+    ],
+  );
+  assert.equal(merged.length, 2);
+  assert.equal(merged[1].sessionId, "mem-b");
+  assert.equal(merged[1].memberName, "qa");
+
+  const st = createSessionState(baseHandle());
+  applyDaemonEvent(st, {
+    sessionId: "sess-1",
+    seq: 2,
+    type: "scrollback",
+    scrollbackRole: "user",
+    origin: "team_lead",
+    text: "Implement the movement controller",
+  });
+  assert.equal(st.items[0]?.kind, "user");
+  assert.equal(st.items[0]?.origin, "team_lead");
 });

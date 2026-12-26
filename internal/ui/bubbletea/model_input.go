@@ -610,6 +610,8 @@ func isConcurrentSafeSlash(line string) bool {
 		l == "/scratchpad" || l == "/scratchpad show" ||
 		l == "/chat debug" ||
 		l == "/copy btw" ||
+		l == "/takeover" ||
+		l == "/team" || strings.HasPrefix(l, "/team ") ||
 		strings.HasPrefix(l, "/stats ")
 }
 
@@ -1007,14 +1009,19 @@ func (m *model) acceptSuggestion(i int) {
 // to signal the composer is not idle — the only other "still working" cue is
 // the Working… spinner row.
 const (
-	inputPlaceholderIdle = "Type a message"
-	inputPlaceholderBusy = "Queue a message"
-	inputPlaceholderWait = "Ask a question while waiting"
+	inputPlaceholderIdle   = "Type a message"
+	inputPlaceholderBusy   = "Queue a message"
+	inputPlaceholderWait   = "Ask a question while waiting"
+	inputPlaceholderLeased = "Controlled by Team Lead (/takeover or /btw)"
 )
 
 // syncInputPlaceholder keeps the composer placeholder in step with the turn
 // state so an editable input during a running turn does not look idle.
 func (m *model) syncInputPlaceholder() {
+	if cs, ok := m.composerStatus(); ok && cs.LeasedStatusText != "" && strings.HasPrefix(cs.LeasedStatusText, "Leased") {
+		m.input.Placeholder = inputPlaceholderLeased
+		return
+	}
 	if m.busy && m.hasRunningWait() {
 		m.input.Placeholder = inputPlaceholderWait
 		return
@@ -1046,8 +1053,12 @@ func (m *model) syncInputPrompt(mode string) {
 
 func inputPromptForMode(mode string) string {
 	mode = strings.TrimSpace(strings.ToLower(mode))
-	if mode == "" {
-		mode = "agent"
+	switch mode {
+	case "", "agent":
+		return "Agent> "
+	case "team-lead", "teamlead", "lead":
+		return "Lead> "
+	default:
+		return strings.ToUpper(mode[:1]) + mode[1:] + "> "
 	}
-	return strings.ToUpper(mode[:1]) + mode[1:] + "> "
 }

@@ -200,6 +200,9 @@ type SessionSummary struct {
 	BranchedDuringTurn  bool   `json:"branchedDuringTurn,omitempty"`
 	RunAsUser           string `json:"runAsUser,omitempty"`
 	General             bool   `json:"general,omitempty"`
+	IsTeamLead          bool   `json:"isTeamLead,omitempty"`
+	LeasedBySessionID   string `json:"leasedBySessionId,omitempty"`
+	TeamMemberName      string `json:"teamMemberName,omitempty"`
 }
 
 // CheckpointSummary describes a saved /chat checkpoint in session/list.
@@ -378,6 +381,113 @@ type StatusSnapshot struct {
 	// applied atomically at the turn boundary before the next turn starts,
 	// keeping live StatusSnapshot fields truthful to the currently running turn.
 	Pending *PendingConfig `json:"pending,omitempty"`
+	// Team carries live Team Lead grants, members, and bubbled human approvals
+	// when this session is operating in Team Lead mode.
+	Team *TeamLeadStatus `json:"team,omitempty"`
+	// LeasedBy identifies the owning Team Lead when this session is currently
+	// leased as a Team Member (activating spectator read-only lock in UIs).
+	LeasedBy *TeamLeaseInfo `json:"leasedBy,omitempty"`
+	// ProjectLockedBy identifies an active Team Lead holding the project mutex
+	// on this workspace when viewing an unleased sibling session.
+	ProjectLockedBy *ProjectLockInfo `json:"projectLockedBy,omitempty"`
+}
+
+// TeamWorkspaceGrant describes one workspace root granted to a Team Lead.
+type TeamWorkspaceGrant struct {
+	HostID              string `json:"hostId,omitempty"`
+	Root                string `json:"root"`
+	LockedByID          string `json:"lockedById,omitempty"`
+	ActiveTurnSessionID string `json:"activeTurnSessionId,omitempty"`
+}
+
+// TeamMemberSummary describes one created or adopted Team Member session.
+type TeamMemberSummary struct {
+	SessionID        string `json:"sessionId"`
+	Name             string `json:"name"`
+	Title            string `json:"title,omitempty"`
+	HostID           string `json:"hostId,omitempty"`
+	Root             string `json:"root"`
+	Mode             string `json:"mode"`
+	Provider         string `json:"provider,omitempty"`
+	Model            string `json:"model,omitempty"`
+	Orchestrator     bool   `json:"orchestrator,omitempty"`
+	State            string `json:"state"`
+	PlanApproved     bool   `json:"planApproved,omitempty"`
+	ApprovedPlanPath string `json:"approvedPlanPath,omitempty"`
+	PendingApprovals int    `json:"pendingApprovals,omitempty"`
+}
+
+// TeamPendingConfirm carries a member tool confirmation bubbled to Team Lead UIs
+// so the human operator can approve or deny without leaving the Team Lead view.
+type TeamPendingConfirm struct {
+	MemberSessionID string             `json:"memberSessionId"`
+	MemberName      string             `json:"memberName"`
+	HostID          string             `json:"hostId,omitempty"`
+	Root            string             `json:"root"`
+	Interaction     InteractionPayload `json:"interaction"`
+}
+
+// TeamLeadStatus reports a Team Lead session's grants, members, and guardrails.
+type TeamLeadStatus struct {
+	TeamID                 string               `json:"teamId"`
+	RequirePlanBeforeEdits bool                 `json:"requirePlanBeforeEdits"`
+	MemberTurnsUsed        int                  `json:"memberTurnsUsed"`
+	MaxMemberTurns         int                  `json:"maxMemberTurns"`
+	Grants                 []TeamWorkspaceGrant `json:"grants,omitempty"`
+	Members                []TeamMemberSummary  `json:"members,omitempty"`
+	PendingConfirms        []TeamPendingConfirm `json:"pendingConfirms,omitempty"`
+}
+
+// TeamLeaseInfo reports the owning Team Lead of a leased Team Member session.
+type TeamLeaseInfo struct {
+	TeamID                 string `json:"teamId"`
+	LeadSessionID          string `json:"leadSessionId"`
+	LeadTitle              string `json:"leadTitle,omitempty"`
+	MemberName             string `json:"memberName,omitempty"`
+	RequirePlanBeforeEdits bool   `json:"requirePlanBeforeEdits"`
+	PlanApproved           bool   `json:"planApproved,omitempty"`
+}
+
+// ProjectLockInfo reports the Team Lead currently locking a project workspace.
+type ProjectLockInfo struct {
+	LeadSessionID string `json:"leadSessionId"`
+	LeadTitle     string `json:"leadTitle,omitempty"`
+	TeamID        string `json:"teamId"`
+}
+
+// TeamConfigureParams mutates a Team Lead session's project grants, attached
+// existing sessions, released members, or plan-before-edits guardrail.
+type TeamConfigureParams struct {
+	SessionID              string `json:"sessionId"`
+	GrantHostID            string `json:"grantHostId,omitempty"`
+	GrantRoot              string `json:"grantRoot,omitempty"`
+	RevokeHostID           string `json:"revokeHostId,omitempty"`
+	RevokeRoot             string `json:"revokeRoot,omitempty"`
+	AttachSessionID        string `json:"attachSessionId,omitempty"`
+	AttachRoleName         string `json:"attachRoleName,omitempty"`
+	ReleaseMember          string `json:"releaseMember,omitempty"`
+	RequirePlanBeforeEdits *bool  `json:"requirePlanBeforeEdits,omitempty"`
+}
+
+// TeamConfigureResult returns the updated Team Lead status snapshot.
+type TeamConfigureResult struct {
+	Status StatusSnapshot `json:"status"`
+}
+
+// TeamTakeOverParams revokes a Team Lead lease on a member session (or releases
+// a project lock on UnlockRoot) so the human regains direct control.
+type TeamTakeOverParams struct {
+	SessionID  string `json:"sessionId,omitempty"`
+	HostID     string `json:"hostId,omitempty"`
+	UnlockRoot string `json:"unlockRoot,omitempty"`
+	CancelTurn bool   `json:"cancelTurn,omitempty"`
+}
+
+// TeamTakeOverResult confirms manual takeover and optionally returns the
+// target session's refreshed status snapshot.
+type TeamTakeOverResult struct {
+	OK     bool            `json:"ok"`
+	Status *StatusSnapshot `json:"status,omitempty"`
 }
 
 // PendingConfig describes staged next-turn configuration overrides waiting for
@@ -417,6 +527,9 @@ type SessionHandle struct {
 	BranchedDuringTurn  bool   `json:"branchedDuringTurn,omitempty"`
 	RunAsUser           string `json:"runAsUser,omitempty"`
 	General             bool   `json:"general,omitempty"`
+	IsTeamLead          bool   `json:"isTeamLead,omitempty"`
+	LeasedBySessionID   string `json:"leasedBySessionId,omitempty"`
+	TeamMemberName      string `json:"teamMemberName,omitempty"`
 }
 
 // SessionAttachParams subscribes the connection to a live session's event
@@ -525,6 +638,7 @@ type TurnAnchor struct {
 // shipping their bytes.
 type TranscriptEntry struct {
 	Role       string          `json:"role"`
+	Origin     string          `json:"origin,omitempty"`
 	Text       string          `json:"text"`
 	Reasoning  string          `json:"reasoning,omitempty"`
 	ImageCount int             `json:"imageCount,omitempty"`
@@ -611,6 +725,8 @@ type AskOption struct {
 // InteractionPayload carries a pending confirmation or ask_user prompt.
 type InteractionPayload struct {
 	InteractionID string      `json:"interactionId"`
+	SessionID     string      `json:"sessionId,omitempty"`
+	MemberName    string      `json:"memberName,omitempty"`
 	Kind          string      `json:"kind"`
 	ToolName      string      `json:"toolName,omitempty"`
 	ToolCallID    string      `json:"toolCallId,omitempty"`
@@ -827,6 +943,7 @@ type Event struct {
 	IsError        bool                `json:"isError,omitempty"`
 	Diff           string              `json:"diff,omitempty"`
 	ScrollbackRole string              `json:"scrollbackRole,omitempty"`
+	Origin         string              `json:"origin,omitempty"`
 	Dialog         string              `json:"dialog,omitempty"`
 	Status         *StatusSnapshot     `json:"status,omitempty"`
 	Interaction    *InteractionPayload `json:"interaction,omitempty"`

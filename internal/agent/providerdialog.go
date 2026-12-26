@@ -1577,7 +1577,7 @@ func (d *modesDialogDeps) ListModes() []modesdialog.ModeEntry {
 	if s != nil && s.Sagittarius != nil {
 		modes = s.Sagittarius.Modes
 	}
-	modeNames := []string{"agent", "ask", "debug", "plan"}
+	modeNames := []string{"agent", "ask", "debug", "plan", "team-lead"}
 	entries := make([]modesdialog.ModeEntry, 0, len(modeNames))
 	for _, name := range modeNames {
 		prov, model := modeModeConfigValues(modes, name)
@@ -1604,6 +1604,8 @@ func modeModeConfigValues(modes *config.SagittariusModes, modeName string) (prov
 		mc = modes.Ask
 	case "debug":
 		mc = modes.Debug
+	case "team-lead":
+		mc = modes.TeamLead
 	}
 	if mc == nil {
 		return "", ""

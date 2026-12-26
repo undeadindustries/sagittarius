@@ -40,7 +40,7 @@ export interface ToolCallView {
 }
 
 export type TranscriptItem =
-  | { kind: "user"; id: string; text: string; imageCount: number; turn?: number; messageId?: string }
+  | { kind: "user"; id: string; text: string; imageCount: number; origin?: string; turn?: number; messageId?: string }
   | { kind: "assistant"; id: string; turnId: string; reasoning: string; text: string }
   | { kind: "tool"; id: string; turnId: string; tool: ToolCallView }
   | { kind: "plan"; id: string; turnId: string; toolCallId: string; plan: PlanCard }
@@ -272,6 +272,9 @@ export function computeSessionDotState(
   if ((localState?.pendingInteractions.length ?? 0) > 0) {
     return "waiting";
   }
+  if ((localState?.handle.status.team?.pendingConfirms?.length ?? 0) > 0) {
+    return "waiting";
+  }
   if (Boolean(localState?.activeTurnId || localState?.pendingOpLabel)) {
     return "working";
   }
@@ -345,6 +348,33 @@ function cloneStatusSnapshot(status: StatusSnapshot): StatusSnapshot {
     copy.pending = { ...status.pending };
   } else {
     delete copy.pending;
+  }
+  if (status.team !== undefined) {
+    copy.team = {
+      ...status.team,
+      ...(status.team.grants ? { grants: status.team.grants.map((g) => ({ ...g })) } : {}),
+      ...(status.team.members ? { members: status.team.members.map((m) => ({ ...m })) } : {}),
+      ...(status.team.pendingConfirms
+        ? {
+            pendingConfirms: status.team.pendingConfirms.map((pc) => ({
+              ...pc,
+              interaction: { ...pc.interaction },
+            })),
+          }
+        : {}),
+    };
+  } else {
+    delete copy.team;
+  }
+  if (status.leasedBy !== undefined) {
+    copy.leasedBy = { ...status.leasedBy };
+  } else {
+    delete copy.leasedBy;
+  }
+  if (status.projectLockedBy !== undefined) {
+    copy.projectLockedBy = { ...status.projectLockedBy };
+  } else {
+    delete copy.projectLockedBy;
   }
   return copy;
 }
@@ -429,6 +459,7 @@ export function transcriptEntryToItem(
     id,
     text: entry.text,
     imageCount: entry.imageCount ?? 0,
+    ...(entry.origin ? { origin: entry.origin } : {}),
     ...(entry.turn !== undefined ? { turn: entry.turn } : {}),
     ...(entry.messageId ? { messageId: entry.messageId } : {}),
   };
@@ -717,6 +748,18 @@ function updateStatus(handle: SessionHandle, status: StatusSnapshot): void {
   if (status.model) {
     handle.model = status.model;
   }
+  handle.isTeamLead = status.mode === "team-lead" || Boolean(status.team);
+  if (status.leasedBy) {
+    handle.leasedBySessionId = status.leasedBy.leadSessionId;
+    if (status.leasedBy.memberName) {
+      handle.teamMemberName = status.leasedBy.memberName;
+    } else {
+      delete handle.teamMemberName;
+    }
+  } else {
+    delete handle.leasedBySessionId;
+    delete handle.teamMemberName;
+  }
 }
 
 export function applyDaemonEvent(
@@ -749,8 +792,13 @@ export function applyDaemonEvent(
     return effects;
   }
 
+  const isMirroredMemberInteraction =
+    ev.type === "interaction_request" &&
+    Boolean(ev.interaction?.sessionId) &&
+    ev.interaction?.sessionId !== state.handle.sessionId;
   const turnId = ev.turnId ?? state.activeTurnId;
   if (
+    !isMirroredMemberInteraction &&
     ev.turnId &&
     state.activeTurnId === "" &&
     isTurnStreamEvent(ev.type) &&
@@ -985,6 +1033,7 @@ export function applyDaemonEvent(
             id: `sb-${state.nextLocalId++}`,
             text,
             imageCount: 0,
+            ...(ev.origin ? { origin: ev.origin } : {}),
           });
         }
       } else {
@@ -1000,6 +1049,28 @@ export function applyDaemonEvent(
       if (ev.status) {
         syncHostStateTransition(state, ev.status.hostState);
         updateStatus(state.handle, ev.status);
+        state.handle.isTeamLead = Boolean(ev.status.team || ev.status.mode === "team-lead");
+        if (ev.status.leasedBy) {
+          state.handle.leasedBySessionId = ev.status.leasedBy.leadSessionId;
+          if (ev.status.leasedBy.memberName) {
+            state.handle.teamMemberName = ev.status.leasedBy.memberName;
+          } else {
+            delete state.handle.teamMemberName;
+          }
+        } else {
+          delete state.handle.leasedBySessionId;
+          delete state.handle.teamMemberName;
+        }
+        // Prune mirrored member confirmations once the Team Lead status drops them.
+        const activeMirroredIds = new Set(
+          (ev.status.team?.pendingConfirms ?? []).map((pc) => pc.interaction.interactionId),
+        );
+        state.pendingInteractions = state.pendingInteractions.filter(
+          (p) =>
+            !p.sessionId ||
+            p.sessionId === state.handle.sessionId ||
+            activeMirroredIds.has(p.interactionId),
+        );
         // The optimistic thinking toggle only bridges the settings round
         // trip; once the daemon reports the same value, defer to it so later
         // /settings or other-client changes show up.

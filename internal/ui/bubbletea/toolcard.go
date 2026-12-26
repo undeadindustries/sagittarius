@@ -37,16 +37,18 @@ const (
 // Result lifecycle, keyed by callID, so the user sees one grouped box rather
 // than separate prefix lines.
 type toolCard struct {
-	callID      string
-	toolName    string // wire name (e.g. run_shell_command, mcp_srv_tool)
-	displayName string // human label (Shell, Write file, MCP tool name)
-	serverName  string // MCP server name; empty for built-ins
-	badge       string // optional border label (e.g. a subagent's routed provider/model)
-	summary     string // truncated argument detail for the header
-	body        string // live output / result / error / confirm preview text
-	diff        string // unified-diff preview (write_file confirm + result)
-	phase       toolPhase
-	exitCode    *int
+	callID          string
+	toolName        string // wire name (e.g. run_shell_command, mcp_srv_tool)
+	displayName     string // human label (Shell, Write file, MCP tool name)
+	serverName      string // MCP server name; empty for built-ins
+	badge           string // optional border label (e.g. a subagent's routed provider/model)
+	summary         string // truncated argument detail for the header
+	body            string // live output / result / error / confirm preview text
+	diff            string // unified-diff preview (write_file confirm + result)
+	phase           toolPhase
+	exitCode        *int
+	memberName      string
+	mirroredConfirm bool
 
 	// askQuestion/askOptions/askRecommended hold a pending grill-mode ask_user
 	// prompt (toolAsking phase); askOptions never includes the automatic
@@ -392,6 +394,10 @@ func (m *model) withBangHint(c *toolCard, lines []string) []string {
 // current selection marked.
 func (m *model) toolConfirmBody(c *toolCard, inner int) []string {
 	var lines []string
+
+	if c.memberName != "" {
+		lines = append(lines, m.th.Secondary.Render(fmt.Sprintf("[Team member: %s]", c.memberName)))
+	}
 
 	// Nested preview: the diff for write_file, otherwise the command summary.
 	if c.diff != "" {

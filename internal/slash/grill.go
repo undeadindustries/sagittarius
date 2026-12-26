@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"github.com/undeadindustries/sagittarius/internal/grill"
+	"github.com/undeadindustries/sagittarius/internal/modes"
 )
 
 func grillCommand() Command {
@@ -33,13 +34,16 @@ func handleGrill(ctx *Context) Result {
 }
 
 func handleGrillStart(ctx *Context) Result {
+	if leased, title := isLeasedSession(ctx); leased {
+		return ErrorResult(fmt.Errorf("grill error: session is controlled by Team Lead %q; /grill is disabled on leased Team Members", title))
+	}
 	g := ctx.Deps.Hooks.GrillStatus()
 	if g != nil && g.Status != grill.StatusComplete {
 		return ErrorResult(fmt.Errorf("grill error: a session on %q is already active; finish (/grill done) or clear it before starting a new one", g.Topic))
 	}
 
 	mode, _ := ctx.Deps.Hooks.InteractionMode()
-	if mode.String() == "plan" || mode.String() == "ask" {
+	if mode.String() == "plan" || mode.String() == "ask" || mode == modes.ModeTeamLead {
 		return ErrorResult(fmt.Errorf("grill error: agent mode is required for grill sessions (current mode is %s)", mode.String()))
 	}
 

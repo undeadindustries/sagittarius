@@ -110,6 +110,9 @@ const (
 	ScrollbackAssistant
 	// ScrollbackInfo is system / informational text.
 	ScrollbackInfo
+	// ScrollbackTeamLead is a prompt dispatched into a Team Member session by a
+	// Team Lead session.
+	ScrollbackTeamLead
 )
 
 // ScrollbackEntry is one restored conversation block used to seed the TUI
@@ -203,6 +206,13 @@ type StreamEvent struct {
 	// escalated unverified shell commands in read-only modes require approval
 	// every time they run.
 	OneShotOnly bool
+	// MemberName identifies the leased Team Member that originated a mirrored
+	// StreamToolConfirm on a Team Lead session.
+	MemberName string
+	// MirroredConfirm marks a StreamToolConfirm mirrored from another session
+	// (Team Member -> Team Lead). No StreamToolResult arrives on the Lead's
+	// stream for it, so the TUI settles the card immediately upon resolution.
+	MirroredConfirm bool
 	// UpdateVersion carries the target release tag for StreamExecSudoUpdate.
 	UpdateVersion string
 	// Images carries validated tool-returned image metadata (and bounded inline

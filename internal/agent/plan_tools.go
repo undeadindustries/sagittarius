@@ -80,7 +80,7 @@ func (t *presentPlanTool) ExecuteInteractive(
 	if ws == nil {
 		return nil, fmt.Errorf("present_plan requires a workspace")
 	}
-	abs, rel, err := ws.ResolvePlanPath(card.Path)
+	abs, rel, err := ws.ResolvePlanOrTeamPath(card.Path, true)
 	if err != nil {
 		return nil, err
 	}

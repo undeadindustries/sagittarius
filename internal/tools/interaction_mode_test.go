@@ -555,3 +555,103 @@ func TestSchedulerReadOnlyPolicyYoloShellEscalation(t *testing.T) {
 		})
 	}
 }
+
+func TestTeamLeadAndPlanModeToolAndPathGates(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	outside := t.TempDir()
+	ws, err := NewWorkspace(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, ".sagittarius", "team", "team-1", "coder"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	escapeLink := filepath.Join(root, ".sagittarius", "team", "escape")
+	if err := os.Symlink(outside, escapeLink); err != nil {
+		t.Skipf("symlink unsupported on host: %v", err)
+	}
+
+	// 1. team_* tools are strictly gated to ModeTeamLead (never leaked into Agent/Plan/Ask/Debug).
+	teamTools := []string{
+		TeamStatusToolName,
+		TeamCreateMemberToolName,
+		TeamConfigureMemberToolName,
+		TeamSendToolName,
+		TeamWaitToolName,
+		TeamReleaseMemberToolName,
+	}
+	for _, toolName := range teamTools {
+		for _, m := range []modes.Mode{modes.ModeAgent, modes.ModePlan, modes.ModeAsk, modes.ModeDebug} {
+			if ok, reason := InteractionModeAllow(m, toolName, nil, ws); ok || reason == "" {
+				t.Fatalf("%s in %s: got allowed=%v reason=%q, want denied", toolName, m, ok, reason)
+			}
+		}
+		if ok, reason := InteractionModeAllow(modes.ModeTeamLead, toolName, nil, ws); !ok {
+			t.Fatalf("%s in ModeTeamLead: got denied (%s), want allowed", toolName, reason)
+		}
+	}
+
+	// 2. ModeTeamLead blocks code-edit, shell, and subagent tools, while allowing read-only + /goal + ask_user.
+	for _, blocked := range []string{
+		EditToolName,
+		ShellToolName,
+		PresentPlanToolName,
+		SaveMemoryToolName,
+		"task",
+		"code_task",
+	} {
+		if ok, reason := InteractionModeAllow(modes.ModeTeamLead, blocked, map[string]any{}, ws); ok || reason == "" {
+			t.Fatalf("ModeTeamLead should block %s, got allowed=%v reason=%q", blocked, ok, reason)
+		}
+	}
+	for _, allowedTool := range []string{
+		ReadFileToolName,
+		GrepToolName,
+		FindSymbolToolName,
+		AskUserToolName,
+		"get_goal",
+		"update_goal",
+	} {
+		if ok, reason := InteractionModeAllow(modes.ModeTeamLead, allowedTool, nil, ws); !ok {
+			t.Fatalf("ModeTeamLead should allow %s, got denied: %s", allowedTool, reason)
+		}
+	}
+
+	// 3. Path containment for write_file in ModeTeamLead and write_file/edit in ModePlan.
+	pathCases := []struct {
+		name    string
+		relPath string
+		wantOK  bool
+	}{
+		{name: "docs plans allowed", relPath: "docs/plans/game-spec.md", wantOK: true},
+		{name: "sagittarius team handoff allowed", relPath: ".sagittarius/team/team-1/coder/plan.md", wantOK: true},
+		{name: "source file blocked", relPath: "src/main.go", wantOK: false},
+		{name: "dotdot traversal out of team blocked", relPath: ".sagittarius/team/../../evil.go", wantOK: false},
+		{name: "symlink escape out of team blocked", relPath: ".sagittarius/team/escape/leaked.md", wantOK: false},
+	}
+	for _, tc := range pathCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			args := map[string]any{
+				ParamFilePath:         tc.relPath,
+				WriteFileParamContent: "# spec",
+			}
+			gotLead, _ := InteractionModeAllow(modes.ModeTeamLead, WriteFileToolName, args, ws)
+			if gotLead != tc.wantOK {
+				t.Errorf("ModeTeamLead write_file(%q) = %v, want %v", tc.relPath, gotLead, tc.wantOK)
+			}
+			gotPlanWrite, _ := InteractionModeAllow(modes.ModePlan, WriteFileToolName, args, ws)
+			if gotPlanWrite != tc.wantOK {
+				t.Errorf("ModePlan write_file(%q) = %v, want %v", tc.relPath, gotPlanWrite, tc.wantOK)
+			}
+			gotPlanEdit, _ := InteractionModeAllow(modes.ModePlan, EditToolName, map[string]any{
+				ParamFilePath: tc.relPath,
+			}, ws)
+			if gotPlanEdit != tc.wantOK {
+				t.Errorf("ModePlan edit(%q) = %v, want %v", tc.relPath, gotPlanEdit, tc.wantOK)
+			}
+		})
+	}
+}

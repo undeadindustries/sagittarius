@@ -1273,6 +1273,7 @@ func mergeSagittarius(global, project *SagittariusSettings) *SagittariusSettings
 	merged.Tools = mergeUtilityConfig(global.Tools, project.Tools)
 	merged.Goal = mergeGoalConfig(global.Goal, project.Goal)
 	merged.Grill = mergeGrillConfig(global.Grill, project.Grill)
+	merged.Team = mergeTeamConfig(global.Team, project.Team)
 	merged.Web = mergeWebConfig(global.Web, project.Web)
 	// EditorLSP is project-overridable so one workspace can opt out of
 	// editor language servers while the global default stays on.
@@ -1454,6 +1455,20 @@ func mergeMCPConfig(global, project *SagittariusMCPConfig) *SagittariusMCPConfig
 	return &merged
 }
 
+func mergeTeamConfig(global, project *SagittariusTeamConfig) *SagittariusTeamConfig {
+	if project == nil {
+		return global
+	}
+	if global == nil {
+		return project
+	}
+	merged := *global
+	merged.RequirePlanBeforeEdits = overlayPtr(global.RequirePlanBeforeEdits, project.RequirePlanBeforeEdits)
+	merged.MaxMemberTurns = overlayPtr(global.MaxMemberTurns, project.MaxMemberTurns)
+	merged.Extra = mergeRaw(global.Extra, project.Extra)
+	return &merged
+}
+
 func mergeModes(global, project *SagittariusModes) *SagittariusModes {
 	if project == nil {
 		return global
@@ -1466,6 +1481,7 @@ func mergeModes(global, project *SagittariusModes) *SagittariusModes {
 	merged.Plan = mergeModeConfig(global.Plan, project.Plan)
 	merged.Ask = mergeModeConfig(global.Ask, project.Ask)
 	merged.Debug = mergeModeConfig(global.Debug, project.Debug)
+	merged.TeamLead = mergeModeConfig(global.TeamLead, project.TeamLead)
 	merged.Extra = mergeRaw(global.Extra, project.Extra)
 	return &merged
 }

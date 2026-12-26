@@ -38,13 +38,18 @@ func modeCommand() Command {
 				Handler:     handleModeSetDebug,
 			},
 			{
+				Name:        "team-lead",
+				Description: "Switch to Team Lead mode (coordinate specialist chats across granted projects)",
+				Handler:     handleModeSetTeamLead,
+			},
+			{
 				Name:        "settings",
 				Description: "Edit mode overrides (alias for /modes)",
 				Interactive: true,
 				Handler:     func(_ *Context) Result { return DialogResult(DialogModes) },
 			},
 		},
-		Args:    "[show|set <mode>|agent|plan|ask|debug]",
+		Args:    "[show|set <mode>|agent|plan|ask|debug|team-lead]",
 		Handler: handleModeRoot,
 	}
 }
@@ -132,14 +137,14 @@ func handleModeRoot(ctx *Context) Result {
 	switch head {
 	case "set":
 		if len(parts) < 2 {
-			return InfoResult("Usage: /mode set <agent|plan|ask|debug>")
+			return InfoResult("Usage: /mode set <agent|plan|ask|debug|team-lead>")
 		}
 		mode, err := modes.ParseMode(parts[1])
 		if err != nil {
 			return InfoResult(err.Error())
 		}
 		return setInteractionMode(ctx, mode)
-	case "agent", "plan", "ask", "debug":
+	case "agent", "plan", "ask", "debug", "team-lead", "lead":
 		mode, err := modes.ParseMode(head)
 		if err != nil {
 			return InfoResult(err.Error())
@@ -148,7 +153,7 @@ func handleModeRoot(ctx *Context) Result {
 	default:
 		mode, err := modes.ParseMode(head)
 		if err != nil {
-			return InfoResult("Unknown sub-command '" + head + "'. Expected: show, set <mode>, or agent | plan | ask | debug.")
+			return InfoResult("Unknown sub-command '" + head + "'. Expected: show, set <mode>, or agent | plan | ask | debug | team-lead.")
 		}
 		return setInteractionMode(ctx, mode)
 	}

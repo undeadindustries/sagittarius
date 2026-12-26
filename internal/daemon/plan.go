@@ -11,6 +11,7 @@ import (
 	"github.com/undeadindustries/sagittarius/internal/agent"
 	"github.com/undeadindustries/sagittarius/internal/planflow"
 	"github.com/undeadindustries/sagittarius/internal/provider"
+	"github.com/undeadindustries/sagittarius/internal/session"
 	"github.com/undeadindustries/sagittarius/internal/tools"
 	"github.com/undeadindustries/sagittarius/internal/ui"
 	"github.com/undeadindustries/sagittarius/pkg/protocol"
@@ -58,7 +59,7 @@ func (ms *managedSession) PlanGet(ctx context.Context, planPath string) (protoco
 			Message: "session has no workspace",
 		}
 	}
-	abs, rel, err := ws.ResolvePlanPath(planPath)
+	abs, rel, err := ws.ResolvePlanOrTeamPath(planPath, true)
 	if err != nil {
 		return protocol.PlanGetResult{}, &jsonrpc.RPCError{
 			Code:    jsonrpc.ErrInvalidParams,
@@ -93,6 +94,11 @@ func (ms *managedSession) PlanGet(ctx context.Context, planPath string) (protoco
 // review comments, switches to agent mode when proceeding, emits the plan chip
 // scrollback event, and launches the supervised model turn.
 func (ms *managedSession) PlanRespond(ctx context.Context, in protocol.PlanRespondParams) (protocol.PlanRespondResult, error) {
+	if ms.team != nil {
+		if err := ms.team.CheckProjectWriteAllowed(ms); err != nil {
+			return protocol.PlanRespondResult{}, err
+		}
+	}
 	if err := ms.waitWarmup(ctx); err != nil {
 		return protocol.PlanRespondResult{}, err
 	}
@@ -110,7 +116,7 @@ func (ms *managedSession) PlanRespond(ctx context.Context, in protocol.PlanRespo
 			Message: "session has no workspace",
 		}
 	}
-	abs, rel, err := ws.ResolvePlanPath(in.Path)
+	abs, rel, err := ws.ResolvePlanOrTeamPath(in.Path, true)
 	if err != nil {
 		return protocol.PlanRespondResult{}, &jsonrpc.RPCError{
 			Code:    jsonrpc.ErrInvalidParams,
@@ -307,7 +313,11 @@ func buildSnapshotTranscript(hist []provider.Message) []protocol.TranscriptEntry
 				})
 				continue
 			}
-			transcript = append(transcript, protocol.TranscriptEntry{Role: "user", Text: joined})
+			origin := ""
+			if msg.Origin == session.OriginTeamLead {
+				origin = session.OriginTeamLead
+			}
+			transcript = append(transcript, protocol.TranscriptEntry{Role: "user", Origin: origin, Text: joined})
 			continue
 		}
 

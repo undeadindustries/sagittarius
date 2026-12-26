@@ -22,10 +22,12 @@ type Image struct {
 	Height   int
 }
 
-// Prompt represents a structured user turn carrying text and optional images.
+// Prompt represents a structured user turn carrying text, optional images,
+// and an optional message origin ("user" when blank, or "team_lead").
 type Prompt struct {
 	Text   string
 	Images []Image
+	Origin string
 }
 
 // PromptApp optionally handles structured multimodal prompts; callers fall
@@ -40,4 +42,11 @@ type PromptApp interface {
 type ShellInputWriter interface {
 	WriteShellInput(callID string, p []byte) error
 	SetShellFocus(callID string, on bool)
+}
+
+// ForceCanceler is an optional capability notified when the user presses Esc a
+// second time in the TUI to force-abandon a turn, allowing daemon-attached
+// clients to send an immediate second Cancel RPC.
+type ForceCanceler interface {
+	ForceCancel()
 }

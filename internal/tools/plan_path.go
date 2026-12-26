@@ -11,6 +11,10 @@ import (
 // PlansDirRelative is the workspace-relative directory for plan files.
 const PlansDirRelative = "docs/plans"
 
+// TeamSubdirName is the subdirectory under .sagittarius (and any custom
+// projectDir) used for Team Lead specs, charters, plans, and QA handoffs.
+const TeamSubdirName = "team"
+
 // PlanTitleScanBytes caps how many leading bytes of a plan file are read when
 // scanning for its "# Title" Markdown heading.
 const PlanTitleScanBytes = 16 * 1024
@@ -144,24 +148,42 @@ func resolvePlanPathWithHost(h Host, planPath, projectRoot, plansDir string, all
 }
 
 // validatePlanWritePath verifies that write_file / edit target a file inside
-// docs/plans/. Unlike ResolvePlanPath, bare filenames are rejected here because
-// write_file resolves relative paths against the workspace root, not docs/plans/.
+// docs/plans/ or .sagittarius/team/ (including <projectDir>/team/). Unlike
+// ResolvePlanPath, bare filenames are rejected here because write_file resolves
+// relative paths against the workspace root, not docs/plans/.
 func validatePlanWritePath(pathStr string, ws *Workspace) error {
-	if ws == nil {
-		return fmt.Errorf("plan write requires a workspace")
-	}
-	_, _, err := resolvePlanPathWithHost(ws.Host(), pathStr, ws.root, PlansDir(ws.root), false)
+	_, _, err := ws.ResolvePlanOrTeamPath(pathStr, false)
 	return err
 }
 
+// ResolvePlanOrTeamPath resolves and validates that pathStr refers to a file
+// strictly inside docs/plans/, .sagittarius/team/, or <projectDir>/team/ under
+// the workspace root, resolving symlinks through the workspace's Host so local
+// and remote SSH workspaces enforce the same containment boundary.
+func (w *Workspace) ResolvePlanOrTeamPath(pathStr string, allowBarePlanName bool) (absPath, relPath string, err error) {
+	if w == nil {
+		return "", "", fmt.Errorf("plan path resolution requires a workspace")
+	}
+	if abs, rel, err := resolvePlanPathWithHost(w.Host(), pathStr, w.root, PlansDir(w.root), allowBarePlanName); err == nil {
+		return abs, rel, nil
+	}
+	for _, projDir := range protectedProjectDirs(w.ProjectDirName()) {
+		teamDir := filepath.Join(w.root, projDir, TeamSubdirName)
+		if abs, rel, err := resolvePlanPathWithHost(w.Host(), pathStr, w.root, teamDir, false); err == nil {
+			return abs, rel, nil
+		}
+	}
+	return "", "", fmt.Errorf("path %q must be a file within %s or %s/%s", strings.TrimSpace(pathStr), PlansDirRelative, w.ProjectDirName(), TeamSubdirName)
+}
+
 // validatePlanPresentPath verifies that present_plan targets a file inside
-// docs/plans/, allowing bare filenames that present_plan itself resolves under
-// docs/plans/.
+// docs/plans/ or .sagittarius/team/ (including <projectDir>/team/), allowing
+// bare filenames that present_plan itself resolves under docs/plans/.
 func validatePlanPresentPath(pathStr string, ws *Workspace) error {
 	if ws == nil {
 		return fmt.Errorf("plan path resolution requires a workspace")
 	}
-	_, _, err := ws.ResolvePlanPath(pathStr)
+	_, _, err := ws.ResolvePlanOrTeamPath(pathStr, true)
 	return err
 }
 

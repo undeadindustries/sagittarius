@@ -95,6 +95,9 @@ const (
 	MethodPlanGet     = "plan/get"
 	MethodPlanRespond = "plan/respond"
 
+	MethodTeamConfigure = "team/configure"
+	MethodTeamTakeOver  = "team/takeOver"
+
 	MethodMCPList          = "mcp/list"
 	MethodMCPSave          = "mcp/save"
 	MethodMCPRemove        = "mcp/remove"

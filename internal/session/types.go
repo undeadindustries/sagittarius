@@ -120,12 +120,19 @@ type EventRecord struct {
 	Data      map[string]interface{} `json:"data,omitempty"`
 }
 
+// Message origin values stored on MessageRecord.Origin.
+const (
+	OriginUser     = "user"
+	OriginHarness  = "harness"
+	OriginTeamLead = "team_lead"
+)
+
 // MessageRecord is one line of JSONL (a single turn).
 type MessageRecord struct {
 	ID          string                `json:"id"`
 	Timestamp   string                `json:"timestamp"`
 	Type        MessageType           `json:"type"`
-	Origin      string                `json:"origin,omitempty"`      // "user" (default) or "harness"
+	Origin      string                `json:"origin,omitempty"`      // "user" (default), "harness", or "team_lead"
 	Round       *RoundTelemetry       `json:"round,omitempty"`       // populated on model turns
 	ToolResults []ToolResultTelemetry `json:"toolResults,omitempty"` // populated on functionResponse turns
 	// Content is []Part (serialised as JSON array).
@@ -211,6 +218,23 @@ type MetadataRecord struct {
 	// BranchedDuringTurn records whether the fork was created while the parent
 	// session had an active turn in progress.
 	BranchedDuringTurn bool `json:"branchedDuringTurn,omitempty"`
+	// TeamState persists Team Lead identity, plan-gate preference, granted
+	// projects, and member session IDs across daemon restarts and resumes.
+	TeamState *TeamSnapshot `json:"teamState,omitempty"`
+}
+
+// TeamGrantSnapshot persists one Team Lead workspace grant in session JSONL.
+type TeamGrantSnapshot struct {
+	HostID string `json:"hostId,omitempty"`
+	Root   string `json:"root"`
+}
+
+// TeamSnapshot persists Team Lead coordination metadata in session JSONL via $set.
+type TeamSnapshot struct {
+	TeamID                 string              `json:"teamId"`
+	RequirePlanBeforeEdits bool                `json:"requirePlanBeforeEdits"`
+	Grants                 []TeamGrantSnapshot `json:"grants,omitempty"`
+	MemberSessionIDs       []string            `json:"memberSessionIds,omitempty"`
 }
 
 // SetRecord carries a $set metadata update appended mid-session.
@@ -291,6 +315,9 @@ type ConversationRecord struct {
 	BranchedFromPreview string
 	// BranchedDuringTurn is true when the fork happened during an active parent turn.
 	BranchedDuringTurn bool
+	// TeamState holds persisted Team Lead grants and settings when this session
+	// has been initialized as a Team Lead.
+	TeamState *TeamSnapshot
 	// LastCompaction is the latest surviving $compact checkpoint, or nil when
 	// the session has never been compacted (or was rewound past its marker).
 	LastCompaction *CompactionMarker

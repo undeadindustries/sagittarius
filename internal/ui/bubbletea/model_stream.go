@@ -56,6 +56,9 @@ func (m *model) forceAbandonTurn() tea.Cmd {
 		m.sidebarCancel()
 		m.sidebarCancel = nil
 	}
+	if fc, ok := m.app.(ui.ForceCanceler); ok {
+		fc.ForceCancel()
+	}
 	m.busy = false
 	m.runningTool = ""
 	m.turnCanceled = false
@@ -249,25 +252,11 @@ func (m *model) handleStreamGen(gen uint64, ev ui.StreamEvent) (tea.Model, tea.C
 			m.syncViewportContent()
 		}
 	case ui.StreamToolConfirm:
-		c := m.toolCardFor(ev)
-		if c == nil {
-			m.startToolCard(ev)
-			c = m.toolCardFor(ev)
+		if m.confirmReply != nil {
+			m.pendingConfirms = append(m.pendingConfirms, ev)
+			break
 		}
-		if c != nil {
-			c.phase = toolConfirming
-			c.diff = ev.Diff
-			c.body = ev.Text
-		}
-		m.confirmReply = ev.ConfirmReply
-		m.confirmChoice = 0
-		m.confirmOneShot = ev.OneShotOnly
-		// Keep the confirming card pinned in view; the spinner gives way to the
-		// card's own '?' icon and inline menu.
-		m.syncViewportContent()
-		m.status.Left = "confirm tool"
-		m.followBottom = true
-		m.syncViewportContent()
+		m.activateConfirm(ev)
 	case ui.StreamAskUser:
 		if c := m.toolCardFor(ev); c != nil {
 			c.phase = toolAsking

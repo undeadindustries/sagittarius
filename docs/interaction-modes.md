@@ -19,6 +19,7 @@ policy** for destructive tools.
 | **plan** | Read-only exploration plus plan writes under `docs/plans/` and `present_plan`. Safe read-only inspection shell commands run directly; unverified commands prompt once (or auto-run under YOLO); mutating commands and other writes are always blocked. Optional model override. |
 | **ask** | Read-only Q&A: read-only built-ins, read-only MCP tools, and read-only inspection shell commands (mutating commands are always blocked; unverified commands prompt once unless YOLO is enabled). Optional model override. |
 | **debug** | Extra verbose structured logging via `slog`; optional model override. Full tool access (same as agent). |
+| **team-lead** | Multi-chat technical lead and project manager (`Sagittarius.app` and `sagittarius --attach`). Coordinates specialist Team Member chats across granted projects without editing source files or running shell commands directly. |
 
 When `sagittarius.defaultMode` is unset, new sessions start in **agent** mode.
 Set it via `/settings` (General → "Default interaction mode") or by hand-editing
@@ -111,7 +112,8 @@ Example:
 
 ```text
 /mode show
-/mode agent | plan | ask | debug
+/mode agent | plan | ask | debug | team-lead
+/team-lead              # switch into Team Lead mode
 /mode settings          # open mode-override editor (alias: /modes)
 /modes                  # open mode-override editor
 ```
@@ -140,8 +142,22 @@ only available in plan mode.
 
 ### TUI shortcut
 
-Press **Shift+Tab** (or **Ctrl+Shift+M**) to cycle modes: agent → plan → ask → debug → agent.
-Use **Alt+1..4** to jump directly to agent / plan / ask / debug.
+Press **Shift+Tab** (or **Ctrl+Shift+M**) to cycle workspace modes: agent → plan → ask → debug → agent.
+Use **Alt+1..4** to jump directly to agent / plan / ask / debug, or click **lead** (or run `/team-lead`) to enter Team Lead mode.
+
+## Team Lead mode (`team-lead`)
+
+Team Lead mode turns a daemon-backed conversation (`Sagittarius.app` or `sagittarius --attach`) into a technical lead that manages specialist Team Member chats across one or more granted workspaces, including remote SSH projects.
+
+Switching a project chat into Team Lead mode automatically grants its own project root. `General` chats and additional projects are added explicitly with **+ Grant Project** or `/team grant [<host>:]<path>`. Multiple members in the same team share a project safely by taking turns one at a time. While a Team Lead holds a lease in a project, unleased sibling chats in that project remain usable for read-only **ask** mode and `/btw` side questions, while mutating turns stay blocked until unlocked.
+
+Team Lead can spin up role-specific chats (`team_create_member`) or adopt existing idle chats that you primed with custom personas (**+ Attach Chat** or `/team attach <session-id> [role]`). Each member chat keeps its own per-chat `Orchestrator` and model routing, so switching a member from `plan` to `agent` switches between its planning and coding models automatically.
+
+When `sagittarius.team.requirePlanBeforeEdits` is enabled (default `true`, toggleable via **Plan gate: ON** or `/team plan-gate [on|off]`), a member cannot enter `agent` or `debug` mode until it writes a plan under `docs/plans/` or `.sagittarius/team/<team-id>/<member>/` and Team Lead approves that plan path, even when `--yolo` is active on the member. Members can still use `ask` mode for fast read-only lookups without writing a plan first.
+
+You can open any leased member chat in the sidebar (`↳ <role>`) to watch live streaming thoughts, tool output, and diffs. Prompts sent by the lead carry a **Team Lead** badge. Team Lead answers member `ask_user` clarifications automatically, but it never approves member tool or boundary security confirmations: those prompts always bubble to you in both the member chat and the Team Lead chat. Click **Take Over** (or run `/takeover`) anytime to cancel an active member turn and reclaim manual control.
+
+Handoff notes, charters, and review reports live under `.sagittarius/team/<team-id>/<member>/`, which Sagittarius adds automatically to `.git/info/exclude` in standard Git repositories so `git status` stays clean.
 
 ## CLI overrides
 
@@ -160,13 +176,15 @@ interactive launches, and applies the same read-only tool restrictions as the
 Enforcement happens in the tool scheduler before execution and when building the
 tool list sent to the model:
 
-| Tool | agent / debug | plan | ask |
-|------|---------------|------|-----|
-| `read_file`, `grep_search`, `list_directory`, `activate_skill` | yes | yes | yes |
-| `google_web_search`, `web_fetch`, `run_project_checks` | yes | yes | yes |
-| `write_file` | yes | `docs/plans/` only | no |
-| `run_shell_command` | yes | read-only auto, unknown prompts once, mutating blocked | read-only auto, unknown prompts once, mutating blocked |
-| MCP tools | yes | read-only marked only | read-only marked only |
+| Tool | agent / debug | plan | ask | team-lead |
+|------|---------------|------|-----|-----------|
+| `read_file`, `grep_search`, `list_directory`, `activate_skill` | yes | yes | yes | yes |
+| `google_web_search`, `web_fetch`, `run_project_checks` | yes | yes | yes | yes |
+| `write_file` | yes | `docs/plans/` and `.sagittarius/team/` | no | `docs/plans/` and `.sagittarius/team/` |
+| `edit` | yes | `docs/plans/` and `.sagittarius/team/` | no | no |
+| `run_shell_command` | yes | read-only auto, unknown prompts once, mutating blocked | read-only auto, unknown prompts once, mutating blocked | no |
+| `team_*` (`team_create_member`, `team_send`, etc.) | no | no | no | yes |
+| MCP tools | yes | read-only marked only | read-only marked only | read-only marked only |
 
 An MCP tool counts as read-only when a trusted server declares `readOnlyHint` on
 it, or when it matches an exact tool name or `path.Match` glob pattern (such as

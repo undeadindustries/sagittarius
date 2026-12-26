@@ -291,6 +291,16 @@ func readSettingScopeValue(s *config.Settings, activeProviderID, key string) str
 			return fmtPtrBool(sag.Grill.Recommend)
 		}
 		return ""
+	case "sagittarius.team.requirePlanBeforeEdits":
+		if sag := sagOf(s); sag != nil && sag.Team != nil {
+			return fmtPtrBool(sag.Team.RequirePlanBeforeEdits)
+		}
+		return ""
+	case "sagittarius.team.maxMemberTurns":
+		if sag := sagOf(s); sag != nil && sag.Team != nil {
+			return fmtPtrInt(sag.Team.MaxMemberTurns)
+		}
+		return ""
 	case "sagittarius.web.searchEnabled":
 		if sag := sagOf(s); sag != nil && sag.Web != nil {
 			return fmtPtrBool(sag.Web.SearchEnabled)
@@ -1048,6 +1058,33 @@ func applySettingValue(s *config.Settings, key, value string) error {
 			return fmt.Errorf("defaultBudget must be >= 0 (0 = unlimited)")
 		}
 		ensureGoalConfig(s).DefaultBudget = &n
+	case "sagittarius.team.requirePlanBeforeEdits":
+		b, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("requirePlanBeforeEdits must be true/false: %w", err)
+		}
+		if s.Sagittarius == nil {
+			s.Sagittarius = &config.SagittariusSettings{}
+		}
+		if s.Sagittarius.Team == nil {
+			s.Sagittarius.Team = &config.SagittariusTeamConfig{}
+		}
+		s.Sagittarius.Team.RequirePlanBeforeEdits = &b
+	case "sagittarius.team.maxMemberTurns":
+		n, err := strconv.Atoi(value)
+		if err != nil {
+			return fmt.Errorf("maxMemberTurns must be an integer: %w", err)
+		}
+		if n < 0 || n > config.MaxTeamMaxMemberTurns {
+			return fmt.Errorf("maxMemberTurns must be between 0 and %d", config.MaxTeamMaxMemberTurns)
+		}
+		if s.Sagittarius == nil {
+			s.Sagittarius = &config.SagittariusSettings{}
+		}
+		if s.Sagittarius.Team == nil {
+			s.Sagittarius.Team = &config.SagittariusTeamConfig{}
+		}
+		s.Sagittarius.Team.MaxMemberTurns = &n
 	case "sagittarius.modelSwitchConfirmTokens":
 		n, err := strconv.Atoi(value)
 		if err != nil {
@@ -1426,6 +1463,14 @@ func clearSettingValue(s *config.Settings, key string) error {
 	case "sagittarius.goal.defaultBudget":
 		if s.Sagittarius != nil && s.Sagittarius.Goal != nil {
 			s.Sagittarius.Goal.DefaultBudget = nil
+		}
+	case "sagittarius.team.requirePlanBeforeEdits":
+		if s.Sagittarius != nil && s.Sagittarius.Team != nil {
+			s.Sagittarius.Team.RequirePlanBeforeEdits = nil
+		}
+	case "sagittarius.team.maxMemberTurns":
+		if s.Sagittarius != nil && s.Sagittarius.Team != nil {
+			s.Sagittarius.Team.MaxMemberTurns = nil
 		}
 	case "sagittarius.modelSwitchConfirmTokens":
 		if s.Sagittarius != nil {

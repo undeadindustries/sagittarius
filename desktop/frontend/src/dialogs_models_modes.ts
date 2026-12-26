@@ -150,6 +150,10 @@ const MODE_SLOT_METADATA: Readonly<Record<string, SlotMetadata>> = {
     label: "Debug",
     description: "Diagnostic mode focused on root-cause investigation and verification.",
   },
+  "team-lead": {
+    label: "Team Lead",
+    description: "Multi-chat technical lead that coordinates specialist sessions across granted projects.",
+  },
 };
 
 const SUBAGENT_SLOT_METADATA: Readonly<Record<string, SlotMetadata>> = {

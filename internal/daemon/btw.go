@@ -12,6 +12,7 @@ import (
 	"github.com/undeadindustries/sagittarius/internal/agent"
 	"github.com/undeadindustries/sagittarius/internal/config"
 	"github.com/undeadindustries/sagittarius/internal/engine"
+	"github.com/undeadindustries/sagittarius/internal/modes"
 	"github.com/undeadindustries/sagittarius/internal/session"
 	"github.com/undeadindustries/sagittarius/internal/storage"
 	"github.com/undeadindustries/sagittarius/pkg/protocol"
@@ -123,15 +124,26 @@ func (s *Server) handleSessionFork(ctx context.Context, raw json.RawMessage) (an
 	approvalMode := parentMS.eng.Runner.ApprovalMode()
 	newID := engine.NewSessionID()
 
+	childMode := parentMS.eng.Runner.InteractionMode().String()
+	childReadOnly := parentMS.eng.Runner.ReadOnlyActive()
+	if in.SideQuestion {
+		parentInTeamLead := parentMS.eng.Runner.InteractionMode() == modes.ModeTeamLead
+		projectLocked := s.team != nil && s.team.CheckProjectWriteAllowed(parentMS) != nil
+		if parentInTeamLead || projectLocked {
+			childMode = modes.ModeAsk.String()
+			childReadOnly = true
+		}
+	}
+
 	openParams := openManagedParams{
 		sessionID:             newID,
 		root:                  root,
 		hostID:                hostID,
-		mode:                  parentMS.eng.Runner.InteractionMode().String(),
+		mode:                  childMode,
 		model:                 modelOverride,
 		approval:              string(approvalMode),
 		yolo:                  approvalMode == agent.ApprovalYolo,
-		readOnly:              parentMS.eng.Runner.ReadOnlyActive(),
+		readOnly:              childReadOnly,
 		temporary:             temporary,
 		sideQuestion:          in.SideQuestion,
 		parentSessionID:       parentRecordID,
@@ -203,6 +215,9 @@ func (s *Server) handleSessionRewind(ctx context.Context, raw json.RawMessage) (
 	}
 	ms, err := s.lookupSession(in.SessionID)
 	if err != nil {
+		return nil, err
+	}
+	if err := s.team.CheckProjectWriteAllowed(ms); err != nil {
 		return nil, err
 	}
 	return ms.RewindSession(ctx, in)

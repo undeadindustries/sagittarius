@@ -86,6 +86,9 @@ func (s *Server) handlePromptsSelect(ctx context.Context, raw json.RawMessage) (
 	if err != nil {
 		return nil, err
 	}
+	if err := s.team.CheckHumanMutationAllowed(ms); err != nil {
+		return nil, err
+	}
 	deps := ms.app.SystemPromptDialogDeps()
 	scope, err := resolveEffectiveScope(in.Scope, deps.ProjectAvailable())
 	if err != nil {
@@ -133,6 +136,9 @@ func (s *Server) handlePromptsSave(ctx context.Context, raw json.RawMessage) (an
 	}
 	ms, err := s.lookupSession(in.SessionID)
 	if err != nil {
+		return nil, err
+	}
+	if err := s.team.CheckHumanMutationAllowed(ms); err != nil {
 		return nil, err
 	}
 	deps := ms.app.SystemPromptDialogDeps()

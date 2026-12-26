@@ -117,6 +117,9 @@ type Options struct {
 	// InitialChatSettings seeds per-chat model and Orchestrator overrides for a
 	// newly opened forked session without mutating settings.json on disk.
 	InitialChatSettings *config.Settings
+	// TeamController optionally binds the daemon TeamCoordinator at construction
+	// time so SetRegistry includes Team Lead tools immediately.
+	TeamController agent.TeamController
 }
 
 // SubagentsOverride specifies in-memory enablement overrides for one session's
@@ -454,6 +457,10 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 	if opts.ModeOverride != nil {
 		initialMode = *opts.ModeOverride
 	}
+	if initialMode == modes.ModeTeamLead && opts.TeamController == nil {
+		releaseDocs()
+		return nil, agent.ErrNoTeamController
+	}
 	baseProviderID := config.NormalizeProviderID(settings.ActiveProvider())
 	effectiveSettings := settings
 	cliModel := ""
@@ -784,6 +791,7 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 		SideQuestion:          initialSideQuestion,
 		AutoDenyConfirmations: opts.AutoDenyConfirmations,
 		Isolated:              opts.Isolated,
+		TeamController:        opts.TeamController,
 	}
 	if verboseLog != nil {
 		runnerCfg.VerboseLog = verboseLog

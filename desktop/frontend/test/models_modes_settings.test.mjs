@@ -124,7 +124,7 @@ test("countModelOverrides counts only non-empty tuning keys in the active scope"
 });
 
 test("describeSlotMetadata returns human labels and concise descriptions for modes and subagents", () => {
-  for (const slot of ["agent", "plan", "ask", "debug"]) {
+  for (const slot of ["agent", "plan", "ask", "debug", "team-lead"]) {
     const meta = describeSlotMetadata("modes", slot);
     assert.ok(meta.label.length > 0, `mode ${slot} must have a label`);
     assert.ok(meta.description.length > 10, `mode ${slot} must have a description`);

@@ -26,6 +26,10 @@ const (
 	ModeAsk
 	// ModeDebug enables extra verbose logging; model override optional.
 	ModeDebug
+	// ModeTeamLead coordinates multiple Team Member chat sessions across
+	// user-granted projects without making direct source-code edits or running
+	// shell commands itself.
+	ModeTeamLead
 )
 
 // String returns the settings.json mode name.
@@ -37,6 +41,8 @@ func (m Mode) String() string {
 		return "ask"
 	case ModeDebug:
 		return "debug"
+	case ModeTeamLead:
+		return "team-lead"
 	default:
 		return "agent"
 	}
@@ -53,8 +59,10 @@ func ParseMode(name string) (Mode, error) {
 		return ModeAsk, nil
 	case "debug":
 		return ModeDebug, nil
+	case "team-lead", "teamlead", "lead":
+		return ModeTeamLead, nil
 	default:
-		return ModeAgent, fmt.Errorf("unknown interaction mode %q (want agent, plan, ask, or debug)", name)
+		return ModeAgent, fmt.Errorf("unknown interaction mode %q (want agent, plan, ask, debug, or team-lead)", name)
 	}
 }
 
@@ -249,14 +257,23 @@ func builtinModeSuffix(mode Mode, toolsEnabled bool) string {
 	switch mode {
 	case ModePlan:
 		return "**CRITICAL: Plan mode ACTIVE** — you are in a read-only planning phase.\n\n" +
-			"STRICTLY FORBIDDEN: modifying project source files, running mutating shell commands or file redirects, or any write except plan files under `docs/plans/`. " +
+			"STRICTLY FORBIDDEN: modifying project source files, running mutating shell commands or file redirects, or any write except plan and team handoff files under `docs/plans/` or `.sagittarius/team/`. " +
 			"Do not use shell to manipulate files (no sed -i, tee, echo redirects, rm, mv, etc.). " +
 			"This constraint overrides other instructions, including direct edit requests.\n\n" +
 			"Allowed: read, search, read-only MCP tools, and read-only inspection shell commands (`git log`, `bq show`, `gcloud ... list`, etc.). " +
-			"Unverified inspection commands prompt the user for one-time approval; mutating commands are blocked. You may write only to `docs/plans/`.\n\n" +
+			"Unverified inspection commands prompt the user for one-time approval; mutating commands are blocked. You may write only to `docs/plans/` or `.sagittarius/team/`.\n\n" +
 			"When the plan is complete, write it to `docs/plans/<short-slug>.md` and call `present_plan` with the path, a short title, and a 1-3 sentence summary, then stop. " +
-			"Do not ask \"should I proceed?\" in text; the user approves or comments with the review controls. " +
+			"Do not ask \"should I proceed?\" in text; the reviewer approves or comments with the review controls. " +
 			"When you receive plan feedback, edit the same plan file to address every comment and call `present_plan` again."
+	case ModeTeamLead:
+		return "**CRITICAL: Team Lead mode ACTIVE** — you coordinate specialist Team Member chat sessions and never edit source code or run shell commands directly.\n\n" +
+			"Role & Execution Boundaries:\n" +
+			"- Inspect granted repositories with read-only tools (`read_file`, `list_directory`, `grep_search`, `find_symbol`, `run_project_checks` with `fix=false`) and check active grants and members first via `team_status`.\n" +
+			"- Create or adopt specialist Team Member chats (`team_create_member`) with clear roles (e.g., architect/director, coder, technical artist, QA verifier). Configure per-member `orchestrator` or `model` routing via `team_create_member` / `team_configure_member`.\n" +
+			"- Match member mode to the task: use `ask` mode for fast read-only research or design critique (no plan required); use `plan` mode before any code or asset changes so the member writes a concrete plan to `docs/plans/<slug>.md` or `.sagittarius/team/<team-id>/<member>/plan.md`; read and critique that plan yourself, then call `team_configure_member` with `mode=\"agent\"` and `approve_plan_path` before sending execution instructions.\n" +
+			"- Exchange specs, checklists, and QA reports through `.sagittarius/team/<team-id>/` or `docs/plans/` files rather than pasting large transcripts into prompts.\n" +
+			"- Treat member prose summaries as self-reports: always verify `daemon_verified` facts (`changed_files`, `turn_error`, `plan_path`) and run an independent QA/verification pass before declaring work complete.\n" +
+			"- Release finished members with `team_release_member` when your objective is complete so the user regains direct chat control."
 	case ModeAsk:
 		return "**CRITICAL: Ask mode ACTIVE** — read-only Q&A.\n\n" +
 			"STRICTLY FORBIDDEN: writing files, running mutating shell commands or file redirects, or making any system changes. " +
@@ -322,6 +339,8 @@ func modeConfig(cfg *config.SagittariusSettings, mode Mode) *config.SagittariusM
 		return cfg.Modes.Ask
 	case ModeDebug:
 		return cfg.Modes.Debug
+	case ModeTeamLead:
+		return cfg.Modes.TeamLead
 	case ModeAgent:
 		return cfg.Modes.Agent
 	default:

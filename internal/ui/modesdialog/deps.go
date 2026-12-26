@@ -23,14 +23,14 @@ type ModelEntry struct {
 
 // ModeEntry describes one interaction mode and its current override.
 type ModeEntry struct {
-	Mode     string // "agent", "plan", "ask", "debug"
+	Mode     string // "agent", "plan", "ask", "debug", "team-lead"
 	Provider string // "" = no override
 	Model    string // "" = no override
 }
 
 // Deps performs the settings side effects the modes-override editor needs.
 type Deps interface {
-	// ListModes returns the four interaction modes with their current overrides
+	// ListModes returns the interaction modes with their current overrides
 	// from the merged (effective) settings.
 	ListModes() []ModeEntry
 	// AllActiveModels returns all (provider, model) pairs for the picker.

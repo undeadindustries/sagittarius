@@ -2055,6 +2055,22 @@ func (s *Service) PlanRespond(ctx context.Context, p protocol.PlanRespondParams)
 	return cli.PlanRespond(ctx, p)
 }
 
+func (s *Service) TeamConfigure(ctx context.Context, p protocol.TeamConfigureParams) (*protocol.TeamConfigureResult, error) {
+	cli, _, err := s.ensureClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return cli.TeamConfigure(ctx, p)
+}
+
+func (s *Service) TeamTakeOver(ctx context.Context, p protocol.TeamTakeOverParams) (*protocol.TeamTakeOverResult, error) {
+	cli, _, err := s.ensureClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return cli.TeamTakeOver(ctx, p)
+}
+
 func (s *Service) MCPList(ctx context.Context, sessionID string) (*protocol.MCPListResult, error) {
 	cli, _, err := s.ensureClient(ctx)
 	if err != nil {

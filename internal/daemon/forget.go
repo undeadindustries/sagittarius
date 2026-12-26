@@ -122,6 +122,7 @@ func (s *Server) handleProjectForget(_ context.Context, raw json.RawMessage) (an
 	if s.termMgr != nil {
 		s.termMgr.KillWorkspace(key)
 	}
+	s.team.OnWorkspaceForgotten(key)
 	if s.fsWatchMgr != nil {
 		s.fsWatchMgr.CloseWorkspace(key)
 	}

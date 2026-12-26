@@ -202,6 +202,9 @@ func (ms *managedSession) statusSnapshot() protocol.StatusSnapshot {
 		snap.Metrics = m
 	}
 	snap.Pending = ms.computePendingConfig(activeID, modelName, snap.Detail)
+	if ms.team != nil {
+		ms.team.EnrichStatus(ms, &snap)
+	}
 	return snap
 }
 
@@ -320,6 +323,9 @@ func (s *Server) handleSessionYolo(_ context.Context, raw json.RawMessage) (any,
 	}
 	ms, err := s.lookupSession(in.SessionID)
 	if err != nil {
+		return nil, err
+	}
+	if err := s.team.CheckHumanMutationAllowed(ms); err != nil {
 		return nil, err
 	}
 	ms.opMu.Lock()

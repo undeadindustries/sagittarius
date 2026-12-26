@@ -145,6 +145,10 @@ import type {
   SettingsGetResult,
   SettingsWriteResult,
   StatusSnapshot,
+  TeamConfigureParams,
+  TeamConfigureResult,
+  TeamTakeOverParams,
+  TeamTakeOverResult,
   ToolsListResult,
   UploadProgressEvent,
   WindowSpec,
@@ -272,6 +276,12 @@ export const rpc = {
   },
   sessionRewind(params: SessionRewindParams): Promise<SessionRewindResult> {
     return invoke<SessionRewindResult>("SessionRewind", params);
+  },
+  teamConfigure(params: TeamConfigureParams): Promise<TeamConfigureResult> {
+    return invoke<TeamConfigureResult>("TeamConfigure", params);
+  },
+  teamTakeOver(params: TeamTakeOverParams): Promise<TeamTakeOverResult> {
+    return invoke<TeamTakeOverResult>("TeamTakeOver", params);
   },
   sessionNew(params: {
     root: string;

@@ -199,6 +199,9 @@ type RunnerConfig struct {
 	// AGENTS.md, all MEMORY.md files, and save_memory registration, loading only
 	// <WorkDir>/AGENTS.md when present.
 	Isolated bool
+	// TeamController binds the daemon TeamCoordinator when running inside the
+	// multi-session daemon. Nil in standalone CLI/TUI sessions.
+	TeamController TeamController
 }
 
 // Runner orchestrates conversation history and provider streaming for the agent loop.
@@ -257,6 +260,8 @@ type Runner struct {
 	// taken while regMu is held, never the reverse.
 	approvalMu sync.RWMutex
 	approval   ApprovalMode
+	teamMu     sync.RWMutex
+	teamCtrl   TeamController
 	// initialApproval is the approval mode the session started with, so
 	// turning yolo off restores autoEdit rather than forcing default.
 	initialApproval     ApprovalMode
@@ -736,10 +741,14 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 		runner.chatSettings = config.SanitizeChatSettings(cfg.InitialChatSettings)
 	}
 
+	if cfg.TeamController != nil {
+		runner.teamCtrl = cfg.TeamController
+	}
 	if !cfg.OmitSessionTools {
 		registerGoalTools(runner, registry)
 		registerGrillTools(runner, registry)
 		registerPlanTools(runner, registry)
+		registerTeamTools(runner, registry)
 		registerSubagentTools(runner, registry, cfg.Settings)
 		registerWorkingMemoryTools(runner, registry, cfg.Settings)
 		registerWaitUntilTool(runner, registry)
@@ -787,6 +796,33 @@ func (r *Runner) LastGenerateRequest() *provider.GenerateRequest {
 	r.lastRequestMu.RLock()
 	defer r.lastRequestMu.RUnlock()
 	return r.lastRequest
+}
+
+// TeamController returns the daemon TeamController bound to this runner, or nil
+// in standalone sessions.
+func (r *Runner) TeamController() TeamController {
+	if r == nil {
+		return nil
+	}
+	r.teamMu.RLock()
+	defer r.teamMu.RUnlock()
+	return r.teamCtrl
+}
+
+// SetTeamController binds or replaces the daemon TeamController on r.
+func (r *Runner) SetTeamController(tc TeamController) {
+	if r == nil {
+		return
+	}
+	r.teamMu.Lock()
+	r.teamCtrl = tc
+	r.teamMu.Unlock()
+}
+
+// IsLeasedMember reports whether this session is currently leased by a Team Lead.
+func (r *Runner) IsLeasedMember() bool {
+	tc := r.TeamController()
+	return tc != nil && tc.IsLeasedMember()
 }
 
 // DebugRequest returns the most recent request as indented JSON for /chat debug.

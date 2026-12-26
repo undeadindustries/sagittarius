@@ -44,6 +44,9 @@ func (h *appHooks) startGoal(objective string, tokenBudget *int, initialStatus g
 	if h.app == nil || h.app.runner == nil {
 		return fmt.Errorf("runner not available")
 	}
+	if h.app.runner.IsLeasedMember() {
+		return fmt.Errorf("session is controlled by Team Lead; /goal is disabled on leased Team Members")
+	}
 	maxTurns := h.configuredGoalMaxTurns()
 	settings := h.app.effectiveSettings()
 	if settings != nil && settings.Sagittarius != nil && settings.Sagittarius.Goal != nil {

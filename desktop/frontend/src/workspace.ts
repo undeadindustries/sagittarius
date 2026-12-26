@@ -166,6 +166,7 @@ import {
   isUnknownSessionError,
   matchesOrchestratorFilter,
   matchesPendingProvider,
+  mergeEffectivePendingInteractions,
   normalizeCanonicalMode,
   normalizeProviderDisplayId,
   parseSudoSlashOp,
@@ -201,6 +202,7 @@ export {
   isModalSafeShortcutAction,
   matchesOrchestratorFilter,
   matchesPendingProvider,
+  mergeEffectivePendingInteractions,
   normalizeCanonicalMode,
   normalizeProviderDisplayId,
   parseSudoSlashOp,
@@ -308,6 +310,7 @@ import type {
   SessionHandle,
   SessionSummary,
   StatusSnapshot,
+  TeamMemberSummary,
   WindowSpec,
 } from "./types.ts";
 
@@ -527,8 +530,10 @@ export class WorkspaceController {
   private lastTopbarSig: string | null = null;
   private lastQueuedSig: string | null = null;
   private lastPostureSig: string | null = null;
+  private lastTeamBarSig: string | null = null;
   private lastAttachmentsSig: string | null = null;
   private postureStripEl!: HTMLElement;
+  private teamBarEl!: HTMLElement;
   private attachmentsEl!: HTMLElement;
   private queuedEl!: HTMLElement;
   private completionsEl!: HTMLElement;
@@ -537,6 +542,7 @@ export class WorkspaceController {
   private composerInput!: HTMLTextAreaElement;
   private sendBtn!: HTMLButtonElement;
   private cancelBtn!: HTMLButtonElement;
+  private attachBtn!: HTMLButtonElement;
   private statusFooterEl!: HTMLElement;
   private readonly modePillRefs = new Map<CanonicalMode, ModePillRefs>();
   private modelAnchorEl!: HTMLElement;
@@ -2135,6 +2141,10 @@ export class WorkspaceController {
   public async toggleYolo(): Promise<void> {
     const cur = this.getActiveSession();
     if (!cur) return;
+    if (cur.handle.status.leasedBy) {
+      this.showToast("Controlled by Team Lead. Click Take Over to change Yolo.");
+      return;
+    }
     try {
       const res = await rpc.sessionYolo(cur.handle.sessionId);
       cur.handle.yolo = res.yolo;
@@ -2173,6 +2183,10 @@ export class WorkspaceController {
   public async cycleReasoning(): Promise<void> {
     const cur = this.getActiveSession();
     if (!cur) return;
+    if (cur.handle.status.leasedBy) {
+      this.showToast("Controlled by Team Lead. Click Take Over to change reasoning.");
+      return;
+    }
     try {
       const res = await rpc.reasoningCycle(cur.handle.sessionId);
       cur.handle.status = res.status;
@@ -3333,6 +3347,10 @@ export class WorkspaceController {
   private async switchModeShortcut(mode: string): Promise<void> {
     const cur = this.getActiveSession();
     if (!cur) return;
+    if (cur.handle.status.leasedBy) {
+      this.showToast("Controlled by Team Lead. Click Take Over to switch modes.");
+      return;
+    }
     const effective = (cur.handle.status.pending?.mode || cur.handle.mode).toLowerCase();
     if (effective === mode) return;
     await this.invokeSlashOp("mode", mode);
@@ -3346,6 +3364,10 @@ export class WorkspaceController {
   private async cycleModel(step: 1 | -1): Promise<void> {
     const cur = this.getActiveSession();
     if (!cur) return;
+    if (cur.handle.status.leasedBy) {
+      this.showToast("Controlled by Team Lead. Click Take Over to switch models.");
+      return;
+    }
     const sid = cur.handle.sessionId;
     let data: ModelsListResult;
     try {
@@ -3595,6 +3617,12 @@ export class WorkspaceController {
     });
     this.queuedEl.hidden = true;
 
+    this.teamBarEl = el("div", {
+      className: "sag-team-bar-slot",
+      attrs: { role: "region", "aria-label": "Team Lead coordination" },
+    });
+    this.teamBarEl.hidden = true;
+
     const composerLabel = el("label", {
       className: "visually-hidden",
       text: "Prompt or slash command",
@@ -3662,7 +3690,7 @@ export class WorkspaceController {
       }
     });
 
-    const attachBtn = btn(
+    this.attachBtn = btn(
       "Attach",
       "btn btn-sm btn-outline-secondary",
       () => {
@@ -3695,8 +3723,9 @@ export class WorkspaceController {
       className: "sag-mode-pills",
       attrs: { role: "group", "aria-label": "Interaction mode" },
     });
-    for (const m of ["agent", "plan", "ask", "debug"] as const) {
-      const labelSpan = el("span", { text: m });
+    for (const m of ["agent", "plan", "ask", "debug", "team-lead"] as const) {
+      const displayLabel = m === "team-lead" ? "lead" : m;
+      const labelSpan = el("span", { text: displayLabel });
       const pendingSpan = el("span", { className: "sag-pending-pill", text: "Next" });
       pendingSpan.hidden = true;
       const pillBtn = el(
@@ -3851,13 +3880,14 @@ export class WorkspaceController {
       [
         this.completionsEl,
         this.postureStripEl,
+        this.teamBarEl,
         this.attachmentsEl,
         this.queuedEl,
         composerLabel,
         el("div", { className: "d-flex gap-2 align-items-end" }, [
           this.composerBoxEl,
           el("div", { className: "d-flex flex-column gap-1" }, [
-            attachBtn,
+            this.attachBtn,
             this.cancelBtn,
             this.sendBtn,
           ]),
@@ -4797,6 +4827,22 @@ export class WorkspaceController {
             displayBranch = cachedWsBranch.branch;
           }
         }
+        const isLeadRow = localState
+          ? Boolean(localState.handle.isTeamLead || localState.handle.status.team || localState.handle.mode === "team-lead")
+          : Boolean(s.isTeamLead);
+        const leasedBySid = localState
+          ? (localState.handle.status.leasedBy?.leadSessionId ?? localState.handle.leasedBySessionId ?? "")
+          : (s.leasedBySessionId ?? "");
+        const memberTag = localState
+          ? (localState.handle.status.leasedBy?.memberName ?? localState.handle.teamMemberName ?? "")
+          : (s.teamMemberName ?? "");
+        const effPendingCount = localState
+          ? mergeEffectivePendingInteractions(
+              s.sessionId,
+              localState.pendingInteractions,
+              localState.handle.status.team?.pendingConfirms,
+            ).length
+          : 0;
         return [
           s.sessionId,
           s.recordId ?? "",
@@ -4807,7 +4853,10 @@ export class WorkspaceController {
           s.temporary || localState?.handle.status.temporary ? 1 : 0,
           s.archived ? 1 : 0,
           computeSessionDotState(s, localState),
-          localState?.pendingInteractions.length ?? 0,
+          effPendingCount,
+          isLeadRow ? 1 : 0,
+          leasedBySid,
+          memberTag,
           displayBranch,
           subParts.model,
           subParts.date,
@@ -5077,7 +5126,39 @@ export class WorkspaceController {
               text: isBusy ? `${titleText} (running)` : titleText,
             }),
           ];
-          const pendingCount = localState?.pendingInteractions.length ?? 0;
+          const isLeadRow = localState
+            ? Boolean(localState.handle.isTeamLead || localState.handle.status.team || localState.handle.mode === "team-lead")
+            : Boolean(s.isTeamLead);
+          const leasedBySid = localState
+            ? (localState.handle.status.leasedBy?.leadSessionId ?? localState.handle.leasedBySessionId ?? "")
+            : (s.leasedBySessionId ?? "");
+          const memberTag = localState
+            ? (localState.handle.status.leasedBy?.memberName ?? localState.handle.teamMemberName ?? "")
+            : (s.teamMemberName ?? "");
+          if (isLeadRow) {
+            titleRowChildren.push(
+              el("span", {
+                className: "sag-session-team-tag flex-shrink-0",
+                text: "LEAD",
+                title: "Team Lead session",
+              }),
+            );
+          } else if (leasedBySid) {
+            titleRowChildren.push(
+              el("span", {
+                className: "sag-session-member-tag text-truncate flex-shrink-0",
+                text: memberTag ? `↳ ${memberTag}` : "↳ Team",
+                title: "Controlled by Team Lead",
+              }),
+            );
+          }
+          const pendingCount = localState
+            ? mergeEffectivePendingInteractions(
+                s.sessionId,
+                localState.pendingInteractions,
+                localState.handle.status.team?.pendingConfirms,
+              ).length
+            : 0;
           if (pendingCount > 0) {
             titleRowChildren.push(
               el("span", {
@@ -7957,7 +8038,12 @@ export class WorkspaceController {
     } finally {
       // Render pending approvals and ask_user prompts even if a transcript row fails.
       // Reconcile by interactionId so active inputs and buttons survive streaming renders.
-      this.reconcileInteractionCards(sessionId, cur.pendingInteractions);
+      const effectivePending = mergeEffectivePendingInteractions(
+        sessionId,
+        cur.pendingInteractions,
+        cur.handle.status.team?.pendingConfirms,
+      );
+      this.reconcileInteractionCards(sessionId, effectivePending);
 
       if (nearBottom || this.forceScrollBottom) {
         this.forceScrollBottom = false;
@@ -7976,11 +8062,13 @@ export class WorkspaceController {
       this.interactionCardNodes.clear();
       this.interactionCardSessionId = sessionId;
     }
+    const cur = this.sessions.get(sessionId);
+    const isLeased = Boolean(cur?.handle.status.leasedBy);
     reconcileKeyedCards(
       this.interactionsEl,
       this.interactionCardNodes,
       pending,
-      (p) => p.interactionId,
+      (p) => `${p.interactionId}:${isLeased && p.kind === "ask" ? "ro" : "rw"}`,
       (p) => this.buildInteractionCard(sessionId, p),
     );
   }
@@ -8849,7 +8937,7 @@ export class WorkspaceController {
   private itemSignature(cur: SessionViewState, item: TranscriptItem): string {
     switch (item.kind) {
       case "user":
-        return `u:${item.text.length}:${item.imageCount}`;
+        return `u:${item.origin ?? ""}:${item.text.length}:${item.imageCount}`;
       case "assistant": {
         const showThinking = effectiveShowThinking(cur);
         if (isLiveAssistant(cur, item)) {
@@ -8938,11 +9026,15 @@ export class WorkspaceController {
         });
         rightMeta.push(actionsBtn);
 
+        const isTeamLeadOrigin = item.origin === "team_lead";
         const header = el(
           "div",
           { className: "d-flex align-items-center justify-content-between mb-1" },
           [
-            el("span", { className: "badge text-bg-secondary", text: "You" }),
+            el("span", {
+              className: isTeamLeadOrigin ? "badge sag-badge-team-lead" : "badge text-bg-secondary",
+              text: isTeamLeadOrigin ? "Team Lead" : "You",
+            }),
             el("div", { className: "d-flex align-items-center gap-2" }, rightMeta),
           ],
         );
@@ -9372,26 +9464,50 @@ export class WorkspaceController {
     sessionId: string,
     p: InteractionPayload,
   ): HTMLElement {
-    return buildInteractionCardDom(p, {
-      onConfirm: (decision) => {
-        void rpc
-          .respondInteraction({
-            sessionId,
-            interactionId: p.interactionId,
-            decision,
-          })
-          .catch((e) => this.showToast(formatError(e), true));
+    const targetSessionId = p.sessionId || sessionId;
+    const cur = this.sessions.get(sessionId);
+    const leasedAskReadOnly = Boolean(cur?.handle.status.leasedBy && p.kind === "ask");
+    return buildInteractionCardDom(
+      p,
+      {
+        onConfirm: (decision) => {
+          void rpc
+            .respondInteraction({
+              sessionId: targetSessionId,
+              interactionId: p.interactionId,
+              decision,
+            })
+            .catch((e) => this.showToast(formatError(e), true));
+        },
+        onAsk: (answer) => {
+          void rpc
+            .respondInteraction({
+              sessionId: targetSessionId,
+              interactionId: p.interactionId,
+              answer,
+            })
+            .catch((e) => this.showToast(formatError(e), true));
+        },
       },
-      onAsk: (answer) => {
-        void rpc
-          .respondInteraction({
-            sessionId,
-            interactionId: p.interactionId,
-            answer,
-          })
-          .catch((e) => this.showToast(formatError(e), true));
+      Date.now(),
+      {
+        leasedAskReadOnly,
+        ...(targetSessionId !== sessionId
+          ? {
+              onViewMember: () => {
+                const team = cur?.handle.status.team;
+                const pc = team?.pendingConfirms?.find((x) => x.memberSessionId === targetSessionId);
+                const mem = team?.members?.find((x) => x.sessionId === targetSessionId);
+                void this.navigateToSessionById(
+                  targetSessionId,
+                  pc?.root ?? mem?.root ?? "",
+                  pc?.hostId ?? mem?.hostId ?? "",
+                );
+              },
+            }
+          : {}),
       },
-    });
+    );
   }
 
   /**
@@ -9484,24 +9600,39 @@ export class WorkspaceController {
     const busy = Boolean(cur?.activeTurnId);
     const canStop = Boolean(cur && (cur.activeTurnId || cur.pendingOpLabel));
     const isBtw = this.hasBtwComposerIntent();
+    const isLeased = Boolean(cur?.handle.status.leasedBy);
     this.composerInput.placeholder = this.composerPlaceholderFor(cur);
+    const lockInput = Boolean(isLeased && !isBtw);
+    if (this.composerInput.readOnly !== lockInput) {
+      this.composerInput.readOnly = lockInput;
+    }
     this.cancelBtn.hidden = !canStop;
-    const nextSendDisabled = !cur;
+    const nextSendDisabled = !cur || lockInput;
     if (this.sendBtn.disabled !== nextSendDisabled) {
       this.sendBtn.disabled = nextSendDisabled;
     }
     const nextSendLabel = !isBtw && (busy || cur?.pendingOpLabel) ? "Queue" : "Send";
     setTextIfChanged(this.sendBtn, nextSendLabel);
-    const nextSendTitle = isBtw
-      ? "Ask a side question without interrupting the conversation (Enter)"
-      : busy
-        ? "Queue this prompt; it runs when the current turn finishes"
-        : "Send (Enter)";
+    const nextSendTitle = lockInput
+      ? "Controlled by Team Lead (click Take Over or Ask /btw above)"
+      : isBtw
+        ? "Ask a side question without interrupting the conversation (Enter)"
+        : busy
+          ? "Queue this prompt; it runs when the current turn finishes"
+          : "Send (Enter)";
     if (this.sendBtn.title !== nextSendTitle) {
       this.sendBtn.title = nextSendTitle;
     }
     this.renderCancelButton(cur);
     this.renderQueuedPill(cur);
+
+    const effectivePending = cur
+      ? mergeEffectivePendingInteractions(
+          cur.handle.sessionId,
+          cur.pendingInteractions,
+          cur.handle.status.team?.pendingConfirms,
+        )
+      : [];
 
     const pendingChanges = cur
       ? Boolean(cur.handle.status.hasPendingChanges ?? hasFileEdits(cur.items))
@@ -9531,7 +9662,7 @@ export class WorkspaceController {
           skillsDisabled ? 1 : 0,
           cur.handle.root,
           this.userHome,
-          cur.pendingInteractions.length,
+          effectivePending.length,
         ])
       : "none";
     if (postureSig !== this.lastPostureSig) {
@@ -9692,8 +9823,8 @@ export class WorkspaceController {
             postureBadges.push(badgeEl);
           }
         }
-        if (cur.pendingInteractions.length > 0) {
-          const count = cur.pendingInteractions.length;
+        if (effectivePending.length > 0) {
+          const count = effectivePending.length;
           postureBadges.unshift(
             btn(
               count > 1 ? `Approval waiting (${count}): Show` : "Approval waiting: Show",
@@ -9778,12 +9909,15 @@ export class WorkspaceController {
       if (this.sendBtn.dataset["mode"] !== "agent") {
         this.sendBtn.dataset["mode"] = "agent";
       }
+      this.teamBarEl.hidden = true;
+      this.lastTeamBarSig = null;
       this.closePopover();
       this.statusFooterEl.hidden = true;
       return;
     }
 
     const footer = resolveDisplayedFooterState(cur.handle);
+    this.renderTeamAndLockBanner(cur, footer);
     if (this.composerBoxEl.dataset["mode"] !== footer.composerMode) {
       this.composerBoxEl.dataset["mode"] = footer.composerMode;
     }
@@ -9792,16 +9926,21 @@ export class WorkspaceController {
     }
     this.statusFooterEl.hidden = false;
 
-    for (const m of ["agent", "plan", "ask", "debug"] as const) {
+    for (const m of ["agent", "plan", "ask", "debug", "team-lead"] as const) {
       const refs = this.modePillRefs.get(m);
       if (!refs) continue;
       const isLive = footer.liveMode === m;
       const isPending = footer.pendingMode === m;
+      refs.btn.disabled = isLeased;
       refs.btn.setAttribute("aria-pressed", isLive ? "true" : "false");
       refs.btn.classList.toggle("is-pending", isPending);
       refs.pendingSpan.hidden = !isPending;
-      if (isPending) {
+      if (isLeased) {
+        refs.btn.title = "Controlled by Team Lead (click Take Over above)";
+      } else if (isPending) {
         refs.btn.title = `Switches to ${m} on next turn`;
+      } else if (m === "team-lead") {
+        refs.btn.title = "Team Lead mode: coordinate specialist chats across granted projects";
       } else {
         refs.btn.removeAttribute("title");
       }
@@ -9837,6 +9976,13 @@ export class WorkspaceController {
     const yoloOn = Boolean(cur.handle.yolo);
     setTextIfChanged(this.yoloBtn, yoloOn ? "Yolo: ON" : "Yolo");
     this.yoloBtn.setAttribute("aria-pressed", yoloOn ? "true" : "false");
+    this.yoloBtn.disabled = isLeased;
+    this.modelTriggerBtn.disabled = isLeased;
+    this.promptTriggerBtn.disabled = isLeased;
+    this.attachBtn.disabled = isLeased && !this.hasBtwComposerIntent();
+    if (isLeased && this.openPopover) {
+      this.closePopover();
+    }
 
     const showThinking = effectiveShowThinking(cur);
     setTextIfChanged(this.thinkingBtn, showThinking ? "Thinking: ON" : "Thinking");
@@ -9848,6 +9994,516 @@ export class WorkspaceController {
       this.metricsEl.title = met.title;
     } else {
       this.metricsEl.removeAttribute("title");
+    }
+  }
+
+  private async navigateToSessionById(targetSessionId: string, fallbackRoot = "", fallbackHostId = ""): Promise<void> {
+    if (!targetSessionId) return;
+    const local = this.sessions.get(targetSessionId);
+    if (local) {
+      await this.resumeAndActivate(
+        local.handle.root,
+        targetSessionId,
+        local.handle.hostId ?? local.handle.status.hostId ?? "",
+      );
+      return;
+    }
+    let summary = this.sessionSummaries.find((s) => s.sessionId === targetSessionId);
+    if (!summary) {
+      await this.refreshLists();
+      summary = this.sessionSummaries.find((s) => s.sessionId === targetSessionId);
+    }
+    if (summary) {
+      await this.resumeAndActivate(summary.root ?? fallbackRoot, targetSessionId, summary.hostId ?? fallbackHostId);
+      return;
+    }
+    if (fallbackRoot) {
+      await this.resumeAndActivate(fallbackRoot, targetSessionId, fallbackHostId);
+      return;
+    }
+    this.showToast("Session is no longer open.", true);
+  }
+
+  private renderTeamAndLockBanner(cur: SessionViewState, footer: DisplayedFooterState): void {
+    const status = cur.handle.status;
+    const leased = status.leasedBy;
+    const projLock = !leased ? status.projectLockedBy : undefined;
+    const showLeadBar = !leased && !projLock && (footer.composerMode === "team-lead" || Boolean(status.team));
+    const sig = JSON.stringify([
+      cur.handle.sessionId,
+      footer.composerMode,
+      leased ?? null,
+      projLock ?? null,
+      showLeadBar ? (status.team ?? { empty: true }) : null,
+      Boolean(cur.activeTurnId),
+    ]);
+    if (sig === this.lastTeamBarSig) {
+      return;
+    }
+    this.lastTeamBarSig = sig;
+    clearNode(this.teamBarEl);
+
+    if (leased) {
+      this.teamBarEl.hidden = false;
+      const leadLabel = leased.leadTitle || leased.leadSessionId.slice(0, 8);
+      const rolePart = leased.memberName ? ` · Role: ${leased.memberName}` : "";
+      const planPart = leased.requirePlanBeforeEdits
+        ? leased.planApproved
+          ? " · Plan approved"
+          : " · Plan gate active"
+        : "";
+      const textNode = el("div", { className: "d-flex align-items-center flex-wrap gap-2" }, [
+        el("span", { className: "badge sag-badge-team-lead", text: "Leased" }),
+        el("span", {
+          text: `Controlled by Team Lead "${leadLabel}"${rolePart} (${footer.liveMode}${planPart})`,
+        }),
+      ]);
+      const actions = el("div", { className: "d-flex align-items-center flex-wrap gap-2" }, [
+        btn(
+          "Ask /btw",
+          "btn btn-sm btn-outline-info py-0 px-2",
+          () => {
+            this.composerChips = addComposerChip(this.composerChips, {
+              id: "cmd:btw",
+              kind: "command",
+              op: "btw",
+              label: "/btw",
+              icon: "btw",
+            });
+            this.sessionComposerChips.set(cur.handle.sessionId, [...this.composerChips]);
+            this.renderComposerChips();
+            this.renderComposerControls();
+            this.composerInput.focus();
+          },
+          { title: "Ask a read-only side question without unlocking this session" },
+        ),
+        btn(
+          "Jump to Team Lead",
+          "btn btn-sm btn-outline-light py-0 px-2",
+          () => {
+            void this.navigateToSessionById(leased.leadSessionId);
+          },
+          { title: "Switch to the controlling Team Lead conversation" },
+        ),
+        btn(
+          "Take Over",
+          "btn btn-sm btn-warning py-0 px-2",
+          () => {
+            void this.confirmAndTakeOverSession(cur);
+          },
+          { title: "Release Team Lead control and unlock this chat for manual input" },
+        ),
+      ]);
+      this.teamBarEl.appendChild(el("div", { className: "sag-lease-banner" }, [textNode, actions]));
+      return;
+    }
+
+    if (projLock) {
+      this.teamBarEl.hidden = false;
+      const leadLabel = projLock.leadTitle || projLock.leadSessionId.slice(0, 8);
+      const textNode = el("div", { className: "d-flex align-items-center flex-wrap gap-2" }, [
+        el("span", { className: "badge text-bg-warning", text: "Project Locked" }),
+        el("span", {
+          text: `Write-locked by Team Lead "${leadLabel}". Ask mode and /btw remain available.`,
+        }),
+      ]);
+      const actionButtons: HTMLElement[] = [];
+      if (footer.composerMode !== "ask") {
+        actionButtons.push(
+          btn("Switch to Ask", "btn btn-sm btn-outline-success py-0 px-2", () => {
+            void this.invokeSlashOp("mode", "ask");
+          }),
+        );
+      }
+      actionButtons.push(
+        btn("Jump to Team Lead", "btn btn-sm btn-outline-light py-0 px-2", () => {
+          void this.navigateToSessionById(projLock.leadSessionId);
+        }),
+        btn(
+          "Unlock Project",
+          "btn btn-sm btn-outline-warning py-0 px-2",
+          () => {
+            void this.confirmAndUnlockProject(cur, leadLabel);
+          },
+          { title: "Release all Team Lead leases locking this project" },
+        ),
+      );
+      this.teamBarEl.appendChild(
+        el("div", { className: "sag-lease-banner is-project-lock" }, [
+          textNode,
+          el("div", { className: "d-flex align-items-center flex-wrap gap-2" }, actionButtons),
+        ]),
+      );
+      return;
+    }
+
+    if (!showLeadBar) {
+      this.teamBarEl.hidden = true;
+      return;
+    }
+
+    this.teamBarEl.hidden = false;
+    const team = status.team;
+    const grants = team?.grants ?? [];
+    const members = team?.members ?? [];
+    const planGateOn = team ? team.requirePlanBeforeEdits : true;
+
+    const grantNodes: HTMLElement[] = [
+      el("span", { className: "sag-team-strip-label", text: "Projects" }),
+    ];
+    if (grants.length === 0) {
+      grantNodes.push(
+        el("span", {
+          className: "small text-secondary",
+          text: "No projects granted yet",
+        }),
+      );
+    } else {
+      for (const g of grants) {
+        const gHost = g.hostId ?? "";
+        const label = formatProjectLabel(g.root, gHost ? "" : this.userHome);
+        const fullLabel = gHost ? `${gHost}:${label}` : label;
+        const removeBtn = el("button", {
+          className: "sag-team-grant-remove",
+          text: "×",
+          attrs: {
+            type: "button",
+            title: `Revoke grant for ${fullLabel}`,
+            "aria-label": `Revoke grant for ${fullLabel}`,
+          },
+        });
+        removeBtn.addEventListener("click", () => {
+          void rpc
+            .teamConfigure({
+              sessionId: cur.handle.sessionId,
+              ...(gHost ? { revokeHostId: gHost } : {}),
+              revokeRoot: g.root,
+            })
+            .then((res) => {
+              applyDaemonEvent(cur, { type: "status", status: res.status });
+              void this.refreshLists();
+              this.scheduleRender();
+            })
+            .catch((e) => this.showToast(formatError(e), true));
+        });
+        grantNodes.push(
+          el("span", { className: "sag-team-grant-chip", title: g.root }, [
+            el("span", { className: "font-monospace", text: fullLabel }),
+            removeBtn,
+          ]),
+        );
+      }
+    }
+    const grantBtn = el("button", {
+      className: "sag-team-action-btn",
+      text: "+ Grant Project",
+      attrs: { type: "button", title: "Grant a local or SSH project workspace to this Team Lead" },
+    });
+    grantBtn.addEventListener("click", () => {
+      this.openTeamGrantMenu(grantBtn, cur);
+    });
+    grantNodes.push(grantBtn);
+
+    const rightControls: HTMLElement[] = [];
+    if (team && team.memberTurnsUsed > 0) {
+      rightControls.push(
+        el("span", {
+          className: "small text-secondary font-monospace",
+          text: `Turns ${team.memberTurnsUsed}/${team.maxMemberTurns}`,
+          title: "Member turns used in this Team Lead session",
+        }),
+      );
+    }
+    const planGateBtn = el("button", {
+      className: "sag-team-action-btn",
+      text: planGateOn ? "Plan gate: ON" : "Plan gate: OFF",
+      attrs: {
+        type: "button",
+        "aria-pressed": planGateOn ? "true" : "false",
+        title: "Require members to write and get Team Lead approval on a plan before entering Agent mode",
+      },
+    });
+    planGateBtn.addEventListener("click", () => {
+      void rpc
+        .teamConfigure({
+          sessionId: cur.handle.sessionId,
+          requirePlanBeforeEdits: !planGateOn,
+        })
+        .then((res) => {
+          cur.handle.status = res.status;
+          this.scheduleRender();
+        })
+        .catch((e) => this.showToast(formatError(e), true));
+    });
+    rightControls.push(planGateBtn);
+
+    const row1 = el("div", { className: "sag-team-strip-row justify-content-between" }, [
+      el("div", { className: "sag-team-strip-row" }, grantNodes),
+      el("div", { className: "sag-team-strip-row" }, rightControls),
+    ]);
+
+    const memberNodes: HTMLElement[] = [
+      el("span", { className: "sag-team-strip-label", text: "Team" }),
+    ];
+    if (members.length === 0) {
+      memberNodes.push(
+        el("span", {
+          className: "small text-secondary",
+          text: "No specialist chats attached (Team Lead can create them automatically, or attach an existing chat)",
+        }),
+      );
+    } else {
+      for (const m of members) {
+        memberNodes.push(this.buildTeamMemberPill(cur, m));
+      }
+    }
+    const attachChatBtn = el("button", {
+      className: "sag-team-action-btn",
+      text: "+ Attach Chat",
+      attrs: {
+        type: "button",
+        title: "Hand over an existing idle chat in a granted project to this Team Lead",
+      },
+    });
+    attachChatBtn.disabled = grants.length === 0;
+    attachChatBtn.addEventListener("click", () => {
+      this.openTeamAttachChatMenu(attachChatBtn, cur);
+    });
+    memberNodes.push(attachChatBtn);
+
+    const row2 = el("div", { className: "sag-team-strip-row" }, memberNodes);
+    this.teamBarEl.appendChild(el("div", { className: "sag-team-strip" }, [row1, row2]));
+  }
+
+  private buildTeamMemberPill(cur: SessionViewState, m: TeamMemberSummary): HTMLElement {
+    const dotClass =
+      m.state === "working"
+        ? "sag-live-dot sag-dot-working"
+        : m.state === "waiting_approval" || m.state === "waiting_question"
+          ? "sag-live-dot sag-dot-waiting"
+          : m.state === "error"
+            ? "sag-live-dot sag-dot-error"
+            : "sag-live-dot sag-dot-done";
+    const stateSuffix =
+      m.state === "working"
+        ? " · working"
+        : m.state === "waiting_approval"
+          ? " · approval"
+          : m.state === "waiting_question"
+            ? " · question"
+            : "";
+    const pill = el(
+      "button",
+      {
+        className: "sag-team-member-pill",
+        title: `${m.name} (${m.mode}${m.orchestrator ? " · Orchestrator" : m.model ? ` · ${m.model}` : ""}). Click to view chat, right-click to release`,
+        attrs: { type: "button" },
+      },
+      [
+        el("span", { className: dotClass, attrs: { "aria-hidden": "true" } }),
+        el("span", { className: "fw-medium", text: m.name }),
+        el("span", { className: "text-secondary", text: `· ${m.mode}${stateSuffix}` }),
+      ],
+    );
+    pill.addEventListener("click", () => {
+      void this.navigateToSessionById(m.sessionId, m.root, m.hostId ?? "");
+    });
+    pill.addEventListener("contextmenu", (ev) => {
+      ev.preventDefault();
+      openRowMenu(
+        pill,
+        [
+          {
+            label: "Open Member Chat",
+            onSelect: () => {
+              void this.navigateToSessionById(m.sessionId, m.root, m.hostId ?? "");
+            },
+          },
+          {
+            label: "Release from Team",
+            danger: true,
+            separatorBefore: true,
+            onSelect: () => {
+              void rpc
+                .teamConfigure({
+                  sessionId: cur.handle.sessionId,
+                  releaseMember: m.sessionId,
+                })
+                .then((res) => {
+                  cur.handle.status = res.status;
+                  void this.refreshLists();
+                  this.scheduleRender();
+                })
+                .catch((e) => this.showToast(formatError(e), true));
+            },
+          },
+        ],
+        { x: ev.clientX, y: ev.clientY },
+      );
+    });
+    return pill;
+  }
+
+  private openTeamGrantMenu(anchor: HTMLElement, cur: SessionViewState): void {
+    const grantedKeys = new Set(
+      (cur.handle.status.team?.grants ?? []).map((g) => `${g.hostId ?? ""}::${g.root}`),
+    );
+    const items: RowMenuItem[] = [];
+    for (const p of this.projects) {
+      if (p.general || !p.root) continue;
+      const pHost = p.hostId ?? "";
+      const key = `${pHost}::${p.root}`;
+      if (grantedKeys.has(key)) continue;
+      const label = formatProjectLabel(p.root, pHost ? "" : this.userHome);
+      items.push({
+        label: pHost ? `SSH ${pHost}: ${label}` : label,
+        onSelect: () => {
+          void rpc
+            .teamConfigure({
+              sessionId: cur.handle.sessionId,
+              ...(pHost ? { grantHostId: pHost } : {}),
+              grantRoot: p.root,
+            })
+            .then((res) => {
+              applyDaemonEvent(cur, { type: "status", status: res.status });
+              void this.refreshLists();
+              this.scheduleRender();
+            })
+            .catch((e) => this.showToast(formatError(e), true));
+        },
+      });
+    }
+    items.push({
+      label: "Choose Local Folder…",
+      ...(items.length > 0 ? { separatorBefore: true } : {}),
+      onSelect: () => {
+        void rpc
+          .pickProjectFolder()
+          .then(async (picked) => {
+            if (!picked) return;
+            await rpc.projectOpen(picked);
+            const res = await rpc.teamConfigure({
+              sessionId: cur.handle.sessionId,
+              grantRoot: picked,
+            });
+            cur.handle.status = res.status;
+            await this.refreshLists();
+            this.scheduleRender();
+          })
+          .catch((e) => this.showToast(formatError(e), true));
+      },
+    });
+    openRowMenu(anchor, items);
+  }
+
+  private openTeamAttachChatMenu(anchor: HTMLElement, cur: SessionViewState): void {
+    const grantedKeys = new Set(
+      (cur.handle.status.team?.grants ?? []).map((g) => `${g.hostId ?? ""}::${g.root}`),
+    );
+    const attachedIds = new Set(
+      (cur.handle.status.team?.members ?? []).map((m) => m.sessionId),
+    );
+    const candidates = sortSessionsNewestFirst(
+      this.sessionSummaries.filter((s) => {
+        if (s.sessionId === cur.handle.sessionId) return false;
+        if (s.archived || s.sideQuestion || s.isTeamLead || s.leasedBySessionId) return false;
+        if (attachedIds.has(s.sessionId)) return false;
+        const key = `${s.hostId ?? ""}::${s.root ?? ""}`;
+        return grantedKeys.has(key);
+      }),
+    );
+    if (candidates.length === 0) {
+      this.showToast("No unattached chats found in granted projects.");
+      return;
+    }
+    const items: RowMenuItem[] = candidates.slice(0, 20).map((s) => {
+      const projLabel = formatProjectLabel(s.root ?? "", s.hostId ? "" : this.userHome);
+      const chatTitle = s.title || "Untitled chat";
+      return {
+        label: `${chatTitle} (${projLabel})`,
+        onSelect: () => {
+          void (async () => {
+            try {
+              // Ensure saved session is live in the daemon before attaching.
+              let attachId = s.sessionId;
+              const sRoot = s.root;
+              if (!s.live && sRoot) {
+                const resumed = await this.withRemoteBinaryCheck(() =>
+                  rpc.sessionResume({
+                    root: sRoot,
+                    ref: s.sessionId,
+                    ...(s.hostId ? { hostId: s.hostId } : {}),
+                  }),
+                );
+                attachId = resumed.sessionId;
+              }
+              const res = await rpc.teamConfigure({
+                sessionId: cur.handle.sessionId,
+                attachSessionId: attachId,
+                attachRoleName: chatTitle,
+              });
+              applyDaemonEvent(cur, { type: "status", status: res.status });
+              await this.refreshLists();
+              this.scheduleRender();
+              this.showToast(`Attached "${chatTitle}" to Team Lead.`);
+            } catch (err) {
+              this.showToast(`Attach chat failed: ${formatError(err)}`, true);
+            }
+          })();
+        },
+      };
+    });
+    openRowMenu(anchor, items);
+  }
+
+  private async confirmAndTakeOverSession(cur: SessionViewState): Promise<void> {
+    const busy = Boolean(cur.activeTurnId);
+    const ok = await confirmAction({
+      title: "Take over this chat?",
+      body: busy
+        ? "This cancels the active Team Lead turn on this chat and returns manual control to you."
+        : "This releases the Team Lead lease on this chat and returns manual control to you.",
+      confirmLabel: "Take Over",
+      danger: busy,
+    });
+    if (!ok) return;
+    try {
+      const res = await rpc.teamTakeOver({
+        sessionId: cur.handle.sessionId,
+        cancelTurn: true,
+      });
+      if (res.status) {
+        applyDaemonEvent(cur, { type: "status", status: res.status });
+      }
+      await this.refreshActiveSessionSnapshot();
+      await this.refreshLists();
+      this.scheduleRender();
+      this.composerInput.focus();
+    } catch (err) {
+      this.showToast(`Take over failed: ${formatError(err)}`, true);
+    }
+  }
+
+  private async confirmAndUnlockProject(cur: SessionViewState, leadLabel: string): Promise<void> {
+    const ok = await confirmAction({
+      title: "Unlock project?",
+      body: `This releases Team Lead "${leadLabel}" from all chats in this project and cancels any active team turn here.`,
+      confirmLabel: "Unlock Project",
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      const hostId = cur.handle.hostId ?? cur.handle.status.hostId ?? "";
+      await rpc.teamTakeOver({
+        ...(hostId ? { hostId } : {}),
+        unlockRoot: cur.handle.root,
+        cancelTurn: true,
+      });
+      await this.refreshActiveSessionSnapshot();
+      await this.refreshLists();
+      this.scheduleRender();
+    } catch (err) {
+      this.showToast(`Unlock project failed: ${formatError(err)}`, true);
     }
   }
 
@@ -9983,6 +10639,10 @@ export class WorkspaceController {
   private togglePopover(kind: "model" | "prompt"): void {
     const cur = this.getActiveSession();
     if (!cur) return;
+    if (cur.handle.status.leasedBy) {
+      this.showToast("Controlled by Team Lead. Click Take Over to change settings.");
+      return;
+    }
     if (this.openPopover === kind) {
       this.closePopover();
       return;
@@ -11273,6 +11933,7 @@ export class WorkspaceController {
       if (primary?.modeTarget === "ask") return "Ask a read-only question (or press Enter to switch to Ask mode)...";
       if (primary?.modeTarget === "debug") return "Describe what to debug (or press Enter to switch to Debug mode)...";
       if (primary?.modeTarget === "agent") return "Describe what to build (or press Enter to switch to Agent mode)...";
+      if (primary?.modeTarget === "team-lead") return "Describe the multi-chat objective (or press Enter to switch to Team Lead mode)...";
       if (primary?.isBang) return "Enter shell command to run...";
       if (primary?.op === "btw") return "Ask a side question without interrupting the conversation...";
       if (primary?.op === "proceed") return "Press Enter to execute the pending plan, or enter a plan file path...";
@@ -11280,6 +11941,9 @@ export class WorkspaceController {
       if (primary?.op.startsWith("goal")) return "Describe the autonomous goal objective...";
       if (primary) return `Enter arguments for /${primary.op}...`;
       return "Ask or instruct using selected skills...";
+    }
+    if (cur?.handle.status.leasedBy) {
+      return "Controlled by Team Lead (click Ask /btw or Take Over above)";
     }
     return cur?.handle.status.temporary
       ? "Temporary chat. Deleted when you close it."
@@ -11823,6 +12487,23 @@ export class WorkspaceController {
     const activeChips = [...this.composerChips];
     if (!trimmed && this.attachedImages.length === 0 && activeChips.length === 0) return;
 
+    if (cur.handle.status.leasedBy) {
+      const isBtw = this.hasBtwComposerIntent();
+      const firstToken = trimmed.startsWith("/") ? trimmed.slice(1).split(/\s+/)[0]?.toLowerCase() ?? "" : "";
+      const spectatorAllowed =
+        isBtw ||
+        firstToken === "takeover" ||
+        firstToken === "team" ||
+        firstToken === "stats" ||
+        firstToken === "diff" ||
+        firstToken === "copy" ||
+        firstToken === "help";
+      if (!spectatorAllowed) {
+        this.showToast("Controlled by Team Lead. Click Take Over or use /btw.");
+        return;
+      }
+    }
+
     this.submittingComposer = true;
     try {
       this.hideCompletions();
@@ -12223,6 +12904,7 @@ export class WorkspaceController {
    */
   private async drainQueue(cur: SessionViewState): Promise<void> {
     if (cur.queued.length === 0) return;
+    if (cur.handle.status.leasedBy) return;
     if (cur.activeTurnId || cur.pendingOpLabel) return;
     const combined = combineQueued(cur.queued);
     cur.queued = [];

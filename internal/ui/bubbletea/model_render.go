@@ -95,6 +95,8 @@ func scrollbackRoleToRole(r ui.ScrollbackRole) scrollRole {
 	switch r {
 	case ui.ScrollbackUser:
 		return roleUser
+	case ui.ScrollbackTeamLead:
+		return roleTeamLead
 	case ui.ScrollbackAssistant:
 		return roleResponse
 	default:
@@ -366,7 +368,7 @@ func (m *model) renderScrollbackLines(width int) []scrollLine {
 		blk := &m.blocks[i]
 		// Separate turns visually: a blank line before each user prompt except
 		// the first block, giving the conversation a readable rhythm.
-		if blk.role == roleUser && i > 0 {
+		if (blk.role == roleUser || blk.role == roleTeamLead) && i > 0 {
 			lines = append(lines, scrollLine{})
 		}
 		if isCacheableTextRole(blk.role) {
@@ -391,7 +393,7 @@ func (m *model) renderScrollbackLines(width int) []scrollLine {
 }
 
 func isCacheableTextRole(role scrollRole) bool {
-	return role == roleUser || role == roleResponse || role == roleInfo || role == roleError
+	return role == roleUser || role == roleTeamLead || role == roleResponse || role == roleInfo || role == roleError
 }
 
 // roleStyle returns the prefix glyph plus the prefix and body styles for a role.
@@ -399,6 +401,8 @@ func (m *model) roleStyle(role scrollRole) (glyph string, prefix, body lipgloss.
 	switch role {
 	case roleUser:
 		return "You › ", m.th.Accent, m.th.UserBody
+	case roleTeamLead:
+		return "Team Lead › ", m.th.Accent, m.th.UserBody
 	case roleResponse:
 		return "✦ ", m.th.Accent, m.th.Response
 	case roleInfo:

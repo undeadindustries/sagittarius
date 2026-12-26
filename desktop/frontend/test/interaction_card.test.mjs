@@ -153,3 +153,47 @@ test("buildInteractionCardDom hides Allow for Session when oneShotOnly is true",
     ["Allow Once", "Deny"],
   );
 });
+
+test("buildInteractionCardDom renders Team Member badge on bubbled confirms and disables ask_user when leased", (t) => {
+  installMiniDom(t);
+  let viewedMember = 0;
+  const asked = [];
+  const handlers = { onConfirm: () => {}, onAsk: (a) => asked.push(a) };
+
+  const memberConfirm = buildInteractionCardDom(
+    {
+      interactionId: "conf-mem",
+      sessionId: "mem-1",
+      memberName: "luau-coder",
+      kind: "confirm",
+      toolName: "run_shell_command",
+      text: "./scripts/check.sh",
+    },
+    handlers,
+    Date.now(),
+    { onViewMember: () => viewedMember++ },
+  );
+  const confirmBtns = memberConfirm.findButtons();
+  assert.deepEqual(
+    confirmBtns.map((b) => b.textContent),
+    ["View Chat", "Allow Once", "Allow for Session", "Deny"],
+  );
+  confirmBtns[0].listeners.get("click")();
+  assert.equal(viewedMember, 1);
+
+  const leasedAsk = buildInteractionCardDom(
+    {
+      interactionId: "ask-leased",
+      kind: "ask",
+      question: "Which shader preset?",
+      options: [{ label: "PBR" }, { label: "Toon" }],
+    },
+    handlers,
+    Date.now(),
+    { leasedAskReadOnly: true },
+  );
+  const askBtns = leasedAsk.findButtons();
+  assert.ok(askBtns.every((b) => b.disabled), "leased spectator ask buttons must be disabled");
+  askBtns[0].listeners.get("click")();
+  assert.equal(asked.length, 0);
+});

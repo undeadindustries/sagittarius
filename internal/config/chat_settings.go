@@ -165,12 +165,13 @@ func sanitizeChatSagittarius(sag *SagittariusSettings) *SagittariusSettings {
 
 	if sag.Modes != nil {
 		modesCfg := &SagittariusModes{
-			Agent: sanitizeChatModeConfig(sag.Modes.Agent),
-			Plan:  sanitizeChatModeConfig(sag.Modes.Plan),
-			Ask:   sanitizeChatModeConfig(sag.Modes.Ask),
-			Debug: sanitizeChatModeConfig(sag.Modes.Debug),
+			Agent:    sanitizeChatModeConfig(sag.Modes.Agent),
+			Plan:     sanitizeChatModeConfig(sag.Modes.Plan),
+			Ask:      sanitizeChatModeConfig(sag.Modes.Ask),
+			Debug:    sanitizeChatModeConfig(sag.Modes.Debug),
+			TeamLead: sanitizeChatModeConfig(sag.Modes.TeamLead),
 		}
-		if modesCfg.Agent != nil || modesCfg.Plan != nil || modesCfg.Ask != nil || modesCfg.Debug != nil {
+		if modesCfg.Agent != nil || modesCfg.Plan != nil || modesCfg.Ask != nil || modesCfg.Debug != nil || modesCfg.TeamLead != nil {
 			out.Modes = modesCfg
 		}
 	}

@@ -607,6 +607,69 @@ func confirmDecisionForChoice(choice int, oneShot bool) ui.ConfirmDecision {
 	}
 }
 
+// activateConfirm binds a StreamToolConfirm event to its tool card (allocating
+// a dedicated card for mirrored Team Member confirmations so we never hijack
+// the Lead's own active tool card) and enters confirmation mode.
+func (m *model) activateConfirm(ev ui.StreamEvent) {
+	var c *toolCard
+	if ev.MirroredConfirm {
+		m.startToolCard(ev)
+		c = m.activeCard
+	} else if ev.ToolCallID != "" {
+		if existing, ok := m.cardByID[ev.ToolCallID]; ok {
+			c = existing
+		} else {
+			m.startToolCard(ev)
+			c = m.cardByID[ev.ToolCallID]
+		}
+	} else {
+		c = m.toolCardFor(ev)
+		if c == nil {
+			m.startToolCard(ev)
+			c = m.toolCardFor(ev)
+		}
+	}
+	if c != nil {
+		c.phase = toolConfirming
+		c.diff = ev.Diff
+		c.body = ev.Text
+		c.memberName = ev.MemberName
+		c.mirroredConfirm = ev.MirroredConfirm
+	}
+	m.confirmCard = c
+	m.confirmReply = ev.ConfirmReply
+	m.confirmChoice = 0
+	m.confirmOneShot = ev.OneShotOnly
+	m.syncViewportContent()
+	m.status.Left = "confirm tool"
+	m.followBottom = true
+	m.syncViewportContent()
+}
+
+func (m *model) settleMirroredConfirmCard(c *toolCard, d ui.ConfirmDecision) {
+	c.diff = ""
+	if d == ui.ConfirmDeny {
+		c.phase = toolError
+		c.body = "Denied."
+		return
+	}
+	c.phase = toolSuccess
+	if d == ui.ConfirmSession {
+		c.body = "Approved for session."
+	} else {
+		c.body = "Approved."
+	}
+}
+
+func (m *model) popNextConfirm() {
+	if len(m.pendingConfirms) == 0 {
+		return
+	}
+	next := m.pendingConfirms[0]
+	m.pendingConfirms = m.pendingConfirms[1:]
+	m.activateConfirm(next)
+}
+
 // sendConfirm delivers the user's decision to the waiting scheduler, returns the
 // confirming card to its running phase, and resumes the working indicator.
 func (m *model) sendConfirm(d ui.ConfirmDecision) {
@@ -621,18 +684,31 @@ func (m *model) sendConfirm(d ui.ConfirmDecision) {
 	m.confirmChoice = 0
 	m.confirmOneShot = false
 	m.status.Left = ""
-	if m.activeCard != nil && m.activeCard.phase == toolConfirming {
-		if m.activeCard.toolName == wireContinueAgent {
+	c := m.confirmCard
+	if c == nil {
+		c = m.activeCard
+	}
+	m.confirmCard = nil
+	if c != nil && c.phase == toolConfirming {
+		if c.toolName == wireContinueAgent {
 			// continue_agent is a runner prompt, not a tool: no Start/Result
 			// follows, so settle now or the card sticks on "Running…".
 			m.settleContinueCard(d)
+		} else if c.mirroredConfirm {
+			// Mirrored Team Member confirmations never receive a StreamToolResult
+			// on the Team Lead's stream, so settle the card immediately.
+			m.settleMirroredConfirmCard(c, d)
 		} else {
 			// Denials surface as an error result from the scheduler; for an
 			// approval the card resumes running until output/result arrive.
-			m.activeCard.phase = toolRunning
-			m.activeCard.body = ""
-			m.activeCard.diff = ""
+			c.phase = toolRunning
+			c.body = ""
+			c.diff = ""
 		}
+	}
+	if len(m.pendingConfirms) > 0 {
+		m.popNextConfirm()
+		return
 	}
 	m.setWorkingLabel(m.busyLabel())
 	m.syncViewportContent()
@@ -800,10 +876,17 @@ func (m *model) dismissResolvedPrompt(ev ui.StreamEvent) {
 	m.askChoice = 0
 	m.askOtherMode = false
 	m.status.Left = ""
-	if c := m.activeCard; c != nil {
+	c := m.confirmCard
+	if c == nil {
+		c = m.activeCard
+	}
+	m.confirmCard = nil
+	if c != nil {
 		switch {
 		case c.phase == toolConfirming && c.toolName == wireContinueAgent:
 			m.settleContinueCard(ev.ResolvedDecision)
+		case c.phase == toolConfirming && c.mirroredConfirm:
+			m.settleMirroredConfirmCard(c, ev.ResolvedDecision)
 		case c.phase == toolConfirming || c.phase == toolAsking:
 			c.phase = toolRunning
 			c.body = ""
@@ -812,6 +895,10 @@ func (m *model) dismissResolvedPrompt(ev ui.StreamEvent) {
 	}
 	if ev.Text != "" {
 		m.addBlock(roleInfo, ev.Text)
+	}
+	if len(m.pendingConfirms) > 0 {
+		m.popNextConfirm()
+		return
 	}
 	m.setWorkingLabel(m.busyLabel())
 	m.syncViewportContent()

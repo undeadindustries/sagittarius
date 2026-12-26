@@ -45,6 +45,9 @@ export interface ProjectRef {
   sessions: number;
   runAsUser?: string;
   general?: boolean;
+  isTeamLead?: boolean;
+  leasedBySessionId?: string;
+  teamMemberName?: string;
 }
 
 export interface ProjectSetRunAsParams {
@@ -93,6 +96,9 @@ export interface SessionSummary {
   branchedDuringTurn?: boolean;
   runAsUser?: string;
   general?: boolean;
+  isTeamLead?: boolean;
+  leasedBySessionId?: string;
+  teamMemberName?: string;
 }
 
 export interface SessionListParams {
@@ -172,6 +178,96 @@ export interface StatusSnapshot {
   pendingChangesCount?: number;
   /** Staged next-turn configuration waiting for the active turn to finish. */
   pending?: PendingConfig;
+  /** Active Team Lead state when this session is operating in team-lead mode. */
+  team?: TeamLeadStatus;
+  /** Owning Team Lead metadata when this session is leased as a Team Member. */
+  leasedBy?: TeamLeaseInfo;
+  /** Active Team Lead holding the workspace write lock on unleased sibling chats. */
+  projectLockedBy?: ProjectLockInfo;
+}
+
+export interface TeamWorkspaceGrant {
+  hostId?: string;
+  root: string;
+  lockedById?: string;
+  activeTurnSessionId?: string;
+}
+
+export interface TeamMemberSummary {
+  sessionId: string;
+  name: string;
+  title?: string;
+  hostId?: string;
+  root: string;
+  mode: string;
+  provider?: string;
+  model?: string;
+  orchestrator?: boolean;
+  state: string;
+  planApproved?: boolean;
+  approvedPlanPath?: string;
+  pendingApprovals?: number;
+}
+
+export interface TeamPendingConfirm {
+  memberSessionId: string;
+  memberName: string;
+  hostId?: string;
+  root: string;
+  interaction: InteractionPayload;
+}
+
+export interface TeamLeadStatus {
+  teamId: string;
+  requirePlanBeforeEdits: boolean;
+  memberTurnsUsed: number;
+  maxMemberTurns: number;
+  grants?: TeamWorkspaceGrant[];
+  members?: TeamMemberSummary[];
+  pendingConfirms?: TeamPendingConfirm[];
+}
+
+export interface TeamLeaseInfo {
+  teamId: string;
+  leadSessionId: string;
+  leadTitle?: string;
+  memberName?: string;
+  requirePlanBeforeEdits?: boolean;
+  planApproved?: boolean;
+}
+
+export interface ProjectLockInfo {
+  leadSessionId: string;
+  leadTitle?: string;
+  teamId: string;
+}
+
+export interface TeamConfigureParams {
+  sessionId: string;
+  grantHostId?: string;
+  grantRoot?: string;
+  revokeHostId?: string;
+  revokeRoot?: string;
+  attachSessionId?: string;
+  attachRoleName?: string;
+  releaseMember?: string;
+  requirePlanBeforeEdits?: boolean;
+}
+
+export interface TeamConfigureResult {
+  status: StatusSnapshot;
+}
+
+export interface TeamTakeOverParams {
+  sessionId?: string;
+  hostId?: string;
+  unlockRoot?: string;
+  cancelTurn?: boolean;
+}
+
+export interface TeamTakeOverResult {
+  ok: boolean;
+  status?: StatusSnapshot;
 }
 
 export interface PendingConfig {
@@ -204,6 +300,9 @@ export interface SessionHandle {
   branchedDuringTurn?: boolean;
   runAsUser?: string;
   general?: boolean;
+  isTeamLead?: boolean;
+  leasedBySessionId?: string;
+  teamMemberName?: string;
 }
 
 export interface SessionForkParams {
@@ -249,6 +348,8 @@ export interface AskOption {
 
 export interface InteractionPayload {
   interactionId: string;
+  sessionId?: string;
+  memberName?: string;
   kind: "confirm" | "ask" | string;
   toolName?: string;
   toolCallId?: string;
@@ -327,6 +428,7 @@ export interface TurnAnchor {
 export interface TranscriptEntry {
   role: string;
   text: string;
+  origin?: string;
   plan?: PlanCard | undefined;
   reasoning?: string;
   imageCount?: number;
@@ -861,6 +963,7 @@ export interface DaemonEvent {
   isError?: boolean;
   diff?: string;
   scrollbackRole?: string;
+  origin?: string;
   dialog?: string;
   status?: StatusSnapshot;
   interaction?: InteractionPayload;

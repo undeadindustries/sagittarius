@@ -408,19 +408,35 @@ func (r *Recorder) rotateLocked(newSessionID, filename string) {
 
 // RecordUserMessage appends a user message to the session file.
 func (r *Recorder) RecordUserMessage(text string) {
-	r.RecordUserParts([]provider.Part{{Text: text}})
+	r.RecordUserPartsWithOrigin([]provider.Part{{Text: text}}, OriginUser)
+}
+
+// RecordUserMessageWithOrigin appends a user message tagged with origin
+// ("user" when empty, or "team_lead").
+func (r *Recorder) RecordUserMessageWithOrigin(text, origin string) {
+	r.RecordUserPartsWithOrigin([]provider.Part{{Text: text}}, origin)
 }
 
 // RecordUserParts appends a user turn containing text and/or inline images.
 func (r *Recorder) RecordUserParts(parts []provider.Part) {
+	r.RecordUserPartsWithOrigin(parts, OriginUser)
+}
+
+// RecordUserPartsWithOrigin appends a user turn containing text and/or inline
+// images with an explicit origin ("user" when blank, or "team_lead").
+func (r *Recorder) RecordUserPartsWithOrigin(parts []provider.Part, origin string) {
 	if r == nil {
 		return
+	}
+	orig := strings.TrimSpace(origin)
+	if orig == "" {
+		orig = OriginUser
 	}
 	r.record(MessageRecord{
 		ID:        newID(),
 		Timestamp: now(),
 		Type:      MessageTypeUser,
-		Origin:    "user",
+		Origin:    orig,
 		Content:   providerPartsToParts(parts),
 	})
 }
@@ -660,6 +676,35 @@ func (r *Recorder) SetGrill(g *grill.Snapshot) error {
 	set := SetRecord{
 		Set: &MetadataRecord{
 			Grill: g,
+		},
+	}
+	return r.appendLineLocked(set)
+}
+
+// SetTeamState appends a Team Lead metadata snapshot ($set) to the session file
+// so team identity, plan-gate setting, and project grants survive resumes and
+// daemon restarts.
+func (r *Recorder) SetTeamState(snap *TeamSnapshot) error {
+	if r == nil || snap == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.disabled {
+		return nil
+	}
+	cp := *snap
+	if len(snap.Grants) > 0 {
+		cp.Grants = make([]TeamGrantSnapshot, len(snap.Grants))
+		copy(cp.Grants, snap.Grants)
+	}
+	if len(snap.MemberSessionIDs) > 0 {
+		cp.MemberSessionIDs = make([]string, len(snap.MemberSessionIDs))
+		copy(cp.MemberSessionIDs, snap.MemberSessionIDs)
+	}
+	set := SetRecord{
+		Set: &MetadataRecord{
+			TeamState: &cp,
 		},
 	}
 	return r.appendLineLocked(set)

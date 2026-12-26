@@ -367,7 +367,7 @@ test("Send button shares active mode pill color, gradient, and outline tokens ac
   const cssSrc = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
   assert.match(wsSrc, /btn\(\s*"Send",\s*"btn btn-sm sag-send-btn px-3"/);
   assert.match(wsSrc, /this\.sendBtn\.dataset\["mode"\]\s*=\s*footer\.composerMode/);
-  for (const mode of ["agent", "plan", "ask", "debug"]) {
+  for (const mode of ["agent", "plan", "ask", "debug", "team-lead"]) {
     assert.match(cssSrc, new RegExp(`\\.btn\\.sag-send-btn\\[data-mode="${mode}"\\]`));
   }
   assert.match(cssSrc, /\.sag-mode-pill\[aria-pressed="true"\],\s*\.btn\.sag-send-btn\s*\{/);

@@ -31,6 +31,7 @@ import (
 	"github.com/undeadindustries/sagittarius/internal/remote"
 	"github.com/undeadindustries/sagittarius/internal/selfupdate"
 	"github.com/undeadindustries/sagittarius/internal/session"
+	"github.com/undeadindustries/sagittarius/internal/slash"
 	"github.com/undeadindustries/sagittarius/internal/storage"
 	"github.com/undeadindustries/sagittarius/internal/termservice"
 	"github.com/undeadindustries/sagittarius/internal/tlsca"
@@ -171,6 +172,7 @@ type Server struct {
 	termMgr         *termservice.Manager
 	fsWatchMgr      *fsWatchManager
 	editorLSP       *editorLSPManager
+	team            *teamCoordinator
 	brainLSP        brainLSPRelay
 	remoteTermSubs  map[brainTermKey]map[*jsonrpc.Conn]*brainTermSub
 	connBrainTerms  map[string]map[brainTermKey]brainTermOwned
@@ -250,6 +252,7 @@ func NewServer(opts ServerOptions) (*Server, error) {
 	})
 	s.fsWatchMgr = newFSWatchManager(s)
 	s.editorLSP = newEditorLSPManager(logger)
+	s.team = newTeamCoordinator(s)
 
 	if exe, exeErr := os.Executable(); exeErr == nil {
 		if sum, hErr := hashFile(exe); hErr == nil {
@@ -857,6 +860,8 @@ func (s *Server) registerHandlers(conn *jsonrpc.Conn, connID string) {
 	s.registerSessionAware(conn, protocol.MethodComplete, s.handleComplete)
 	s.registerSessionAware(conn, protocol.MethodPlanGet, s.handlePlanGet)
 	s.registerSessionAware(conn, protocol.MethodPlanRespond, s.handlePlanRespond)
+	s.registerSessionAware(conn, protocol.MethodTeamConfigure, s.handleTeamConfigure)
+	s.registerSessionAware(conn, protocol.MethodTeamTakeOver, s.handleTeamTakeOver)
 	s.registerFSHandlers(conn)
 	s.registerChangesHandlers(conn)
 	s.registerTerminalHandlers(conn, connID)
@@ -1632,6 +1637,7 @@ func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (an
 			if info.Archived && !in.IncludeArchived && !live {
 				continue
 			}
+			isLead, leasedByID, memberName := s.team.SummaryBadges(listID)
 			out = append(out, protocol.SessionSummary{
 				SessionID:           listID,
 				Slug:                slug,
@@ -1652,6 +1658,9 @@ func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (an
 				BranchedDuringTurn:  duringTurn,
 				RunAsUser:           s.resolveRunAsUser(projKey),
 				General:             ws.HostID == "" && storage.IsGeneralWorkspace(ws.Root),
+				IsTeamLead:          isLead,
+				LeasedBySessionID:   leasedByID,
+				TeamMemberName:      memberName,
 			})
 		}
 	}
@@ -1694,6 +1703,7 @@ func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (an
 		if ms.eng != nil && ms.eng.Runner != nil {
 			msgCount = len(ms.eng.Runner.History())
 		}
+		isLead, leasedByID, memberName := s.team.SummaryBadges(id)
 		out = append(out, protocol.SessionSummary{
 			SessionID:           id,
 			RecordID:            recordID,
@@ -1713,6 +1723,9 @@ func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (an
 			BranchedDuringTurn:  duringTurn,
 			RunAsUser:           s.resolveRunAsUser(msKey),
 			General:             ms.eng.Workspace.HostID == "" && storage.IsGeneralWorkspace(ms.eng.Root),
+			IsTeamLead:          isLead,
+			LeasedBySessionID:   leasedByID,
+			TeamMemberName:      memberName,
 		})
 	}
 	for id, ps := range proxiedLive {
@@ -2101,6 +2114,12 @@ func (s *Server) openManagedSession(ctx context.Context, p openManagedParams) (*
 	if sessID == "" {
 		sessID = engine.NewSessionID()
 	}
+	var teamCtrl *sessionTeamController
+	var teamCtrlIface agent.TeamController
+	if !p.sideQuestion && s.team != nil {
+		teamCtrl = &sessionTeamController{srv: s}
+		teamCtrlIface = teamCtrl
+	}
 	engSess, err := engine.OpenSession(ctx, engine.Options{
 		Root:                  ws.Root,
 		Workspace:             ws,
@@ -2116,6 +2135,7 @@ func (s *Server) openManagedSession(ctx context.Context, p openManagedParams) (*
 		InitialHistory:        p.initialHistory,
 		InitialSummary:        p.initialSummary,
 		InitialChatSettings:   p.initialChatSettings,
+		TeamController:        teamCtrlIface,
 		AutoDenyConfirmations: p.autoDenyConfirmations,
 		ApprovalMode:          approvalMode,
 		ModeOverride:          modeOverride,
@@ -2186,6 +2206,7 @@ func (s *Server) openManagedSession(ctx context.Context, p openManagedParams) (*
 		handleID:        handleID,
 		eng:             engSess,
 		app:             app,
+		team:            s.team,
 		leasedRoot:      leasedRoot,
 		hostState:       initialHostState,
 		remoteConn:      remoteConn,
@@ -2201,6 +2222,7 @@ func (s *Server) openManagedSession(ctx context.Context, p openManagedParams) (*
 		orphanGrace:     s.opts.TemporaryOrphanGrace,
 		beforeTurnHook:  s.opts.BeforeTurnHook,
 		onSessionDead: func(deadID string) {
+			s.team.OnSessionClosing(deadID)
 			s.mu.Lock()
 			delete(s.sessions, deadID)
 			s.mu.Unlock()
@@ -2212,6 +2234,12 @@ func (s *Server) openManagedSession(ctx context.Context, p openManagedParams) (*
 			return s.pathMigrateMu.RUnlock
 		},
 	})
+	if teamCtrl != nil {
+		teamCtrl.bind(ms)
+		if engSess.Runner.InteractionMode() == modes.ModeTeamLead {
+			_ = s.team.EnsureLeadInitialized(ctx, ms)
+		}
+	}
 
 	s.mu.Lock()
 	if s.closed.Load() || s.evicted {
@@ -2321,6 +2349,7 @@ func (s *Server) handleSessionClose(ctx context.Context, raw json.RawMessage) (a
 	if !ok {
 		return nil, &jsonrpc.RPCError{Code: protocol.ErrCodeUnknownSession, Message: fmt.Sprintf("unknown session %q", in.SessionID)}
 	}
+	s.team.OnSessionClosing(ms.id)
 	_ = ms.Close("closed")
 	return map[string]bool{"ok": true}, nil
 }
@@ -2369,6 +2398,23 @@ func (s *Server) handleSessionPrompt(ctx context.Context, raw json.RawMessage) (
 	ms, err := s.lookupSession(in.SessionID)
 	if err != nil {
 		return nil, err
+	}
+	if err := s.team.CheckHumanPromptAllowed(ms); err != nil {
+		return nil, err
+	}
+	if prompt, decErr := decodePromptBlocksNoStage(in.Content); decErr == nil {
+		if slash.IsBangInput(prompt.Text) {
+			if err := s.team.CheckProjectWriteAllowed(ms); err != nil {
+				return nil, err
+			}
+		} else if slash.IsSlashInput(prompt.Text) {
+			parts := parseOpParts(nil, prompt.Text)
+			if isProjectWriteSlashOp(parts) {
+				if err := s.team.CheckProjectWriteAllowed(ms); err != nil {
+					return nil, err
+				}
+			}
+		}
 	}
 	turnID, err := ms.StartPrompt(ctx, in.Content)
 	if err != nil {

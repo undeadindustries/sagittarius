@@ -28,6 +28,13 @@ export function deadlineSpan(
   });
 }
 
+export interface InteractionCardOptions {
+  /** When true, ask_user controls are read-only because a Team Lead owns the session. */
+  leasedAskReadOnly?: boolean;
+  /** Optional callback to switch focus directly to the Team Member session. */
+  onViewMember?: () => void;
+}
+
 /**
  * Builds the DOM card for a pending tool confirmation or ask_user prompt.
  * Kept free of Wails RPC globals so unit tests can verify card markup directly.
@@ -36,14 +43,16 @@ export function buildInteractionCardDom(
   p: InteractionPayload,
   handlers: InteractionCardHandlers,
   nowMs = Date.now(),
+  opts?: InteractionCardOptions,
 ): HTMLElement {
   const dlNode = deadlineSpan(p.deadline, nowMs);
 
   if (p.kind === "ask") {
+    const readOnlyAsk = Boolean(opts?.leasedAskReadOnly);
     let submitted = false;
     const controls: Array<HTMLButtonElement | HTMLInputElement> = [];
     const submitAsk = (ans: { index: number; text: string }): void => {
-      if (submitted) return;
+      if (submitted || readOnlyAsk) return;
       submitted = true;
       for (const c of controls) c.disabled = true;
       handlers.onAsk(ans);
@@ -109,31 +118,69 @@ export function buildInteractionCardDom(
       { title: "Skip this question and let the agent continue" },
     );
     controls.push(replyBtn, skipBtn);
+    if (readOnlyAsk) {
+      for (const c of controls) c.disabled = true;
+    }
+
+    const askChildren: HTMLElement[] = [
+      el("div", { className: "d-flex justify-content-between align-items-center mb-1" }, headerChildren),
+      el("p", { className: "mb-2", text: p.question || p.text || "" }),
+      optionsWrap,
+    ];
+    if (readOnlyAsk) {
+      askChildren.push(
+        el("p", {
+          className: "small text-info mb-0",
+          text: "Team Lead is answering this question. Click Take Over below to cancel its turn and answer directly.",
+        }),
+      );
+    } else {
+      askChildren.push(
+        el("div", { className: "d-flex gap-2 mt-2" }, [
+          customLabel,
+          customInput,
+          replyBtn,
+          skipBtn,
+        ]),
+      );
+    }
 
     return el(
       "section",
       { className: "sag-interaction-card", attrs: { "data-interaction-id": p.interactionId } },
-      [
-      el("div", { className: "d-flex justify-content-between align-items-center mb-1" }, headerChildren),
-      el("p", { className: "mb-2", text: p.question || p.text || "" }),
-      optionsWrap,
-      el("div", { className: "d-flex gap-2 mt-2" }, [
-        customLabel,
-        customInput,
-        replyBtn,
-        skipBtn,
-      ]),
-    ]);
+      askChildren,
+    );
   }
 
   const confirmLabel = p.toolName
     ? formatToolDisplay(p.toolName).displayName
     : "tool";
-  const headerChildren: HTMLElement[] = [
+  const leftHeaderChildren: HTMLElement[] = [
     el("h3", {
       className: "h6 fw-semibold text-warning mb-0",
       text: `Approval Required: ${confirmLabel}`,
     }),
+  ];
+  if (p.memberName) {
+    leftHeaderChildren.push(
+      el("span", {
+        className: "badge sag-badge-team-lead",
+        text: `Member: ${p.memberName}`,
+      }),
+    );
+    if (opts?.onViewMember) {
+      const viewMemberFn = opts.onViewMember;
+      leftHeaderChildren.push(
+        btn(
+          "View Chat",
+          "btn btn-sm btn-link text-info text-decoration-none p-0 small",
+          () => viewMemberFn(),
+        ),
+      );
+    }
+  }
+  const headerChildren: HTMLElement[] = [
+    el("div", { className: "d-flex align-items-center flex-wrap gap-2" }, leftHeaderChildren),
   ];
   if (dlNode) {
     headerChildren.push(dlNode);

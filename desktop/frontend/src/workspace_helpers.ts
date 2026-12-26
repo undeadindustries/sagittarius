@@ -15,10 +15,12 @@ import type {
   ActiveModelItem,
   ComposerDraftRecord,
   ContentBlock,
+  InteractionPayload,
   ModelsListResult,
   PromptsListResult,
   SessionHandle,
   StatusSnapshot,
+  TeamPendingConfirm,
 } from "./types.ts";
 
 /** Mirrors maxComposerDraftBytes (4 MiB) and maxComposerDraftQueueItems in desktop/internal/bridge/composer_draft.go. */
@@ -361,23 +363,62 @@ export function defaultPopoverScopeForWorkspace(
   return "project";
 }
 
-export type CanonicalMode = "agent" | "plan" | "ask" | "debug";
+export type CanonicalMode = "agent" | "plan" | "ask" | "debug" | "team-lead";
 
-/** Reports whether `raw` names one of the four interaction modes. */
+/** Reports whether `raw` names one of the five canonical interaction modes. */
 export function isCanonicalMode(raw: string | undefined): raw is CanonicalMode {
   const m = (raw ?? "").trim().toLowerCase();
-  return m === "agent" || m === "plan" || m === "ask" || m === "debug";
+  return m === "agent" || m === "plan" || m === "ask" || m === "debug" || m === "team-lead";
 }
 
-/** Normalizes any mode string to one of the four canonical footer modes. */
+/** Normalizes any mode string (including aliases) to one of the five canonical footer modes. */
 export function normalizeCanonicalMode(raw: string | undefined): CanonicalMode {
   const m = (raw ?? "").trim().toLowerCase();
+  if (m === "team-lead" || m === "teamlead" || m === "lead") return "team-lead";
   return m === "plan" || m === "ask" || m === "debug" ? m : "agent";
 }
 
 /** Reports whether a slash op invocation is a `/mode <target>` switch allowed mid-turn. */
 export function isMidTurnModeInvoke(op: string, args: string): boolean {
-  return normalizeOpPath(op).toLowerCase() === "mode" && isCanonicalMode(args);
+  const normArg = args.trim().toLowerCase();
+  return (
+    normalizeOpPath(op).toLowerCase() === "mode" &&
+    (isCanonicalMode(normArg) || normArg === "lead" || normArg === "teamlead")
+  );
+}
+
+/**
+ * Merges a session's own pending interactions with any bubbled member tool
+ * confirmations from `status.team.pendingConfirms`, deduplicating by
+ * `interactionId` and preserving the target member's `sessionId` and `memberName`.
+ */
+export function mergeEffectivePendingInteractions(
+  sessionId: string,
+  direct: readonly InteractionPayload[],
+  teamConfirms?: readonly TeamPendingConfirm[],
+): InteractionPayload[] {
+  const out: InteractionPayload[] = [];
+  const seen = new Set<string>();
+  for (const p of direct) {
+    if (!p.interactionId || seen.has(p.interactionId)) continue;
+    seen.add(p.interactionId);
+    out.push(p);
+  }
+  if (teamConfirms && teamConfirms.length > 0) {
+    for (const pc of teamConfirms) {
+      const id = pc.interaction.interactionId;
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const targetSid = pc.interaction.sessionId || pc.memberSessionId;
+      const memberName = pc.interaction.memberName || pc.memberName;
+      out.push({
+        ...pc.interaction,
+        ...(targetSid && targetSid !== sessionId ? { sessionId: targetSid } : {}),
+        ...(memberName ? { memberName } : {}),
+      });
+    }
+  }
+  return out;
 }
 
 /** Maps built-in provider IDs to their short display IDs (`gemini-apikey` -> `gemini`). */

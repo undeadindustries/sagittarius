@@ -73,5 +73,8 @@ func scrollbackEntry(entry protocol.TranscriptEntry) (ui.ScrollbackEntry, bool) 
 			text += "\n" + note
 		}
 	}
+	if entry.Origin == "team_lead" {
+		return ui.ScrollbackEntry{Role: ui.ScrollbackTeamLead, Text: text}, true
+	}
 	return ui.ScrollbackEntry{Role: ui.ScrollbackUser, Text: text}, true
 }

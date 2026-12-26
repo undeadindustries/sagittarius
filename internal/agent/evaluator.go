@@ -75,6 +75,10 @@ func (r *Runner) newEvaluatorRunner(ctx context.Context) (*Runner, error) {
 			rounds = min(n, goal.MaxEvaluatorToolRoundsCap)
 		}
 	}
+	extraTools := r.runtimeToolsForChild(ApprovalYolo)
+	if tc := r.TeamController(); tc != nil && r.InteractionMode() == modes.ModeTeamLead {
+		extraTools = append(extraTools, &teamEvaluatorStatusTool{tc: tc}, &teamEvaluatorReadFileTool{tc: tc})
+	}
 	cfg := RunnerConfig{
 		Generator:             gen,
 		Model:                 r.evaluatorModelName(),
@@ -94,7 +98,7 @@ func (r *Runner) newEvaluatorRunner(ctx context.Context) (*Runner, error) {
 		FileState:             r.fileState,
 		Environment:           r.environment(),
 		InitialConstraints:    r.Constraints(),
-		ExtraTools:            r.runtimeToolsForChild(ApprovalYolo),
+		ExtraTools:            extraTools,
 		ScriptToolEnabled:     config.ScriptToolEnabled(evalSettings, nil),
 		SystemPromptOverride:  goal.EvaluatorPrompt,
 		MaxToolRoundsOverride: &rounds,

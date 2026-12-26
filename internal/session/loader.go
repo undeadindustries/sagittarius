@@ -89,6 +89,7 @@ func loadSessionWithLimit(filePath string, maxLineBytes int) (*ConversationRecor
 		Isolated:            meta.Isolated,
 		BranchedFromPreview: meta.BranchedFromPreview,
 		BranchedDuringTurn:  meta.BranchedDuringTurn,
+		TeamState:           meta.TeamState,
 		LastCompaction:      compaction,
 		Events:              events,
 		Messages:            messages,
@@ -1054,6 +1055,9 @@ func applyMetaUpdate(dst, src *MetadataRecord) {
 	}
 	if src.BranchedDuringTurn {
 		dst.BranchedDuringTurn = true
+	}
+	if src.TeamState != nil {
+		dst.TeamState = src.TeamState
 	}
 	for _, g := range src.SessionGrants {
 		if !slices.Contains(dst.SessionGrants, g) {
