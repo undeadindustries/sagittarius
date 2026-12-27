@@ -641,6 +641,7 @@ func TestGoogleChatBridgeTeamMemberApprovalAndPlanProceed(t *testing.T) {
 		Message:   &gcapi.Message{Name: "spaces/DM1/messages/plan-1", Text: "present the ship plan"},
 	})
 	_, planCard := waitForChatCardTitle(t, fc, createdBeforePlan, "Plan Ready")
+	waitForTurnIdle(t, ctx, cli, planSess.SessionID)
 	planPath := extractCardButtonParam(planCard, "plan_proceed", "path")
 	if planPath != "docs/plans/ship.md" {
 		t.Fatalf("plan_proceed path = %q, want docs/plans/ship.md", planPath)

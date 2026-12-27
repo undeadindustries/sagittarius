@@ -529,6 +529,29 @@ func loadSessionInfoWithLimit(filePath, currentSessionID string, maxLineBytes in
 	startTime := coalesce(meta.StartTime, time.Now().UTC().Format(time.RFC3339))
 	lastUpdated := coalesce(meta.LastUpdated, startTime)
 
+	var activeTeamMembers []TeamMemberSnapshot
+	if meta.TeamState.IsActive() && len(meta.TeamState.MemberSessionIDs) > 0 {
+		byID := make(map[string]TeamMemberSnapshot, len(meta.TeamState.Members))
+		for _, m := range meta.TeamState.Members {
+			if sid := strings.TrimSpace(m.SessionID); sid != "" {
+				byID[sid] = m
+			}
+		}
+		activeTeamMembers = make([]TeamMemberSnapshot, 0, len(meta.TeamState.MemberSessionIDs))
+		for _, rawID := range meta.TeamState.MemberSessionIDs {
+			mid := strings.TrimSpace(rawID)
+			if mid == "" {
+				continue
+			}
+			if snap, ok := byID[mid]; ok {
+				snap.SessionID = mid
+				activeTeamMembers = append(activeTeamMembers, snap)
+			} else {
+				activeTeamMembers = append(activeTeamMembers, TeamMemberSnapshot{SessionID: mid})
+			}
+		}
+	}
+
 	return &sessionLoad{
 		info: SessionInfo{
 			ID:                  meta.SessionID,
@@ -551,6 +574,7 @@ func loadSessionInfoWithLimit(filePath, currentSessionID string, maxLineBytes in
 			BranchedFromPreview: meta.BranchedFromPreview,
 			BranchedDuringTurn:  meta.BranchedDuringTurn,
 			IsTeamLead:          meta.TeamState.IsActive(),
+			TeamMembers:         activeTeamMembers,
 		},
 		hasUOrA: hasUOrA,
 	}, nil

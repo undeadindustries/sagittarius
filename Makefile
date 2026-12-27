@@ -178,6 +178,9 @@ bench-smoke: harbor-binary
 
 DESKTOP_BIN := $(BIN_DIR)/sagittarius-desktop
 DESKTOP_APP := $(BIN_DIR)/Sagittarius.app
+# Override with a persistent Keychain Code Signing identity (for example
+# "Sagittarius Local Dev") so macOS TCC permissions survive rebuilds.
+CODESIGN_IDENTITY ?= -
 # HOST_OS picks per-platform desktop toolchain settings. macOS and Linux need
 # cgo (AppKit / GTK4+WebKitGTK 6); Windows Wails is pure Go. DESKTOP_TAGS=gtk3
 # builds against GTK3 + WebKit2GTK 4.1 for older distributions.
@@ -239,8 +242,8 @@ desktop-app: desktop-build $(BINARY) $(REMOTE_BINARIES) $(DESKTOP_ICNS)
 	@cp $(DESKTOP_ICNS) $(DESKTOP_APP)/Contents/Resources/Sagittarius.icns
 	@test "$$($(DESKTOP_HELPER) --daemon-protocol)" = "2" || { echo "bundled CLI failed the daemon protocol probe"; exit 1; }
 	@if command -v codesign >/dev/null 2>&1; then \
-		codesign --force --sign - $(DESKTOP_HELPER) && \
-		codesign --force --sign - $(DESKTOP_APP) && \
+		codesign --force --sign "$(CODESIGN_IDENTITY)" $(DESKTOP_HELPER) && \
+		codesign --force --sign "$(CODESIGN_IDENTITY)" $(DESKTOP_APP) && \
 		codesign --verify --strict $(DESKTOP_APP); \
 	fi
 

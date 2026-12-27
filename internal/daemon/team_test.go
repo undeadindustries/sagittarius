@@ -1483,7 +1483,9 @@ func TestTeamMembersPersistAndReattachAcrossRestart(t *testing.T) {
 	cancel1()
 	_ = srv1.Close()
 
-	// Daemon #2: fresh daemon instance; resume ONLY the Team Lead session.
+	// Daemon #2: fresh daemon instance. Before resuming anything, verify cold
+	// SessionList already surfaces IsTeamLead and non-live member lease badges
+	// (including cross-project repoB).
 	srv2, err := daemon.NewServer(daemon.ServerOptions{SkipLoginShellEnv: true})
 	if err != nil {
 		t.Fatal(err)
@@ -1493,6 +1495,25 @@ func TestTeamMembersPersistAndReattachAcrossRestart(t *testing.T) {
 	defer cancel2()
 	cli2 := newTestDaemonClient(t, ctx2, srv2)
 
+	coldList, err := cli2.SessionList(ctx2, "", "")
+	if err != nil {
+		t.Fatalf("cold SessionList on srv2: %v", err)
+	}
+	listByID := make(map[string]protocol.SessionSummary, len(coldList.Sessions))
+	for _, s := range coldList.Sessions {
+		listByID[s.SessionID] = s
+	}
+	if !listByID[lead.SessionID].IsTeamLead {
+		t.Fatalf("expected cold SessionList IsTeamLead=true for lead, got %+v", listByID[lead.SessionID])
+	}
+	if got := listByID[memA.SessionID]; got.Live || got.LeasedBySessionID != lead.SessionID || got.TeamMemberName != "backend" {
+		t.Fatalf("expected non-live backend badge on memA in cold SessionList, got %+v", got)
+	}
+	if got := listByID[memB.SessionID]; got.Live || got.LeasedBySessionID != lead.SessionID || got.TeamMemberName != "frontend" {
+		t.Fatalf("expected non-live frontend badge on cross-project memB in cold SessionList, got %+v", got)
+	}
+
+	// Resume ONLY the Team Lead session.
 	resumedLead, err := cli2.SessionResume(ctx2, protocol.SessionResumeParams{
 		Root: repoA,
 		Ref:  lead.SessionID,
@@ -1518,7 +1539,24 @@ func TestTeamMembersPersistAndReattachAcrossRestart(t *testing.T) {
 		t.Fatalf("unexpected restored memB: %+v", got)
 	}
 
-	// Explicitly release memB, restart again (Daemon #3), and verify only memA re-attaches.
+	// Because leadMS is registered before RestorePersistedMembers runs, restored
+	// members must immediately report a non-empty LeasedBy.LeadTitle.
+	for _, mid := range []string{memA.SessionID, memB.SessionID} {
+		snap, sErr := cli2.SessionSnapshot(ctx2, mid)
+		if sErr != nil {
+			t.Fatalf("SessionSnapshot(%s) on srv2: %v", mid, sErr)
+		}
+		if snap.Session.Status.LeasedBy == nil || snap.Session.Status.LeasedBy.LeadSessionID != lead.SessionID {
+			t.Fatalf("expected LeasedBy.LeadSessionID=%q on %s, got %+v", lead.SessionID, mid, snap.Session.Status.LeasedBy)
+		}
+		if strings.TrimSpace(snap.Session.Status.LeasedBy.LeadTitle) == "" {
+			t.Fatalf("expected non-empty LeasedBy.LeadTitle on %s after restart, got %+v", mid, snap.Session.Status.LeasedBy)
+		}
+	}
+
+	// Explicitly release memB, restart again (Daemon #3), and resume memA FIRST
+	// (before opening Team Lead). Verify the owning Lead auto-resumes, memA
+	// receives LeasedBy immediately, and released memB stays detached.
 	if _, err := cli2.TeamConfigure(ctx2, protocol.TeamConfigureParams{
 		SessionID:     lead.SessionID,
 		ReleaseMember: memB.SessionID,
@@ -1537,14 +1575,25 @@ func TestTeamMembersPersistAndReattachAcrossRestart(t *testing.T) {
 	defer cancel3()
 	cli3 := newTestDaemonClient(t, ctx3, srv3)
 
-	resumedLead3, err := cli3.SessionResume(ctx3, protocol.SessionResumeParams{
+	resumedMemA3, err := cli3.SessionResume(ctx3, protocol.SessionResumeParams{
 		Root: repoA,
-		Ref:  lead.SessionID,
+		Ref:  memA.SessionID,
 	})
 	if err != nil {
-		t.Fatalf("SessionResume lead on srv3: %v", err)
+		t.Fatalf("SessionResume memA first on srv3: %v", err)
 	}
-	if resumedLead3.Status.Team == nil || len(resumedLead3.Status.Team.Members) != 1 || resumedLead3.Status.Team.Members[0].SessionID != memA.SessionID {
-		t.Fatalf("expected only memA after release+restart, got %+v", resumedLead3.Status.Team)
+	if resumedMemA3.Status.LeasedBy == nil || resumedMemA3.Status.LeasedBy.LeadSessionID != lead.SessionID || resumedMemA3.Status.LeasedBy.MemberName != "backend" {
+		t.Fatalf("expected memA-first resume to auto-attach to lead, got LeasedBy=%+v", resumedMemA3.Status.LeasedBy)
+	}
+	if strings.TrimSpace(resumedMemA3.Status.LeasedBy.LeadTitle) == "" {
+		t.Fatalf("expected non-empty LeadTitle on memA-first resume, got %+v", resumedMemA3.Status.LeasedBy)
+	}
+
+	snapLead3, err := cli3.SessionSnapshot(ctx3, lead.SessionID)
+	if err != nil {
+		t.Fatalf("SessionSnapshot lead on srv3 after memA-first resume: %v", err)
+	}
+	if snapLead3.Session.Status.Team == nil || len(snapLead3.Session.Status.Team.Members) != 1 || snapLead3.Session.Status.Team.Members[0].SessionID != memA.SessionID {
+		t.Fatalf("expected only memA after release+member-first restart, got %+v", snapLead3.Session.Status.Team)
 	}
 }

@@ -1580,6 +1580,11 @@ func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (an
 	}
 
 	seen := make(map[string]bool)
+	type persistedLeaseBadge struct {
+		leadID     string
+		memberName string
+	}
+	persistedLeases := make(map[string]persistedLeaseBadge)
 	var out []protocol.SessionSummary
 	keys := make([]string, 0, len(projects))
 	for k := range projects {
@@ -1682,6 +1687,20 @@ func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (an
 			isLead, leasedByID, memberName := s.team.SummaryBadges(listID)
 			if !live && !isLead && info.IsTeamLead {
 				isLead = true
+			}
+			if !live && info.IsTeamLead && !info.Archived && !isTemp {
+				for _, m := range info.TeamMembers {
+					mid := strings.TrimSpace(m.SessionID)
+					if mid == "" || mid == listID {
+						continue
+					}
+					if _, exists := persistedLeases[mid]; !exists {
+						persistedLeases[mid] = persistedLeaseBadge{
+							leadID:     listID,
+							memberName: strings.TrimSpace(m.Name),
+						}
+					}
+				}
 			}
 			out = append(out, protocol.SessionSummary{
 				SessionID:           listID,
@@ -1816,6 +1835,17 @@ func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (an
 			RunAsUser:           firstNonEmpty(h.RunAsUser, h.Status.RunAsUser, s.resolveRunAsUser(psKey)),
 			GoogleChatBridged:   s.gchat != nil && s.gchat.IsSessionBridged(id),
 		})
+	}
+	if len(persistedLeases) > 0 {
+		for i := range out {
+			if out[i].Live || out[i].LeasedBySessionID != "" || out[i].IsTeamLead {
+				continue
+			}
+			if badge, ok := persistedLeases[out[i].SessionID]; ok {
+				out[i].LeasedBySessionID = badge.leadID
+				out[i].TeamMemberName = badge.memberName
+			}
+		}
 	}
 	var checkpoints []protocol.CheckpointSummary
 	if filterKey != "" {
@@ -2000,6 +2030,14 @@ func (s *Server) liveSessionForRecordLocked(ref string) *managedSession {
 	return nil
 }
 
+// liveSessionForRecord returns the live session matching ref (handle ID or
+// active record ID), or nil if none is live. Safe to call without s.mu.
+func (s *Server) liveSessionForRecord(ref string) *managedSession {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.liveSessionForRecordLocked(strings.TrimSpace(ref))
+}
+
 // latestLiveSessionLocked returns the most recently active live session on
 // workspaceKey, or nil. Ties break on session ID so the choice never depends
 // on map iteration order. The caller must hold s.mu.
@@ -2035,24 +2073,25 @@ func canonicalProjectRoot(raw, what string) (string, error) {
 }
 
 type openManagedParams struct {
-	sessionID             string
-	root                  string
-	hostID                string
-	resume                string
-	mode                  string
-	model                 string
-	approval              string
-	yolo                  bool
-	readOnly              bool
-	temporary             bool
-	sideQuestion          bool
-	parentSessionID       string
-	branchedFromPreview   string
-	branchedDuringTurn    bool
-	initialHistory        []provider.Message
-	initialSummary        string
-	initialChatSettings   *config.Settings
-	autoDenyConfirmations bool
+	sessionID              string
+	root                   string
+	hostID                 string
+	resume                 string
+	mode                   string
+	model                  string
+	approval               string
+	yolo                   bool
+	readOnly               bool
+	temporary              bool
+	sideQuestion           bool
+	parentSessionID        string
+	branchedFromPreview    string
+	branchedDuringTurn     bool
+	initialHistory         []provider.Message
+	initialSummary         string
+	initialChatSettings    *config.Settings
+	autoDenyConfirmations  bool
+	skipTeamLeadAutoResume bool
 }
 
 // openManagedSession opens an engine session and registers it. The bool is
@@ -2321,7 +2360,94 @@ func (s *Server) openManagedSession(ctx context.Context, p openManagedParams) (*
 		ms.mu.Unlock()
 	}
 
+	if teamCtrl != nil {
+		if engSess.Runner.InteractionMode() == modes.ModeTeamLead {
+			s.team.RestorePersistedMembers(ctx, ms)
+		} else if !p.skipTeamLeadAutoResume && strings.TrimSpace(p.resume) != "" && !ms.isSideQuestion() && !s.team.IsLeased(ms.id) {
+			s.maybeResumeOwningTeamLead(ctx, ms)
+		}
+	}
+
 	return ms, true, nil
+}
+
+// maybeResumeOwningTeamLead locates an active persisted Team Lead that lists
+// memberMS's record ID and resumes it so cold member-first restarts re-attach
+// the team immediately.
+func (s *Server) maybeResumeOwningTeamLead(ctx context.Context, memberMS *managedSession) {
+	if s == nil || memberMS == nil || memberMS.eng == nil || s.closed.Load() || ctx.Err() != nil {
+		return
+	}
+	recID := strings.TrimSpace(memberMS.recordID())
+	if recID == "" {
+		return
+	}
+	ownKey := memberMS.workspaceKey()
+	allProjects, err := storage.ListProjects()
+	if err != nil {
+		return
+	}
+	keys := make([]string, 0, len(allProjects))
+	for k := range allProjects {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		iOwn := keys[i] == ownKey
+		jOwn := keys[j] == ownKey
+		if iOwn != jOwn {
+			return iOwn
+		}
+		return keys[i] < keys[j]
+	})
+
+	for _, projKey := range keys {
+		ws, pErr := storage.ParseWorkspace(projKey)
+		if pErr != nil || ws.IsRemote() {
+			continue
+		}
+		chatsDir, cErr := session.ChatsDir(projKey)
+		if cErr != nil {
+			continue
+		}
+		infos, lErr := session.ListSessions(chatsDir, "")
+		if lErr != nil {
+			continue
+		}
+		for _, info := range infos {
+			if !info.IsTeamLead || info.Archived || info.Temporary || info.ID == recID {
+				continue
+			}
+			ownsMember := false
+			for _, m := range info.TeamMembers {
+				if strings.TrimSpace(m.SessionID) == recID {
+					ownsMember = true
+					break
+				}
+			}
+			if !ownsMember {
+				continue
+			}
+			if live := s.liveSessionForRecord(info.ID); live != nil {
+				return
+			}
+			leadCtx, cancelLead := context.WithTimeout(ctx, teamMemberRestoreTimeout)
+			_, _, oErr := s.openManagedSession(leadCtx, openManagedParams{
+				root:                   ws.Root,
+				hostID:                 ws.HostID,
+				resume:                 info.ID,
+				skipTeamLeadAutoResume: true,
+			})
+			cancelLead()
+			if oErr != nil && s.logger != nil {
+				s.logger.Warn("team: could not auto-resume owning Team Lead",
+					slog.String("lead_id", info.ID),
+					slog.String("member_id", recID),
+					slog.String("error", oErr.Error()),
+				)
+			}
+			return
+		}
+	}
 }
 
 func (s *Server) lookupSession(sessionID string) (*managedSession, error) {

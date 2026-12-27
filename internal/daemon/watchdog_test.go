@@ -380,7 +380,7 @@ func TestWatchdogIdleExitWaitsForBackgroundProcesses(t *testing.T) {
 		t.Fatalf("SessionAttach: %v", err)
 	}
 	if _, err := cli.Prompt(ctx, sess.SessionID, []protocol.ContentBlock{
-		{Type: protocol.ContentText, Text: "!(trap '' HUP; exec sleep 30) >/dev/null 2>&1 &"},
+		{Type: protocol.ContentText, Text: `!trap '' HUP; sleep 30 </dev/null >/dev/null 2>&1 & echo "bg:$!"`},
 	}); err != nil {
 		t.Fatalf("SessionPrompt(background sleep): %v", err)
 	}
@@ -391,12 +391,26 @@ func TestWatchdogIdleExitWaitsForBackgroundProcesses(t *testing.T) {
 	}
 	unsub()
 
-	bg, err := cli.BgProcList(ctx, sess.SessionID)
-	if err != nil || len(bg.Processes) == 0 {
+	var (
+		bg    *protocol.BgProcListResult
+		bgErr error
+	)
+	bgDeadline := time.Now().Add(500 * time.Millisecond)
+	for {
+		bg, bgErr = cli.BgProcList(ctx, sess.SessionID)
+		if bgErr == nil && len(bg.Processes) > 0 {
+			break
+		}
+		if time.Now().After(bgDeadline) {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if bgErr != nil || bg == nil || len(bg.Processes) == 0 {
 		eventsMu.Lock()
 		snapshot := append([]protocol.Event(nil), events...)
 		eventsMu.Unlock()
-		t.Fatalf("expected tracked background process, got %+v err=%v events=%+v", bg, err, snapshot)
+		t.Fatalf("expected tracked background process, got %+v err=%v events=%+v", bg, bgErr, snapshot)
 	}
 	pid := bg.Processes[0].PID
 	t.Cleanup(func() {

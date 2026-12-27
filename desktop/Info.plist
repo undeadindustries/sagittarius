@@ -28,5 +28,7 @@
 	<true/>
 	<key>NSSupportsAutomaticGraphicsSwitching</key>
 	<true/>
+	<key>NSScreenCaptureUsageDescription</key>
+	<string>Sagittarius uses Screen Recording when you ask an agent to inspect live application windows or screenshots.</string>
 </dict>
 </plist>

@@ -153,6 +153,20 @@ open bin/Sagittarius.app
 
 The bundle carries its own copy of the CLI at `Contents/Helpers/sagittarius`, so the app always starts a daemon from the same build. The app is ad-hoc signed, not notarized.
 
+### macOS Screen Recording and local signing
+
+macOS ties Screen Recording grants to the code-signing requirement of `com.undeadindustries.sagittarius`. Because ad-hoc builds (`codesign --sign -`) bind to a per-build `cdhash`, replacing `Sagittarius.app` with a new ad-hoc build invalidates the existing grant even when the toggle in System Settings stays on.
+
+- Reset a stale Screen Recording entry after replacing an ad-hoc build:
+  ```bash
+  tccutil reset ScreenCapture com.undeadindustries.sagittarius
+  ```
+- Avoid keeping two copies of `Sagittarius.app` (for example both `bin/Sagittarius.app` and `/Applications/Sagittarius.app`) registered in LaunchServices when granting Screen Recording.
+- To keep TCC permissions across local rebuilds, create a self-signed Code Signing certificate in Keychain Access and pass it at build time:
+  ```bash
+  make desktop-app CODESIGN_IDENTITY="Sagittarius Local Dev"
+  ```
+
 ## Linux
 
 Each release has a `.deb` and a `.tar.gz` for amd64 and arm64. Both need GTK 4 and WebKitGTK 6 (Ubuntu 24.04, Debian 13, Fedora 40 or newer).

@@ -393,6 +393,8 @@ type SessionInfo struct {
 	BranchedDuringTurn bool
 	// IsTeamLead is true when persisted TeamState marks the session as an active Team Lead.
 	IsTeamLead bool
+	// TeamMembers lists persisted active Team Member snapshots for an active Team Lead.
+	TeamMembers []TeamMemberSnapshot
 	// Index is the 1-based position in the sorted list.
 	Index int
 }
