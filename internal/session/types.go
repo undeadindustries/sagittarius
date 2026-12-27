@@ -230,12 +230,16 @@ type TeamGrantSnapshot struct {
 	Root   string `json:"root"`
 }
 
-// TeamMemberSnapshot persists one leased Team Member's role name and brief
-// description in session JSONL.
+// TeamMemberSnapshot persists one leased Team Member's role name, brief
+// description, workspace location, and plan-approval state in session JSONL.
 type TeamMemberSnapshot struct {
-	SessionID   string `json:"sessionId"`
-	Name        string `json:"name,omitempty"`
-	Description string `json:"description,omitempty"`
+	SessionID        string `json:"sessionId"`
+	Name             string `json:"name,omitempty"`
+	Description      string `json:"description,omitempty"`
+	HostID           string `json:"hostId,omitempty"`
+	Root             string `json:"root,omitempty"`
+	PlanApproved     bool   `json:"planApproved,omitempty"`
+	ApprovedPlanPath string `json:"approvedPlanPath,omitempty"`
 }
 
 // TeamSnapshot persists Team Lead coordination metadata in session JSONL via $set.

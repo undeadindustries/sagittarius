@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path"
 	"path/filepath"
@@ -619,6 +620,13 @@ func (tc *teamCoordinator) EnsureLeadInitialized(_ context.Context, leadMS *mana
 	}
 
 	created := false
+	var (
+		restoreTeamID string
+		restoreIDs    []string
+		restoreGrants []teamGrant
+		restoreMeta   map[string]session.TeamMemberSnapshot
+		skipPersist   bool
+	)
 	tc.mu.Lock()
 	if lease := tc.leasedBy[leadMS.id]; lease != nil {
 		tc.mu.Unlock()
@@ -686,13 +694,20 @@ func (tc *teamCoordinator) EnsureLeadInitialized(_ context.Context, leadMS *mana
 		}
 		tc.teams[leadMS.id] = ts
 		created = true
-		if persisted != nil && persisted.IsActive() && !ownGrantAdded {
-			// Skip an immediate overwrite of restored active TeamSnapshot while
-			// members are not yet re-attached; persistTeamState still preserves
-			// savedMemberMeta on subsequent mutations.
-			tc.mu.Unlock()
-			tc.refreshLeadRosterPrompt(leadMS)
-			return nil
+		if persisted != nil && persisted.IsActive() {
+			skipPersist = !ownGrantAdded
+			if len(persisted.MemberSessionIDs) > 0 {
+				restoreTeamID = ts.teamID
+				restoreIDs = append([]string(nil), persisted.MemberSessionIDs...)
+				restoreGrants = make([]teamGrant, 0, len(ts.grants))
+				for _, g := range ts.grants {
+					restoreGrants = append(restoreGrants, g)
+				}
+				restoreMeta = make(map[string]session.TeamMemberSnapshot, len(ts.savedMemberMeta))
+				for k, v := range ts.savedMemberMeta {
+					restoreMeta[k] = v
+				}
+			}
 		}
 	} else if !existing.active {
 		existing.active = true
@@ -700,11 +715,215 @@ func (tc *teamCoordinator) EnsureLeadInitialized(_ context.Context, leadMS *mana
 	}
 	tc.mu.Unlock()
 
+	if len(restoreIDs) > 0 {
+		tc.restorePersistedMembers(leadMS, restoreTeamID, restoreIDs, restoreGrants, restoreMeta)
+	}
 	if created {
-		tc.persistTeamState(leadMS)
+		if !skipPersist {
+			tc.persistTeamState(leadMS)
+		}
 		tc.refreshLeadRosterPrompt(leadMS)
+		if len(restoreIDs) > 0 {
+			leadMS.emitCurrentStatus()
+		}
 	}
 	return nil
+}
+
+func (tc *teamCoordinator) restorePersistedMembers(
+	leadMS *managedSession,
+	teamID string,
+	memberIDs []string,
+	grants []teamGrant,
+	savedMeta map[string]session.TeamMemberSnapshot,
+) {
+	if tc == nil || tc.srv == nil || leadMS == nil || tc.srv.closed.Load() {
+		return
+	}
+	seen := make(map[string]bool, len(memberIDs))
+	sortedIDs := make([]string, 0, len(memberIDs))
+	for _, raw := range memberIDs {
+		mid := strings.TrimSpace(raw)
+		if mid == "" || mid == leadMS.id || seen[mid] {
+			continue
+		}
+		seen[mid] = true
+		sortedIDs = append(sortedIDs, mid)
+	}
+	sort.Strings(sortedIDs)
+
+	// Prefer the Lead's own workspace first when probing legacy snapshots that
+	// did not record per-member hostId/root.
+	sort.Slice(grants, func(i, j int) bool {
+		iOwn := grants[i].wsKey == leadMS.workspaceKey()
+		jOwn := grants[j].wsKey == leadMS.workspaceKey()
+		if iOwn != jOwn {
+			return iOwn
+		}
+		return grants[i].wsKey < grants[j].wsKey
+	})
+
+	grantSet := make(map[string]teamGrant, len(grants))
+	for _, g := range grants {
+		grantSet[g.wsKey] = g
+	}
+
+	var restoredWS []string
+	var restoredIDs []string
+	wsSeen := make(map[string]bool)
+
+	for _, mid := range sortedIDs {
+		if tc.srv.closed.Load() {
+			return
+		}
+		saved := savedMeta[mid]
+		var memberMS *managedSession
+		var ws storage.Workspace
+
+		if live, err := tc.srv.lookupSession(mid); err == nil && live != nil {
+			memberMS = live
+			ws = live.eng.Workspace
+		} else {
+			var candidates []teamGrant
+			if strings.TrimSpace(saved.Root) != "" {
+				if resolved, err := tc.srv.resolveWorkspaceArg(saved.HostID, saved.Root, "root"); err == nil {
+					if g, ok := grantSet[resolved.Key()]; ok {
+						candidates = append(candidates, g)
+					}
+				}
+			}
+			if len(candidates) == 0 {
+				candidates = grants
+			}
+			for _, g := range candidates {
+				if tc.srv.closed.Load() {
+					return
+				}
+				if g.hostID == "" {
+					chatsDir, cErr := session.ChatsDir(g.root)
+					if cErr != nil {
+						continue
+					}
+					sel := session.NewSelector(chatsDir, "")
+					if _, err := sel.ResolveSession(mid); err != nil {
+						continue
+					}
+				}
+				opened, _, err := tc.srv.openManagedSession(tc.srv.bgCtx, openManagedParams{
+					root:   g.root,
+					hostID: g.hostID,
+					resume: mid,
+				})
+				if err != nil {
+					tc.srv.logger.Warn("team: could not resume persisted member",
+						slog.String("lead_id", leadMS.id),
+						slog.String("member_id", mid),
+						slog.String("root", g.root),
+						slog.String("error", err.Error()),
+					)
+					continue
+				}
+				memberMS = opened
+				ws = opened.eng.Workspace
+				break
+			}
+		}
+		if memberMS == nil || memberMS.eng == nil || memberMS.eng.Runner == nil {
+			tc.srv.logger.Warn("team: persisted member session unavailable on restart",
+				slog.String("lead_id", leadMS.id),
+				slog.String("member_id", mid),
+			)
+			continue
+		}
+		if memberMS.isSideQuestion() || memberMS.HasActiveTurn() || memberMS.eng.Runner.InteractionMode() == modes.ModeTeamLead {
+			continue
+		}
+		wsKey := ws.Key()
+		if _, granted := grantSet[wsKey]; !granted {
+			continue
+		}
+
+		tc.mu.Lock()
+		ts := tc.teams[leadMS.id]
+		if ts == nil || !ts.active {
+			tc.mu.Unlock()
+			return
+		}
+		if existingLease := tc.leasedBy[mid]; existingLease != nil {
+			tc.mu.Unlock()
+			continue
+		}
+		if holder := tc.projectLocks[wsKey]; holder != "" && holder != leadMS.id {
+			tc.mu.Unlock()
+			tc.srv.logger.Warn("team: cannot re-attach persisted member because project is locked by another Team Lead",
+				slog.String("lead_id", leadMS.id),
+				slog.String("member_id", mid),
+				slog.String("root", ws.Root),
+			)
+			continue
+		}
+		if inactiveTS := tc.teams[mid]; inactiveTS != nil && !inactiveTS.active && len(inactiveTS.members) == 0 {
+			delete(tc.teams, mid)
+		}
+		roleSlug := uniqueMemberNameLocked(ts, sanitizeMemberSlug(saved.Name), mid)
+		desc := sanitizeMemberDescription(saved.Description, "")
+		tc.genSeq++
+		scratchRel := ""
+		if wsObj := memberMS.eng.Runner.Workspace(); wsObj != nil && (ws.HostID != "" || !storage.IsGeneralWorkspace(ws.Root)) {
+			scratchRel = path.Join(wsObj.ProjectDirName(), tools.TeamSubdirName, teamID, roleSlug)
+		}
+		lease := &memberLease{
+			leadID:           leadMS.id,
+			memberID:         mid,
+			name:             roleSlug,
+			description:      desc,
+			wsKey:            wsKey,
+			hostID:           ws.HostID,
+			root:             ws.Root,
+			teamScratchRel:   scratchRel,
+			planApproved:     saved.PlanApproved,
+			approvedPlanPath: saved.ApprovedPlanPath,
+			leaseGen:         tc.genSeq,
+		}
+		ts.members[mid] = lease
+		ts.savedMemberMeta[mid] = memberSnapshotFromLease(lease)
+		tc.leasedBy[mid] = lease
+		tc.projectLocks[wsKey] = leadMS.id
+		if _, ok := tc.projectTurnGates[wsKey]; !ok {
+			tc.projectTurnGates[wsKey] = make(chan struct{}, 1)
+		}
+		ts.broadcastLocked()
+		tc.mu.Unlock()
+
+		memberMS.mu.Lock()
+		memberMS.cancelOrphanTimerLocked()
+		memberMS.mu.Unlock()
+
+		restoredIDs = append(restoredIDs, mid)
+		if !wsSeen[wsKey] {
+			wsSeen[wsKey] = true
+			restoredWS = append(restoredWS, wsKey)
+		}
+	}
+
+	if len(restoredIDs) > 0 {
+		tc.emitStatusForSessions(restoredIDs)
+		for _, wsKey := range restoredWS {
+			tc.emitStatusForWorkspace(wsKey)
+		}
+	}
+}
+
+func memberSnapshotFromLease(m *memberLease) session.TeamMemberSnapshot {
+	return session.TeamMemberSnapshot{
+		SessionID:        m.memberID,
+		Name:             m.name,
+		Description:      m.description,
+		HostID:           m.hostID,
+		Root:             m.root,
+		PlanApproved:     m.planApproved,
+		ApprovedPlanPath: m.approvedPlanPath,
+	}
 }
 
 // DeactivateLead releases all leased members, marks teamState inactive in
@@ -767,21 +986,13 @@ func (tc *teamCoordinator) persistTeamState(leadMS *managedSession) {
 	for mid, m := range ts.members {
 		attached[mid] = true
 		snap.MemberSessionIDs = append(snap.MemberSessionIDs, mid)
-		snap.Members = append(snap.Members, session.TeamMemberSnapshot{
-			SessionID:   mid,
-			Name:        m.name,
-			Description: m.description,
-		})
+		snap.Members = append(snap.Members, memberSnapshotFromLease(m))
 	}
 	for mid, saved := range ts.savedMemberMeta {
 		if attached[mid] || strings.TrimSpace(mid) == "" {
 			continue
 		}
-		snap.Members = append(snap.Members, session.TeamMemberSnapshot{
-			SessionID:   mid,
-			Name:        saved.Name,
-			Description: saved.Description,
-		})
+		snap.Members = append(snap.Members, saved)
 	}
 	tc.mu.Unlock()
 
@@ -1285,11 +1496,7 @@ func (tc *teamCoordinator) createOrAttachMember(ctx context.Context, leadMS *man
 		leaseGen:       tc.genSeq,
 	}
 	ts.members[memberMS.id] = lease
-	ts.savedMemberMeta[memberMS.id] = session.TeamMemberSnapshot{
-		SessionID:   memberMS.id,
-		Name:        roleSlug,
-		Description: desc,
-	}
+	ts.savedMemberMeta[memberMS.id] = memberSnapshotFromLease(lease)
 	tc.leasedBy[memberMS.id] = lease
 	tc.projectLocks[wsKey] = leadMS.id
 	if _, ok := tc.projectTurnGates[wsKey]; !ok {
@@ -1374,35 +1581,39 @@ func (tc *teamCoordinator) ConfigureMember(ctx context.Context, leadMS *managedS
 	}
 
 	rosterChanged := false
+	stateChanged := false
 	tc.mu.Lock()
 	if req.Description != nil {
 		nextDesc := sanitizeMemberDescription(*req.Description, "")
 		if lease.description != nextDesc {
 			lease.description = nextDesc
-			if ts := tc.teams[leadMS.id]; ts != nil {
-				ts.savedMemberMeta[lease.memberID] = session.TeamMemberSnapshot{
-					SessionID:   lease.memberID,
-					Name:        lease.name,
-					Description: lease.description,
-				}
-			}
 			rosterChanged = true
+			stateChanged = true
 		}
 	}
 	if req.NewTask {
 		lease.planApproved = false
 		lease.approvedPlanPath = ""
 		lease.approvedPlanSHA256 = ""
+		stateChanged = true
 	}
 	if approveRequested {
 		lease.planApproved = true
 		lease.approvedPlanPath = approvedRel
 		lease.approvedPlanSHA256 = approvedSHA
+		stateChanged = true
+	}
+	if stateChanged {
+		if ts := tc.teams[leadMS.id]; ts != nil {
+			ts.savedMemberMeta[lease.memberID] = memberSnapshotFromLease(lease)
+		}
 	}
 	tc.mu.Unlock()
 
-	if rosterChanged {
+	if stateChanged {
 		tc.persistTeamState(leadMS)
+	}
+	if rosterChanged {
 		tc.refreshLeadRosterPrompt(leadMS)
 	}
 	leadMS.emitCurrentStatus()
@@ -1432,11 +1643,7 @@ func (tc *teamCoordinator) UpdateMemberMeta(leadMS *managedSession, memberID, ra
 	if rawDesc != nil {
 		lease.description = sanitizeMemberDescription(*rawDesc, "")
 	}
-	ts.savedMemberMeta[lease.memberID] = session.TeamMemberSnapshot{
-		SessionID:   lease.memberID,
-		Name:        lease.name,
-		Description: lease.description,
-	}
+	ts.savedMemberMeta[lease.memberID] = memberSnapshotFromLease(lease)
 	memberSessID := lease.memberID
 	tc.mu.Unlock()
 
@@ -2424,7 +2631,7 @@ func (tc *teamCoordinator) OnSessionClosing(sessionID string) {
 	}
 	tc.mu.Unlock()
 
-	if closedMemberLeadID != "" {
+	if closedMemberLeadID != "" && (tc.srv == nil || !tc.srv.closed.Load()) {
 		tc.emitDetachedConfirms(closedMemberLeadID, closedConfirmIDs, "closed")
 		if leadMS, err := tc.srv.lookupSession(closedMemberLeadID); err == nil {
 			tc.persistTeamState(leadMS)

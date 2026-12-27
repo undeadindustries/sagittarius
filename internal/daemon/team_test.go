@@ -1405,3 +1405,146 @@ func TestTeamLeadScenarioMatrixRegressions(t *testing.T) {
 		t.Fatalf("unexpected adopted former lead summary: %+v", adoptFormerRes.Status.Team.Members)
 	}
 }
+
+func TestTeamMembersPersistAndReattachAcrossRestart(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("SAGITTARIUS_HOME", home)
+	t.Setenv("SAGITTARIUS_FORCE_FILE_STORAGE", "true")
+	t.Setenv("DAEMON_TEST_KEY", "test-secret")
+
+	repoA, err := storage.CanonicalRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	repoB, err := storage.CanonicalRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		writeSSETextDone(w, flusher, "ok")
+	}))
+	defer llm.Close()
+	seedDaemonSettingsWithURL(t, home, llm.URL+"/v1")
+
+	// Daemon #1: create a Team Lead in repoA, grant repoB, attach memberA (repoA) and memberB (repoB).
+	srv1, err := daemon.NewServer(daemon.ServerOptions{SkipLoginShellEnv: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx1, cancel1 := context.WithCancel(t.Context())
+	cli1 := newTestDaemonClient(t, ctx1, srv1)
+
+	lead, err := cli1.SessionNew(ctx1, protocol.SessionNewParams{Root: repoA, Mode: "team-lead"})
+	if err != nil {
+		t.Fatalf("SessionNew lead: %v", err)
+	}
+	memA, err := cli1.SessionNew(ctx1, protocol.SessionNewParams{Root: repoA, Mode: "plan"})
+	if err != nil {
+		t.Fatalf("SessionNew memA: %v", err)
+	}
+	memB, err := cli1.SessionNew(ctx1, protocol.SessionNewParams{Root: repoB, Mode: "plan"})
+	if err != nil {
+		t.Fatalf("SessionNew memB: %v", err)
+	}
+	// Persist a turn in each session so JSONL resume records are guaranteed to exist.
+	for _, sid := range []string{lead.SessionID, memA.SessionID, memB.SessionID} {
+		if _, err := cli1.Prompt(ctx1, sid, []protocol.ContentBlock{{Type: protocol.ContentText, Text: "init"}}); err != nil {
+			t.Fatalf("Prompt(%s): %v", sid, err)
+		}
+		waitForTurnIdle(t, ctx1, cli1, sid)
+	}
+	if _, err := cli1.TeamConfigure(ctx1, protocol.TeamConfigureParams{
+		SessionID: lead.SessionID,
+		GrantRoot: repoB,
+	}); err != nil {
+		t.Fatalf("grant repoB: %v", err)
+	}
+	if _, err := cli1.TeamConfigure(ctx1, protocol.TeamConfigureParams{
+		SessionID:             lead.SessionID,
+		AttachSessionID:       memA.SessionID,
+		AttachRoleName:        "backend",
+		AttachRoleDescription: "Owns server code in repoA.",
+	}); err != nil {
+		t.Fatalf("attach memA: %v", err)
+	}
+	if _, err := cli1.TeamConfigure(ctx1, protocol.TeamConfigureParams{
+		SessionID:             lead.SessionID,
+		AttachSessionID:       memB.SessionID,
+		AttachRoleName:        "frontend",
+		AttachRoleDescription: "Owns UI code in repoB.",
+	}); err != nil {
+		t.Fatalf("attach memB: %v", err)
+	}
+
+	// Shut down Daemon #1 cleanly (simulating app quit/restart).
+	cancel1()
+	_ = srv1.Close()
+
+	// Daemon #2: fresh daemon instance; resume ONLY the Team Lead session.
+	srv2, err := daemon.NewServer(daemon.ServerOptions{SkipLoginShellEnv: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srv2.Close() }()
+	ctx2, cancel2 := context.WithCancel(t.Context())
+	defer cancel2()
+	cli2 := newTestDaemonClient(t, ctx2, srv2)
+
+	resumedLead, err := cli2.SessionResume(ctx2, protocol.SessionResumeParams{
+		Root: repoA,
+		Ref:  lead.SessionID,
+	})
+	if err != nil {
+		t.Fatalf("SessionResume lead on srv2: %v", err)
+	}
+	if resumedLead.Status.Mode != "team-lead" || resumedLead.Status.Team == nil {
+		t.Fatalf("expected team-lead mode and Team status on resume, got mode=%q team=%+v", resumedLead.Status.Mode, resumedLead.Status.Team)
+	}
+	if len(resumedLead.Status.Team.Members) != 2 {
+		t.Fatalf("expected 2 re-attached team members after restart, got %d: %+v", len(resumedLead.Status.Team.Members), resumedLead.Status.Team.Members)
+	}
+
+	byID := make(map[string]protocol.TeamMemberSummary, 2)
+	for _, m := range resumedLead.Status.Team.Members {
+		byID[m.SessionID] = m
+	}
+	if got := byID[memA.SessionID]; got.Name != "backend" || got.Description != "Owns server code in repoA." {
+		t.Fatalf("unexpected restored memA: %+v", got)
+	}
+	if got := byID[memB.SessionID]; got.Name != "frontend" || got.Description != "Owns UI code in repoB." {
+		t.Fatalf("unexpected restored memB: %+v", got)
+	}
+
+	// Explicitly release memB, restart again (Daemon #3), and verify only memA re-attaches.
+	if _, err := cli2.TeamConfigure(ctx2, protocol.TeamConfigureParams{
+		SessionID:     lead.SessionID,
+		ReleaseMember: memB.SessionID,
+	}); err != nil {
+		t.Fatalf("release memB: %v", err)
+	}
+	cancel2()
+	_ = srv2.Close()
+
+	srv3, err := daemon.NewServer(daemon.ServerOptions{SkipLoginShellEnv: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srv3.Close() }()
+	ctx3, cancel3 := context.WithCancel(t.Context())
+	defer cancel3()
+	cli3 := newTestDaemonClient(t, ctx3, srv3)
+
+	resumedLead3, err := cli3.SessionResume(ctx3, protocol.SessionResumeParams{
+		Root: repoA,
+		Ref:  lead.SessionID,
+	})
+	if err != nil {
+		t.Fatalf("SessionResume lead on srv3: %v", err)
+	}
+	if resumedLead3.Status.Team == nil || len(resumedLead3.Status.Team.Members) != 1 || resumedLead3.Status.Team.Members[0].SessionID != memA.SessionID {
+		t.Fatalf("expected only memA after release+restart, got %+v", resumedLead3.Status.Team)
+	}
+}
