@@ -411,6 +411,8 @@ export class WorkspaceController {
   private readonly callbacks: WorkspaceCallbacks;
 
   private initInfo: BootstrapResult["init"] | null = null;
+  private selfClientId = "";
+  private pendingSettingsSearch = "";
   private userHome = "";
   private projects: ProjectRef[] = [];
   private remoteHosts: RemoteHostItem[] = [];
@@ -442,6 +444,8 @@ export class WorkspaceController {
   private popoverScopePinnedForWs = "";
   private modelPopoverScope: "chat" | "project" | "global" = "chat";
   private modelPopoverScopeSessionId = "";
+  private promptPopoverScope: "chat" | "project" | "global" = "chat";
+  private promptPopoverScopeSessionId = "";
   private modelPopoverFilter = "";
   private popoverModelsData: ModelsListResult | null = null;
   private popoverPromptsData: PromptsListResult | null = null;
@@ -823,6 +827,90 @@ export class WorkspaceController {
     return tmp;
   }
 
+  public consumePendingSettingsSearch(): string {
+    const q = this.pendingSettingsSearch;
+    this.pendingSettingsSearch = "";
+    return q;
+  }
+
+  private syncBridgedSessionFlag(bridgedSessionId: string): void {
+    for (const [sid, st] of this.sessions) {
+      const isTarget = Boolean(bridgedSessionId && sid === bridgedSessionId);
+      st.handle.status.googleChatBridged = isTarget;
+      if (isTarget) {
+        st.handle.googleChatBridged = true;
+      } else {
+        delete st.handle.googleChatBridged;
+      }
+    }
+    for (const summary of this.sessionSummaries) {
+      if (bridgedSessionId && summary.sessionId === bridgedSessionId) {
+        summary.googleChatBridged = true;
+      } else {
+        delete summary.googleChatBridged;
+      }
+    }
+  }
+
+  public async toggleGoogleChatBridge(): Promise<void> {
+    const cur = this.getActiveSession();
+    if (!cur) {
+      this.showToast("Open a chat session first.", false);
+      return;
+    }
+    const sid = cur.handle.sessionId;
+    const gchatBridged = Boolean(cur.handle.status.googleChatBridged);
+    const gchatConfigured = Boolean(cur.handle.status.googleChatConfigured);
+
+    if (!gchatBridged && !gchatConfigured) {
+      let missingNote = "";
+      try {
+        const st = await rpc.googleChatStatus();
+        if (st.configured) {
+          cur.handle.status.googleChatConfigured = true;
+        } else if (st.missingFields && st.missingFields.length > 0) {
+          missingNote = ` (missing: ${st.missingFields.join(", ")})`;
+        }
+      } catch {
+        // Fall through to opening General Settings filtered to Google Chat.
+      }
+      if (!cur.handle.status.googleChatConfigured) {
+        this.showToast(
+          `Configure Google Chat in Settings → General → Google Chat (Global)${missingNote}.`,
+          false,
+        );
+        this.pendingSettingsSearch = "Google Chat";
+        this.callbacks.openDialog("settings");
+        return;
+      }
+    }
+
+    try {
+      const res = await rpc.googleChatSet({ sessionId: sid, enabled: !gchatBridged });
+      const activeTarget = res.bridgedSessionId ?? "";
+      this.syncBridgedSessionFlag(activeTarget);
+      const targetState = this.sessions.get(sid);
+      if (targetState) {
+        targetState.handle.status.googleChatConfigured = res.configured;
+        targetState.handle.status.googleChatState = res.state;
+        if (res.lastError) {
+          targetState.handle.status.googleChatError = res.lastError;
+        } else {
+          delete targetState.handle.status.googleChatError;
+        }
+      }
+      this.renderSidebar();
+      this.scheduleRender();
+      if (!gchatBridged) {
+        this.showToast(`Connected to Google Chat (${res.spaceId || "DM"}).`, false);
+      } else {
+        this.showToast("Disconnected from Google Chat.", false);
+      }
+    } catch (e) {
+      this.showToast(`Google Chat failed: ${formatError(e)}`, true);
+    }
+  }
+
   public getOperations(): OperationDescriptor[] {
     return this.operations;
   }
@@ -1193,6 +1281,12 @@ export class WorkspaceController {
 
     try {
       const boot = await rpc.bootstrap();
+      const baseClientId = (boot.clientId ?? "").trim() || "desktop";
+      const winSuffix =
+        typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+          ? crypto.randomUUID().slice(0, 8)
+          : Math.random().toString(36).slice(2, 10);
+      this.selfClientId = `${baseClientId}:${winSuffix}`;
       this.windowSpec = boot.window ?? { name: "main", kind: "all" };
       this.rootEl.setAttribute("data-window-mode", shellWindowModeAttr(this.windowSpec));
       this.initInfo = boot.init;
@@ -2587,7 +2681,7 @@ export class WorkspaceController {
         resyncTranscriptLimit(prev),
         false,
       );
-      state = applySnapshotToSession(prev, snap);
+      state = applySnapshotToSession(prev, snap, this.selfClientId);
       this.sessions.set(handle.sessionId, state);
       attachRes = await rpc.sessionAttach(handle.sessionId, snap.latestSeq);
     } catch (err) {
@@ -2644,7 +2738,7 @@ export class WorkspaceController {
       const wasTemp = this.isTemporarySession(sessionId);
       const prev = this.sessions.get(sessionId);
       const snap = await rpc.sessionSnapshotOpts(sessionId, resyncTranscriptLimit(prev), false);
-      const updated = applySnapshotToSession(prev, snap);
+      const updated = applySnapshotToSession(prev, snap, this.selfClientId);
       this.sessions.set(sessionId, updated);
       this.reconcileTemporaryComposerDraft(sessionId, wasTemp);
       await rpc.sessionAttach(sessionId, snap.latestSeq);
@@ -2795,7 +2889,26 @@ export class WorkspaceController {
     const wasCancelRequested = ev.type === "turn_done" && state.cancelRequestedAtMs > 0;
     const prevDotState =
       sid !== this.activeSessionId ? computeSessionDotState({ live: true }, state) : null;
+    const prevGChatBridged = Boolean(
+      state.handle.status.googleChatBridged ?? state.handle.googleChatBridged,
+    );
     const effects = applyDaemonEvent(state, ev);
+    const nextGChatBridged = Boolean(
+      state.handle.status.googleChatBridged ?? state.handle.googleChatBridged,
+    );
+    if (nextGChatBridged !== prevGChatBridged) {
+      if (nextGChatBridged) {
+        this.syncBridgedSessionFlag(sid);
+      } else {
+        for (const summary of this.sessionSummaries) {
+          if (summary.sessionId === sid) {
+            delete summary.googleChatBridged;
+          }
+        }
+        this.scheduleCrossWindowListRefresh();
+      }
+      this.renderSidebar();
+    }
     this.reconcileTemporaryComposerDraft(sid, wasTemp);
     if (effects.resyncSessionId) {
       void this.resyncSession(effects.resyncSessionId);
@@ -2988,7 +3101,7 @@ export class WorkspaceController {
           resyncTranscriptLimit(prev),
           false,
         );
-        this.sessions.set(sessionId, applySnapshotToSession(prev, snap));
+        this.sessions.set(sessionId, applySnapshotToSession(prev, snap, this.selfClientId));
         await rpc.sessionAttach(sessionId, snap.latestSeq);
       } catch {
         lost.push(sessionId);
@@ -4421,6 +4534,8 @@ export class WorkspaceController {
         const pending = cur ? pendingPlanItem(cur.items) : null;
         if (
           cur &&
+          !cur.handle.status.leasedBy &&
+          !cur.handle.status.projectLockedBy &&
           pending?.kind === "plan" &&
           this.composerChips.length === 0 &&
           shouldShortcutProceed(
@@ -4469,7 +4584,7 @@ export class WorkspaceController {
           return;
         }
         const cur = this.getActiveSession();
-        if (cur && (cur.activeTurnId || cur.pendingOpLabel)) {
+        if (cur && !cur.handle.status.leasedBy && (cur.activeTurnId || cur.pendingOpLabel)) {
           ev.preventDefault();
           void this.cancelActiveTurn();
         }
@@ -4843,6 +4958,9 @@ export class WorkspaceController {
               localState.handle.status.team?.pendingConfirms,
             ).length
           : 0;
+        const isGChatRow = localState
+          ? Boolean(localState.handle.status.googleChatBridged ?? localState.handle.googleChatBridged)
+          : Boolean(s.googleChatBridged);
         return [
           s.sessionId,
           s.recordId ?? "",
@@ -4857,6 +4975,7 @@ export class WorkspaceController {
           isLeadRow ? 1 : 0,
           leasedBySid,
           memberTag,
+          isGChatRow ? 1 : 0,
           displayBranch,
           subParts.model,
           subParts.date,
@@ -5149,6 +5268,18 @@ export class WorkspaceController {
                 className: "sag-session-member-tag text-truncate flex-shrink-0",
                 text: memberTag ? `↳ ${memberTag}` : "↳ Team",
                 title: "Controlled by Team Lead",
+              }),
+            );
+          }
+          const isGChatRow = localState
+            ? Boolean(localState.handle.status.googleChatBridged ?? localState.handle.googleChatBridged)
+            : Boolean(s.googleChatBridged);
+          if (isGChatRow) {
+            titleRowChildren.push(
+              el("span", {
+                className: "sag-session-gchat-tag flex-shrink-0",
+                text: "GChat",
+                title: "Connected to Google Chat 1:1 DM",
               }),
             );
           }
@@ -7778,6 +7909,10 @@ export class WorkspaceController {
       curTitle,
       this.windowSpec.kind,
       this.isMac ? 1 : 0,
+      cur?.handle.status.googleChatBridged ? 1 : 0,
+      cur?.handle.status.googleChatConfigured ? 1 : 0,
+      cur?.handle.status.googleChatState ?? "",
+      cur?.handle.status.googleChatError ?? "",
     ]);
     if (topbarSig === this.lastTopbarSig) {
       return;
@@ -7919,6 +8054,42 @@ export class WorkspaceController {
             );
           },
           { title: "Open this chat in its own window" },
+        ),
+      );
+    }
+
+    if (cur) {
+      const gchatBridged = Boolean(cur.handle.status.googleChatBridged);
+      const gchatConfigured = Boolean(cur.handle.status.googleChatConfigured);
+      const gchatState = cur.handle.status.googleChatState ?? "off";
+      const gchatErr = (cur.handle.status.googleChatError ?? "").trim();
+      const gchatLabel = gchatBridged
+        ? gchatState === "error"
+          ? "⚠ Google Chat"
+          : gchatState === "reconnecting" || gchatState === "connecting"
+            ? "◌ Google Chat"
+            : "● Google Chat"
+        : "Google Chat";
+      const gchatClass = gchatBridged
+        ? gchatState === "error"
+          ? "btn btn-sm btn-outline-danger"
+          : "btn btn-sm btn-outline-success"
+        : "btn btn-sm btn-outline-secondary";
+      const gchatTitle = gchatBridged
+        ? gchatErr
+          ? `Google Chat connected (${gchatState}: ${gchatErr}). Click to disconnect.`
+          : `Google Chat connected (${gchatState}). Click to disconnect this chat.`
+        : gchatConfigured
+          ? "Connect this chat to your Google Chat 1:1 DM (hands over if active on another chat)"
+          : "Configure Google Chat bridge in Settings → General → Google Chat";
+      controls.append(
+        btn(
+          gchatLabel,
+          gchatClass,
+          () => {
+            void this.toggleGoogleChatBridge();
+          },
+          { title: gchatTitle },
         ),
       );
     }
@@ -8435,10 +8606,29 @@ export class WorkspaceController {
     );
 
     if (this.stickyPromptExpanded) {
+      const isLeased = Boolean(cur.handle.status.leasedBy);
+      const isWriteLocked = Boolean(isLeased || cur.handle.status.projectLockedBy);
+      const canCopyInput = !isLeased || this.hasBtwComposerIntent();
       const rewindCheck = canRewindTurn(turn.turn, totalTurns, isBusy);
-      const copyInputBtn = btn("Copy to Input", "btn btn-sm btn-outline-light", () => {
-        this.copyPromptToComposer(turn.promptText);
-      });
+      const rewindAllowed = rewindCheck.allowed && !isWriteLocked;
+      const rewindReason = isWriteLocked
+        ? isLeased
+          ? "Managed by Team Lead (click Take Over first)"
+          : "Project is write-locked by Team Lead"
+        : rewindCheck.reason;
+      const copyInputBtn = btn(
+        "Copy to Input",
+        "btn btn-sm btn-outline-light",
+        () => {
+          if (canCopyInput) this.copyPromptToComposer(turn.promptText);
+        },
+        {
+          ...(!canCopyInput
+            ? { title: "Managed by Team Lead (click Ask /btw or Take Over first)" }
+            : {}),
+        },
+      );
+      copyInputBtn.disabled = !canCopyInput;
       const copyClipBtn = btn("Copy Text", "btn btn-sm btn-outline-secondary", () => {
         void this.copyCodeToClipboard(turn.promptText).then((ok) => {
           if (ok) this.showToast("Prompt copied to clipboard.");
@@ -8451,13 +8641,13 @@ export class WorkspaceController {
         "Rewind to Here…",
         "btn btn-sm btn-outline-danger",
         () => {
-          void this.rewindToTurn(cur, turn, totalTurns);
+          if (rewindAllowed) void this.rewindToTurn(cur, turn, totalTurns);
         },
         {
-          ...(rewindCheck.reason ? { title: rewindCheck.reason } : {}),
+          ...(rewindReason ? { title: rewindReason } : {}),
         },
       );
-      rewindBtn.disabled = !rewindCheck.allowed;
+      rewindBtn.disabled = !rewindAllowed;
 
       this.stickyPromptBarEl.appendChild(
         el("div", { className: "sag-sticky-prompt-actions" }, [
@@ -8477,11 +8667,18 @@ export class WorkspaceController {
     totalTurns: number,
   ): void {
     const isBusy = Boolean(cur.activeTurnId || cur.pendingOpLabel);
+    const isLeased = Boolean(cur.handle.status.leasedBy);
+    const isWriteLocked = Boolean(isLeased || cur.handle.status.projectLockedBy);
+    const canCopyInput = !isLeased || this.hasBtwComposerIntent();
     const rewindCheck = canRewindTurn(turn.turn, totalTurns, isBusy);
+    const rewindAllowed = rewindCheck.allowed && !isWriteLocked;
     const items: RowMenuItem[] = [
       {
         label: "Copy to Input Box",
-        onSelect: () => this.copyPromptToComposer(turn.promptText),
+        disabled: !canCopyInput,
+        onSelect: () => {
+          if (canCopyInput) this.copyPromptToComposer(turn.promptText);
+        },
       },
       {
         label: "Copy Text to Clipboard",
@@ -8497,13 +8694,15 @@ export class WorkspaceController {
         onSelect: () => void this.forkFromTurn(cur, turn),
       },
       {
-        label: rewindCheck.allowed
+        label: rewindAllowed
           ? `Rewind to Turn #${turn.turn}…`
-          : `Rewind to Turn #${turn.turn} (last 2 prompts only)`,
-        danger: rewindCheck.allowed,
-        disabled: !rewindCheck.allowed,
+          : isWriteLocked
+            ? `Rewind to Turn #${turn.turn} (locked by Team Lead)`
+            : `Rewind to Turn #${turn.turn} (last 2 prompts only)`,
+        danger: rewindAllowed,
+        disabled: !rewindAllowed,
         onSelect: () => {
-          if (rewindCheck.allowed) {
+          if (rewindAllowed) {
             void this.rewindToTurn(cur, turn, totalTurns);
           }
         },
@@ -8550,6 +8749,10 @@ export class WorkspaceController {
     turn: TurnNavItem,
     totalTurns: number,
   ): Promise<void> {
+    if (cur.handle.status.leasedBy || cur.handle.status.projectLockedBy) {
+      this.showToast("Cannot rewind while managed or write-locked by Team Lead.", true);
+      return;
+    }
     const isBusy = Boolean(cur.activeTurnId || cur.pendingOpLabel);
     const check = canRewindTurn(turn.turn, totalTurns, isBusy);
     if (!check.allowed) {
@@ -8580,7 +8783,7 @@ export class WorkspaceController {
         undoFiles: outcome.undoFiles,
       });
       const snap = await rpc.sessionSnapshotOpts(sid, resyncTranscriptLimit(cur), false);
-      const updated = applySnapshotToSession(cur, snap);
+      const updated = applySnapshotToSession(cur, snap, this.selfClientId);
       this.sessions.set(sid, updated);
       this.stickyPromptExpanded = false;
       this.lastTurnRailSig = "";
@@ -9027,13 +9230,24 @@ export class WorkspaceController {
         rightMeta.push(actionsBtn);
 
         const isTeamLeadOrigin = item.origin === "team_lead";
+        const isGoogleChatOrigin = item.origin === "google_chat";
+        const originBadgeClass = isTeamLeadOrigin
+          ? "badge sag-badge-team-lead"
+          : isGoogleChatOrigin
+            ? "badge text-bg-success"
+            : "badge text-bg-secondary";
+        const originBadgeText = isTeamLeadOrigin
+          ? "Team Lead"
+          : isGoogleChatOrigin
+            ? "You · Google Chat"
+            : "You";
         const header = el(
           "div",
           { className: "d-flex align-items-center justify-content-between mb-1" },
           [
             el("span", {
-              className: isTeamLeadOrigin ? "badge sag-badge-team-lead" : "badge text-bg-secondary",
-              text: isTeamLeadOrigin ? "Team Lead" : "You",
+              className: originBadgeClass,
+              text: originBadgeText,
             }),
             el("div", { className: "d-flex align-items-center gap-2" }, rightMeta),
           ],
@@ -9091,9 +9305,9 @@ export class WorkspaceController {
             const staticText = item.text;
             const copyBtn = createCopyButton({
               className: "btn btn-sm btn-link sag-copy-btn sag-msg-copy",
-              ariaLabel: "Copy response",
-              title: "Copy this response as Markdown",
-              label: "Copy",
+              ariaLabel: "Copy full response",
+              title: "Copy entire response as Markdown",
+              label: "Copy all",
               copiedLabel: "Copied",
               onCopy: () => this.copyCodeToClipboard(staticText),
             });
@@ -9598,9 +9812,10 @@ export class WorkspaceController {
   private renderComposerControls(): void {
     const cur = this.getActiveSession();
     const busy = Boolean(cur?.activeTurnId);
-    const canStop = Boolean(cur && (cur.activeTurnId || cur.pendingOpLabel));
     const isBtw = this.hasBtwComposerIntent();
     const isLeased = Boolean(cur?.handle.status.leasedBy);
+    const isProjectLocked = Boolean(cur?.handle.status.projectLockedBy);
+    const canStop = Boolean(cur && !isLeased && (cur.activeTurnId || cur.pendingOpLabel));
     this.composerInput.placeholder = this.composerPlaceholderFor(cur);
     const lockInput = Boolean(isLeased && !isBtw);
     if (this.composerInput.readOnly !== lockInput) {
@@ -9663,6 +9878,8 @@ export class WorkspaceController {
           cur.handle.root,
           this.userHome,
           effectivePending.length,
+          isLeased ? 1 : 0,
+          isProjectLocked ? 1 : 0,
         ])
       : "none";
     if (postureSig !== this.lastPostureSig) {
@@ -9684,15 +9901,19 @@ export class WorkspaceController {
               },
               { title: "Review agent file changes in the Changes panel (Cmd/Ctrl+Shift+G)" },
             ),
-            btn(
-              "Undo",
-              "btn btn-sm sag-posture-badge sag-chip-btn text-warning",
-              () => {
-                void this.confirmUndo();
-              },
-              { title: "Revert the most recent file edit (/undo)" },
-            ),
           );
+          if (!isLeased && !isProjectLocked) {
+            postureBadges.push(
+              btn(
+                "Undo",
+                "btn btn-sm sag-posture-badge sag-chip-btn text-warning",
+                () => {
+                  void this.confirmUndo();
+                },
+                { title: "Revert the most recent file edit (/undo)" },
+              ),
+            );
+          }
         }
         const hostBadge = formatHostStateBadge(
           postureHostId,
@@ -9960,27 +10181,33 @@ export class WorkspaceController {
     this.modelEffortSpan.hidden = footer.modelEffort === "";
     this.modelPendingSpan.hidden = !footer.modelPending;
 
+    const isTeamLeadMode = footer.composerMode === "team-lead";
     this.promptTriggerBtn.setAttribute(
       "aria-expanded",
       this.openPopover === "prompt" ? "true" : "false",
     );
     this.promptTriggerBtn.classList.toggle("is-pending", footer.promptPending);
-    if (this.promptTriggerBtn.title !== footer.promptTitle) {
-      this.promptTriggerBtn.title = footer.promptTitle;
+    const nextPromptTitle = isTeamLeadMode
+      ? "Team Lead mode uses the built-in Team Lead system prompt"
+      : footer.promptTitle;
+    if (this.promptTriggerBtn.title !== nextPromptTitle) {
+      this.promptTriggerBtn.title = nextPromptTitle;
     }
-    setTextIfChanged(this.promptLabelSpan, footer.promptLabel);
-    setTextIfChanged(this.promptVariantSpan, footer.promptVariantBadge);
-    this.promptVariantSpan.hidden = footer.promptVariantBadge === "";
-    this.promptPendingSpan.hidden = !footer.promptPending;
+    setTextIfChanged(this.promptLabelSpan, isTeamLeadMode ? "Team Lead" : footer.promptLabel);
+    setTextIfChanged(this.promptVariantSpan, isTeamLeadMode ? "" : footer.promptVariantBadge);
+    this.promptVariantSpan.hidden = isTeamLeadMode || footer.promptVariantBadge === "";
+    this.promptPendingSpan.hidden = isTeamLeadMode || !footer.promptPending;
 
     const yoloOn = Boolean(cur.handle.yolo);
     setTextIfChanged(this.yoloBtn, yoloOn ? "Yolo: ON" : "Yolo");
     this.yoloBtn.setAttribute("aria-pressed", yoloOn ? "true" : "false");
     this.yoloBtn.disabled = isLeased;
     this.modelTriggerBtn.disabled = isLeased;
-    this.promptTriggerBtn.disabled = isLeased;
+    this.promptTriggerBtn.disabled = isLeased || isTeamLeadMode;
     this.attachBtn.disabled = isLeased && !this.hasBtwComposerIntent();
     if (isLeased && this.openPopover) {
+      this.closePopover();
+    } else if (isTeamLeadMode && this.openPopover === "prompt") {
       this.closePopover();
     }
 
@@ -10147,6 +10374,7 @@ export class WorkspaceController {
     const grants = team?.grants ?? [];
     const members = team?.members ?? [];
     const planGateOn = team ? team.requirePlanBeforeEdits : true;
+    const allowCreateOn = team ? team.allowCreateMembers : true;
 
     const grantNodes: HTMLElement[] = [
       el("span", { className: "sag-team-strip-label", text: "Projects" }),
@@ -10235,6 +10463,28 @@ export class WorkspaceController {
         })
         .catch((e) => this.showToast(formatError(e), true));
     });
+    const createMembersBtn = el("button", {
+      className: "sag-team-action-btn",
+      text: allowCreateOn ? "Create members: ON" : "Create members: OFF",
+      attrs: {
+        type: "button",
+        "aria-pressed": allowCreateOn ? "true" : "false",
+        title: "Allow Team Lead to create new Team Member chats itself (when OFF, only user-attached chats may be used)",
+      },
+    });
+    createMembersBtn.addEventListener("click", () => {
+      void rpc
+        .teamConfigure({
+          sessionId: cur.handle.sessionId,
+          allowCreateMembers: !allowCreateOn,
+        })
+        .then((res) => {
+          applyDaemonEvent(cur, { type: "status", status: res.status });
+          this.scheduleRender();
+        })
+        .catch((e) => this.showToast(formatError(e), true));
+    });
+    rightControls.push(createMembersBtn);
     rightControls.push(planGateBtn);
 
     const row1 = el("div", { className: "sag-team-strip-row justify-content-between" }, [
@@ -10292,11 +10542,12 @@ export class WorkspaceController {
           : m.state === "waiting_question"
             ? " · question"
             : "";
+    const descSuffix = m.description ? `\nRole: ${m.description}` : "";
     const pill = el(
       "button",
       {
         className: "sag-team-member-pill",
-        title: `${m.name} (${m.mode}${m.orchestrator ? " · Orchestrator" : m.model ? ` · ${m.model}` : ""}). Click to view chat, right-click to release`,
+        title: `${m.name} (${m.mode}${m.orchestrator ? " · Orchestrator" : m.model ? ` · ${m.model}` : ""}). Click to view chat, right-click for options${descSuffix}`,
         attrs: { type: "button" },
       },
       [
@@ -10317,6 +10568,28 @@ export class WorkspaceController {
             label: "Open Member Chat",
             onSelect: () => {
               void this.navigateToSessionById(m.sessionId, m.root, m.hostId ?? "");
+            },
+          },
+          {
+            label: "Edit Role & Description...",
+            onSelect: () => {
+              this.openTeamMemberMetaModal({
+                heading: `Edit Team Member: ${m.name}`,
+                confirmLabel: "Save",
+                initialRoleName: m.name,
+                initialDescription: m.description ?? "",
+                onConfirm: async (roleName, description) => {
+                  const res = await rpc.teamConfigure({
+                    sessionId: cur.handle.sessionId,
+                    updateMemberId: m.sessionId,
+                    updateMemberName: roleName,
+                    updateMemberDescription: description,
+                  });
+                  applyDaemonEvent(cur, { type: "status", status: res.status });
+                  await this.refreshLists();
+                  this.scheduleRender();
+                },
+              });
             },
           },
           {
@@ -10406,8 +10679,14 @@ export class WorkspaceController {
     const candidates = sortSessionsNewestFirst(
       this.sessionSummaries.filter((s) => {
         if (s.sessionId === cur.handle.sessionId) return false;
-        if (s.archived || s.sideQuestion || s.isTeamLead || s.leasedBySessionId) return false;
+        if (s.archived || (s.temporary && !s.live) || s.sideQuestion || s.isTeamLead || s.leasedBySessionId) {
+          return false;
+        }
         if (attachedIds.has(s.sessionId)) return false;
+        const liveState = this.sessions.get(s.sessionId);
+        if (liveState?.activeTurnId || liveState?.handle.status.mode === "team-lead") {
+          return false;
+        }
         const key = `${s.hostId ?? ""}::${s.root ?? ""}`;
         return grantedKeys.has(key);
       }),
@@ -10422,10 +10701,14 @@ export class WorkspaceController {
       return {
         label: `${chatTitle} (${projLabel})`,
         onSelect: () => {
-          void (async () => {
-            try {
-              // Ensure saved session is live in the daemon before attaching.
+          this.openTeamMemberMetaModal({
+            heading: `Attach Chat: ${chatTitle}`,
+            confirmLabel: "Attach to Team",
+            initialRoleName: chatTitle,
+            initialDescription: "",
+            onConfirm: async (roleName, description) => {
               let attachId = s.sessionId;
+              let resumedFromDisk = false;
               const sRoot = s.root;
               if (!s.live && sRoot) {
                 const resumed = await this.withRemoteBinaryCheck(() =>
@@ -10436,24 +10719,154 @@ export class WorkspaceController {
                   }),
                 );
                 attachId = resumed.sessionId;
+                resumedFromDisk = true;
               }
-              const res = await rpc.teamConfigure({
-                sessionId: cur.handle.sessionId,
-                attachSessionId: attachId,
-                attachRoleName: chatTitle,
-              });
+              let res;
+              try {
+                res = await rpc.teamConfigure({
+                  sessionId: cur.handle.sessionId,
+                  attachSessionId: attachId,
+                  attachRoleName: roleName || chatTitle,
+                  ...(description ? { attachRoleDescription: description } : {}),
+                });
+              } catch (err) {
+                if (resumedFromDisk) {
+                  void rpc.sessionClose(attachId).catch(() => {});
+                }
+                throw err;
+              }
               applyDaemonEvent(cur, { type: "status", status: res.status });
               await this.refreshLists();
               this.scheduleRender();
-              this.showToast(`Attached "${chatTitle}" to Team Lead.`);
-            } catch (err) {
-              this.showToast(`Attach chat failed: ${formatError(err)}`, true);
-            }
-          })();
+              this.showToast(`Attached "${roleName || chatTitle}" to Team Lead.`);
+            },
+          });
         },
       };
     });
     openRowMenu(anchor, items);
+  }
+
+  private openTeamMemberMetaModal(opts: {
+    heading: string;
+    confirmLabel: string;
+    initialRoleName: string;
+    initialDescription: string;
+    onConfirm: (roleName: string, description: string) => Promise<void>;
+  }): void {
+    const dlg = el("dialog", {
+      className: "sag-dialog-prov shadow-lg",
+      attrs: { "aria-label": opts.heading },
+    });
+    const roleInput = el("input", {
+      className: "form-control form-control-sm mb-3",
+      attrs: {
+        type: "text",
+        maxlength: "32",
+        placeholder: "e.g. lead-developer, creative-director, qa",
+      },
+    });
+    roleInput.value = opts.initialRoleName;
+
+    const descInput = el("textarea", {
+      className: "form-control form-control-sm mb-2",
+      attrs: {
+        rows: "2",
+        maxlength: "240",
+        placeholder: "1-2 sentences describing what this specialist owns (included in Team Lead's system prompt)",
+      },
+    });
+    descInput.value = opts.initialDescription;
+
+    const errEl = el("div", { className: "alert alert-danger py-1 px-2 small mb-2" });
+    errEl.hidden = true;
+
+    let saving = false;
+    const closeModal = (): void => {
+      if (dlg.open) dlg.close();
+      dlg.remove();
+    };
+    dlg.addEventListener("cancel", (ev) => {
+      if (saving) ev.preventDefault();
+    });
+    dlg.addEventListener("close", () => {
+      dlg.remove();
+    });
+
+    const headerCloseBtn = btn("Close", "btn btn-sm btn-outline-secondary py-0", () => {
+      if (!saving) closeModal();
+    });
+    const cancelBtnEl = btn("Cancel", "btn btn-sm btn-outline-secondary", () => {
+      if (!saving) closeModal();
+    });
+    const saveBtnEl = btn(opts.confirmLabel, "btn btn-sm btn-primary", () => {
+      void submit();
+    });
+
+    const setControlsDisabled = (disabled: boolean): void => {
+      saveBtnEl.disabled = disabled;
+      cancelBtnEl.disabled = disabled;
+      headerCloseBtn.disabled = disabled;
+      roleInput.disabled = disabled;
+      descInput.disabled = disabled;
+    };
+
+    const submit = async (): Promise<void> => {
+      if (saving) return;
+      const role = roleInput.value.trim();
+      const desc = descInput.value.trim();
+      if (!role) {
+        errEl.textContent = "Role name is required.";
+        errEl.hidden = false;
+        roleInput.focus();
+        return;
+      }
+      saving = true;
+      setControlsDisabled(true);
+      try {
+        await opts.onConfirm(role, desc);
+        saving = false;
+        closeModal();
+      } catch (err) {
+        saving = false;
+        const msg = formatError(err);
+        if (!dlg.isConnected) {
+          this.showToast(msg, true);
+          return;
+        }
+        setControlsDisabled(false);
+        errEl.textContent = msg;
+        errEl.hidden = false;
+      }
+    };
+
+    roleInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" && !isIMEComposing(ev)) {
+        ev.preventDefault();
+        void submit();
+      }
+    });
+
+    dlg.append(
+      el("div", { className: "sag-prov-modal-head" }, [
+        el("h3", { className: "h6 mb-0 fw-semibold", text: opts.heading }),
+        headerCloseBtn,
+      ]),
+      el("div", { className: "sag-prov-modal-body" }, [
+        errEl,
+        el("label", { className: "form-label small fw-medium mb-1", text: "Role Name" }),
+        roleInput,
+        el("label", { className: "form-label small fw-medium mb-1", text: "Role Description (optional, 1-2 sentences)" }),
+        descInput,
+      ]),
+      el("div", { className: "sag-prov-modal-footer justify-content-end gap-2" }, [
+        cancelBtnEl,
+        saveBtnEl,
+      ]),
+    );
+    document.body.appendChild(dlg);
+    dlg.showModal();
+    roleInput.select();
   }
 
   private async confirmAndTakeOverSession(cur: SessionViewState): Promise<void> {
@@ -10647,6 +11060,17 @@ export class WorkspaceController {
       this.closePopover();
       return;
     }
+    if (kind === "prompt") {
+      const effMode = (cur.handle.status.pending?.mode || cur.handle.mode).toLowerCase();
+      if (effMode === "team-lead") {
+        this.showToast("Team Lead mode uses the built-in Team Lead system prompt.");
+        return;
+      }
+      if (this.promptPopoverScopeSessionId !== cur.handle.sessionId) {
+        this.promptPopoverScope = "chat";
+        this.promptPopoverScopeSessionId = cur.handle.sessionId;
+      }
+    }
     this.closePlanExecModelMenu();
     closeBranchPopover();
     this.closePopover();
@@ -10708,8 +11132,58 @@ export class WorkspaceController {
     }
   }
 
-  private effectivePopoverScope(projectAvailable: boolean): "global" | "project" {
-    return projectAvailable ? this.popoverScope : "global";
+  private effectivePromptPopoverScope(projectAvailable: boolean): "chat" | "project" | "global" {
+    if (!projectAvailable && this.promptPopoverScope === "project") {
+      return "chat";
+    }
+    return this.promptPopoverScope;
+  }
+
+  private buildPromptPopoverScopeToggle(
+    projectAvailable: boolean,
+    onChange?: (next: "chat" | "project" | "global") => void,
+  ): HTMLElement {
+    const wrap = el("div", {
+      className: "sag-popover-scope-pills",
+      attrs: { role: "group", "aria-label": "Prompt setting scope" },
+    });
+    const current = this.effectivePromptPopoverScope(projectAvailable);
+    const makeBtn = (scope: "chat" | "project" | "global", label: string): HTMLButtonElement => {
+      const active = current === scope;
+      const title =
+        scope === "chat"
+          ? "Save system prompt for this chat only"
+          : scope === "project"
+            ? `Save system prompt to project settings (${this.projectDirName}/settings.json)`
+            : `Save system prompt to global settings (${this.globalDirDisplay}/settings.json)`;
+      return btn(
+        label,
+        "sag-popover-scope-pill",
+        (ev) => {
+          ev.stopPropagation();
+          if (this.promptPopoverScope === scope) return;
+          this.promptPopoverScope = scope;
+          for (const child of wrap.querySelectorAll<HTMLButtonElement>(".sag-popover-scope-pill")) {
+            child.setAttribute(
+              "aria-pressed",
+              child.dataset["scope"] === scope ? "true" : "false",
+            );
+          }
+          onChange?.(scope);
+        },
+        {
+          "aria-pressed": active ? "true" : "false",
+          "data-scope": scope,
+          title,
+        },
+      );
+    };
+    wrap.appendChild(makeBtn("chat", "Chat"));
+    if (projectAvailable) {
+      wrap.appendChild(makeBtn("project", "Project"));
+    }
+    wrap.appendChild(makeBtn("global", "Global"));
+    return wrap;
   }
 
   private effectiveModelPopoverScope(projectAvailable: boolean): "chat" | "project" | "global" {
@@ -10764,43 +11238,6 @@ export class WorkspaceController {
     }
     buttons.push(makeBtn("global", "Global"));
     wrap.append(...buttons);
-    return wrap;
-  }
-
-  private buildPopoverScopeToggle(onChange?: (next: "global" | "project") => void): HTMLElement {
-    const wrap = el("div", {
-      className: "sag-popover-scope-pills",
-      attrs: { role: "group", "aria-label": "Setting scope" },
-    });
-    const makeBtn = (scope: "global" | "project", label: string): HTMLButtonElement => {
-      const active = this.popoverScope === scope;
-      return btn(
-        label,
-        "sag-popover-scope-pill",
-        (ev) => {
-          ev.stopPropagation();
-          if (this.popoverScope === scope) return;
-          this.popoverScope = scope;
-          this.popoverScopePinnedForWs = this.currentWorkspaceKey() || "__pinned__";
-          for (const child of wrap.querySelectorAll<HTMLButtonElement>(".sag-popover-scope-pill")) {
-            child.setAttribute(
-              "aria-pressed",
-              child.dataset["scope"] === scope ? "true" : "false",
-            );
-          }
-          onChange?.(scope);
-        },
-        {
-          "aria-pressed": active ? "true" : "false",
-          "data-scope": scope,
-          title:
-            scope === "project"
-              ? `Save selection to project settings (${this.projectDirName}/settings.json)`
-              : `Save selection to global settings (${this.globalDirDisplay}/settings.json)`,
-        },
-      );
-    };
-    wrap.append(makeBtn("global", "Global"), makeBtn("project", "Project"));
     return wrap;
   }
 
@@ -11632,25 +12069,53 @@ export class WorkspaceController {
       this.positionPopoverSubmenu(menu, submenuHost, rowEl);
     };
 
+    const ownerBadgeText = data.chatId
+      ? "Chat"
+      : data.projectId
+        ? "Project"
+        : data.globalId
+          ? "Global"
+          : "Default";
+    const hasOverrideForScope = (sc: "chat" | "project" | "global"): boolean =>
+      sc === "chat"
+        ? Boolean(data.chatId)
+        : sc === "project"
+          ? Boolean(data.projectId)
+          : Boolean(data.globalId);
+
     const resetLabelSpan = el("span", {
       className: "sag-trigger-sub",
-      text: promptResetLabelForScope(this.effectivePopoverScope(data.projectAvailable)),
+      text: promptResetLabelForScope(this.effectivePromptPopoverScope(data.projectAvailable)),
     });
+    const resetRow = el(
+      "button",
+      {
+        className: "sag-popover-row",
+        attrs: { type: "button", role: "menuitem" },
+      },
+      [resetLabelSpan],
+    );
+    const syncResetRow = (): void => {
+      const sc = this.effectivePromptPopoverScope(data.projectAvailable);
+      resetLabelSpan.textContent = promptResetLabelForScope(sc);
+      const hasOverride = hasOverrideForScope(sc);
+      resetRow.disabled = !hasOverride;
+      resetRow.title = hasOverride
+        ? `Clear the ${sc} system prompt override`
+        : `No system prompt override is set in ${sc} scope`;
+    };
+    syncResetRow();
 
-    if (data.projectAvailable) {
-      const headerRow = el("div", { className: "sag-popover-header" }, [
-        el("span", { className: "sag-popover-heading p-0", text: "Scope" }),
-        this.buildPopoverScopeToggle(() => {
-          resetLabelSpan.textContent = promptResetLabelForScope(
-            this.effectivePopoverScope(data.projectAvailable),
-          );
-        }),
-      ]);
-      headerRow.addEventListener("mouseenter", () => {
-        hideSubmenu();
-      });
-      menu.appendChild(headerRow);
-    }
+    const headerRow = el("div", { className: "sag-popover-header" }, [
+      el("span", { className: "sag-popover-heading p-0", text: "Scope" }),
+      this.buildPromptPopoverScopeToggle(data.projectAvailable, () => {
+        syncResetRow();
+      }),
+    ]);
+    headerRow.addEventListener("mouseenter", () => {
+      hideSubmenu();
+    });
+    menu.appendChild(headerRow);
 
     for (const g of groups) {
       const isNormal = currentId.toLowerCase() === g.normalId.toLowerCase();
@@ -11668,6 +12133,7 @@ export class WorkspaceController {
 
       const metaParts: HTMLElement[] = [];
       if (isActive) {
+        metaParts.push(el("span", { className: "sag-trigger-sub", text: ownerBadgeText }));
         metaParts.push(el("span", { className: "sag-popover-check", text: "✓" }));
       }
       metaParts.push(el("span", { text: "›", attrs: { "aria-hidden": "true" } }));
@@ -11724,7 +12190,12 @@ export class WorkspaceController {
           [
             el("span", { className: "sag-popover-row-label", text: cname }),
             ...(isActive
-              ? [el("span", { className: "sag-popover-check", text: "✓" })]
+              ? [
+                  el("span", { className: "sag-popover-row-meta" }, [
+                    el("span", { className: "sag-trigger-sub", text: ownerBadgeText }),
+                    el("span", { className: "sag-popover-check", text: "✓" }),
+                  ]),
+                ]
               : []),
           ],
         );
@@ -11754,14 +12225,6 @@ export class WorkspaceController {
     menu.appendChild(scrollEl);
     menu.appendChild(el("div", { className: "sag-popover-divider" }));
 
-    const resetRow = el(
-      "button",
-      {
-        className: "sag-popover-row",
-        attrs: { type: "button", role: "menuitem" },
-      },
-      [resetLabelSpan],
-    );
     resetRow.addEventListener("mouseenter", () => {
       hideSubmenu();
     });
@@ -11895,7 +12358,7 @@ export class WorkspaceController {
     data: PromptsListResult,
     presetId: string,
   ): Promise<void> {
-    const scope = this.effectivePopoverScope(data.projectAvailable);
+    const scope = this.effectivePromptPopoverScope(data.projectAvailable);
     this.closePopover();
     if (!this.sessions.has(sessionId)) return;
     this.popoverScopePinnedForWs = this.currentWorkspaceKey() || "__pinned__";
@@ -12830,7 +13293,7 @@ export class WorkspaceController {
     };
     this.inFlightPreTurnPrompt.set(sid, inFlightEntry);
 
-    const promptPromise = rpc.prompt(sid, blocks);
+    const promptPromise = rpc.prompt(sid, blocks, this.selfClientId);
     const raceResult = await Promise.race([
       promptPromise.then(
         (turnId) => ({ kind: "ok" as const, turnId }),
@@ -13465,6 +13928,12 @@ export class WorkspaceController {
   }
 
   private planReadOnlyLabelForPath(cur: SessionViewState, path: string): string | null {
+    if (cur.handle.status.leasedBy) {
+      return `Managed by Team Lead (${cur.handle.status.leasedBy.leadTitle || "Team Lead"})`;
+    }
+    if (cur.handle.status.projectLockedBy) {
+      return `Project write-locked by Team Lead (${cur.handle.status.projectLockedBy.leadTitle || "Team Lead"})`;
+    }
     // A proceed or feedback marker with no plan card left in the transcript
     // (e.g. /proceed after a resume dropped the card) still closes review.
     let orphanStatus: PlanCardStatus | null = null;
@@ -13973,6 +14442,7 @@ export class WorkspaceController {
     const actionChildren: HTMLElement[] = [];
     if (status === "pending") {
       const busy = this.isSessionPlanBusy(cur);
+      const lockedForPlan = Boolean(cur.handle.status.leasedBy || cur.handle.status.projectLockedBy);
       const execModel = this.resolvePlanExecForSession(cur);
       const shortcutHint = this.isMac ? "⌘↵" : "Ctrl+↵";
       const proceedBtn = el(
@@ -13981,8 +14451,9 @@ export class WorkspaceController {
           className: "btn btn-primary btn-sm sag-plan-proceed-btn",
           attrs: {
             type: "button",
-            title:
-              drafts.length > 0
+            title: lockedForPlan
+              ? "Managed or write-locked by Team Lead"
+              : drafts.length > 0
                 ? `Switch to agent mode (${execModel.label}) and implement with your review comments`
                 : `Switch to agent mode (${execModel.label}) and implement this plan`,
           },
@@ -13992,8 +14463,9 @@ export class WorkspaceController {
           el("span", { className: "sag-plan-kbd", text: shortcutHint }),
         ],
       ) as HTMLButtonElement;
-      proceedBtn.disabled = busy;
+      proceedBtn.disabled = busy || lockedForPlan;
       proceedBtn.addEventListener("click", () => {
+        if (lockedForPlan) return;
         void this.respondToPlan(cur.handle.sessionId, item.plan.path, "proceed");
       });
 
@@ -14027,7 +14499,7 @@ export class WorkspaceController {
         },
         modelBtnChildren,
       ) as HTMLButtonElement;
-      modelBtn.disabled = busy;
+      modelBtn.disabled = busy || lockedForPlan;
       modelBtn.addEventListener("click", (ev) => {
         ev.stopPropagation();
         this.openPlanExecModelMenu(cur.handle.sessionId, modelBtn);
@@ -14402,7 +14874,7 @@ export class WorkspaceController {
         ref: rec.sessionId,
       });
       const snap = await rpc.sessionSnapshotOpts(resumed.sessionId, 200, false);
-      const view = applySnapshotToSession(undefined, snap);
+      const view = applySnapshotToSession(undefined, snap, this.selfClientId);
       const attachRes = await rpc.sessionAttach(resumed.sessionId, snap.latestSeq);
       view.handle = attachRes.session;
       if (attachRes.pending) {
@@ -14459,7 +14931,7 @@ export class WorkspaceController {
         forked.session.sessionId,
         forked.session.latestSeq,
       );
-      const view = createSessionState(attachRes.session);
+      const view = createSessionState(attachRes.session, this.selfClientId);
       if (attachRes.pending) {
         view.pendingInteractions = [...attachRes.pending];
       }
@@ -14527,7 +14999,7 @@ export class WorkspaceController {
           forked.session.sessionId,
           forked.session.latestSeq,
         );
-        const view = createSessionState(attachRes.session);
+        const view = createSessionState(attachRes.session, this.selfClientId);
         if (attachRes.pending) {
           view.pendingInteractions = [...attachRes.pending];
         }
@@ -14589,7 +15061,7 @@ export class WorkspaceController {
     rec.tab?.refresh();
 
     try {
-      const turnId = await rpc.prompt(rec.sessionId, blocks);
+      const turnId = await rpc.prompt(rec.sessionId, blocks, this.selfClientId);
       if (rec.sendAbortSeq !== sendSeq) {
         if (turnId) {
           void rpc.cancel(rec.sessionId, turnId).catch(() => undefined);
@@ -14665,7 +15137,7 @@ export class WorkspaceController {
     if (!rec.sessionId) return;
     try {
       const snap = await rpc.sessionSnapshotOpts(rec.sessionId, 200, false);
-      const updated = applySnapshotToSession(rec.sessionView ?? undefined, snap);
+      const updated = applySnapshotToSession(rec.sessionView ?? undefined, snap, this.selfClientId);
       rec.sessionView = updated;
       rec.running = Boolean(updated.activeTurnId);
       await rpc.sessionAttach(rec.sessionId, snap.latestSeq);

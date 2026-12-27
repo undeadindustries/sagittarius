@@ -971,3 +971,437 @@ func TestTeamLeadBugReviewRegressions(t *testing.T) {
 		t.Fatal("expected !bang prompt on ModeAsk sibling in locked project to be rejected")
 	}
 }
+
+func TestPerChatSystemPromptsLockedTeamLeadPersonaAllowCreateAndRoster(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("DAEMON_TEST_KEY", "test-key")
+	repo := t.TempDir()
+
+	var capturedSystemMu sync.Mutex
+	var lastLeadSystem string
+
+	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		var req openAIToolCallReq
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		var sysPrompt string
+		for _, m := range req.Messages {
+			if m.Role == "system" {
+				if s, ok := m.Content.(string); ok {
+					sysPrompt = s
+					break
+				}
+			}
+		}
+		latestUser := latestUserPromptText(req)
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+
+		if strings.Contains(sysPrompt, "You title a coding-assistant") {
+			writeSSETextDone(w, flusher, "Team Lead Test")
+			return
+		}
+
+		if strings.Contains(latestUser, "[TRY_BLOCKED_CREATE]") {
+			capturedSystemMu.Lock()
+			lastLeadSystem = sysPrompt
+			capturedSystemMu.Unlock()
+
+			toolMsgs := 0
+			var lastToolOut string
+			for _, m := range req.Messages {
+				if m.Role == "tool" {
+					toolMsgs++
+					if s, ok := m.Content.(string); ok {
+						lastToolOut = s
+					}
+				}
+			}
+			if toolMsgs == 0 {
+				args, _ := json.Marshal(map[string]any{
+					"name": "extra-coder",
+					"mode": "ask",
+				})
+				writeSSEToolCall(w, flusher, "blk-1", "team_create_member", string(args))
+				return
+			}
+			writeSSETextDone(w, flusher, "create result: "+lastToolOut)
+			return
+		}
+		writeSSETextDone(w, flusher, "ok")
+	}))
+	defer llm.Close()
+
+	seedDaemonSettingsWithURL(t, home, llm.URL+"/v1")
+	srv, err := daemon.NewServer(daemon.ServerOptions{SkipLoginShellEnv: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	defer func() { _ = srv.Close() }()
+
+	cli := newTestDaemonClient(t, ctx, srv)
+	if _, err := cli.ProjectOpen(ctx, repo); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Per-chat system prompt isolation between two chats in the same project!
+	chatA, err := cli.SessionNew(ctx, protocol.SessionNewParams{Root: repo, Mode: "ask"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	chatB, err := cli.SessionNew(ctx, protocol.SessionNewParams{Root: repo, Mode: "ask"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Default scope ("") applies to Chat only.
+	selRes, err := cli.PromptsSelect(ctx, protocol.PromptsSelectParams{
+		SessionID: chatA.SessionID,
+		PresetID:  "creative-assistant",
+	})
+	if err != nil {
+		t.Fatalf("PromptsSelect(chatA): %v", err)
+	}
+	if selRes.Status.SystemPromptID != "creative-assistant" {
+		t.Fatalf("chatA SystemPromptID = %q, want creative-assistant", selRes.Status.SystemPromptID)
+	}
+	// Run one turn on chatA so it has a persisted transcript on disk for close+resume testing.
+	if _, err := cli.Prompt(ctx, chatA.SessionID, []protocol.ContentBlock{{Type: protocol.ContentText, Text: "hello"}}); err != nil {
+		t.Fatal(err)
+	}
+	_ = waitForTurnIdle(t, ctx, cli, chatA.SessionID)
+	listA, err := cli.PromptsList(ctx, chatA.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listB, err := cli.PromptsList(ctx, chatB.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if listA.ChatID != "creative-assistant" {
+		t.Fatalf("listA.ChatID = %q, want creative-assistant", listA.ChatID)
+	}
+	if listB.ChatID != "" || listB.CurrentID != "" {
+		t.Fatalf("expected chatB to have no prompt override, got ChatID=%q CurrentID=%q", listB.ChatID, listB.CurrentID)
+	}
+	chatBSnap, err := cli.SessionSnapshot(ctx, chatB.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if chatBSnap.Session.Status.SystemPromptID != "programmer" {
+		t.Fatalf("chatB SystemPromptID = %q, want programmer", chatBSnap.Session.Status.SystemPromptID)
+	}
+
+	// 2. Team Lead uses locked "team-lead" prompt and rejects ScopeChat prompt overrides.
+	lead, err := cli.SessionNew(ctx, protocol.SessionNewParams{Root: repo, Mode: "team-lead"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lead.Status.SystemPromptID != "team-lead" || !strings.Contains(lead.Status.Detail, "Team Lead") {
+		t.Fatalf("expected Team Lead session to lock onto team-lead persona, got id=%q detail=%q", lead.Status.SystemPromptID, lead.Status.Detail)
+	}
+	if _, err := cli.PromptsSelect(ctx, protocol.PromptsSelectParams{
+		SessionID: lead.SessionID,
+		PresetID:  "sysadmin",
+	}); err == nil {
+		t.Fatal("expected PromptsSelect on Team Lead chat to be rejected")
+	}
+
+	// 3. Disable allowCreateMembers, attach chatA via human TeamConfigure with role + description,
+	//    and verify (a) human attach succeeds, (b) roster + description appear in Lead's system prompt,
+	//    and (c) model team_create_member is blocked!
+	disallow := false
+	cfgRes, err := cli.TeamConfigure(ctx, protocol.TeamConfigureParams{
+		SessionID:             lead.SessionID,
+		AllowCreateMembers:    &disallow,
+		AttachSessionID:       chatA.SessionID,
+		AttachRoleName:        "Creative Director",
+		AttachRoleDescription: "Owns game feel, tone, and visual direction; follow docs/personas/creative.md.",
+	})
+	if err != nil {
+		t.Fatalf("TeamConfigure(attach + allowCreateMembers=false): %v", err)
+	}
+	if cfgRes.Status.Team == nil || cfgRes.Status.Team.AllowCreateMembers {
+		t.Fatalf("expected AllowCreateMembers=false, got %+v", cfgRes.Status.Team)
+	}
+	if len(cfgRes.Status.Team.Members) != 1 || cfgRes.Status.Team.Members[0].Name != "creative-director" || !strings.Contains(cfgRes.Status.Team.Members[0].Description, "docs/personas/creative.md") {
+		t.Fatalf("unexpected attached member summary: %+v", cfgRes.Status.Team.Members)
+	}
+
+	if _, err := cli.Prompt(ctx, lead.SessionID, []protocol.ContentBlock{{
+		Type: protocol.ContentText,
+		Text: "[TRY_BLOCKED_CREATE]",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	leadAfter := waitForTurnIdle(t, ctx, cli, lead.SessionID)
+	if len(leadAfter.Session.Status.Team.Members) != 1 {
+		t.Fatalf("expected model team_create_member to be blocked when allowCreateMembers=false, got %d members", len(leadAfter.Session.Status.Team.Members))
+	}
+
+	capturedSystemMu.Lock()
+	gotSys := lastLeadSystem
+	capturedSystemMu.Unlock()
+	if !strings.Contains(gotSys, "senior project and engineering manager") {
+		t.Fatalf("expected Team Lead system prompt to use built-in team-lead persona, got:\n%s", gotSys)
+	}
+	if !strings.Contains(gotSys, "## Active Team Roster") || !strings.Contains(gotSys, "creative-director") || !strings.Contains(gotSys, "docs/personas/creative.md") {
+		t.Fatalf("expected Active Team Roster with member description in Team Lead system prompt, got:\n%s", gotSys)
+	}
+	if strings.Contains(gotSys, "Create or adopt specialist Team Member chats") {
+		t.Fatalf("expected live allowCreateMembers=false to suppress contradictory creation bullet in mode suffix, got:\n%s", gotSys)
+	}
+
+	// Verify prompts/list reports CurrentID="team-lead" while in ModeTeamLead.
+	leadPrompts, err := cli.PromptsList(ctx, lead.SessionID)
+	if err != nil {
+		t.Fatalf("PromptsList(lead): %v", err)
+	}
+	if leadPrompts.CurrentID != "team-lead" {
+		t.Fatalf("PromptsList(lead).CurrentID = %q, want %q", leadPrompts.CurrentID, "team-lead")
+	}
+
+	// 4. Verify editing member role/description via TeamConfigure updates both status and savedMemberMeta across close + re-attach!
+	updatedDesc := "Leads narrative, level pacing, and UI critique."
+	editRes, err := cli.TeamConfigure(ctx, protocol.TeamConfigureParams{
+		SessionID:               lead.SessionID,
+		UpdateMemberID:          chatA.SessionID,
+		UpdateMemberName:        "Studio Creative Lead",
+		UpdateMemberDescription: &updatedDesc,
+	})
+	if err != nil {
+		t.Fatalf("TeamConfigure(UpdateMemberMeta): %v", err)
+	}
+	if editRes.Status.Team.Members[0].Name != "studio-creative-lead" || editRes.Status.Team.Members[0].Description != updatedDesc {
+		t.Fatalf("unexpected updated member summary: %+v", editRes.Status.Team.Members[0])
+	}
+
+	// 5. Closing a leased member removes it from the Lead's live roster; resuming Lead preserves savedMemberMeta in JSONL!
+	if err := cli.SessionClose(ctx, chatA.SessionID); err != nil {
+		t.Fatalf("SessionClose(chatA): %v", err)
+	}
+	if _, err := cli.Prompt(ctx, lead.SessionID, []protocol.ContentBlock{{
+		Type: protocol.ContentText,
+		Text: "[TRY_BLOCKED_CREATE]",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	_ = waitForTurnIdle(t, ctx, cli, lead.SessionID)
+	capturedSystemMu.Lock()
+	afterCloseSys := lastLeadSystem
+	capturedSystemMu.Unlock()
+	if strings.Contains(afterCloseSys, "studio-creative-lead") {
+		t.Fatalf("expected closed member to be removed from Active Team Roster, got:\n%s", afterCloseSys)
+	}
+
+	// Close & resume Lead and chatA, then re-attach chatA without passing name/desc: savedMemberMeta must survive!
+	if err := cli.SessionClose(ctx, lead.SessionID); err != nil {
+		t.Fatalf("SessionClose(lead): %v", err)
+	}
+	resumedLead, err := cli.SessionResume(ctx, protocol.SessionResumeParams{Ref: lead.SessionID, Root: repo})
+	if err != nil {
+		t.Fatalf("SessionResume(lead): %v", err)
+	}
+	// Verify freshly resumed Lead has ## Active Team Roster immediately on its first turn.
+	if _, err := cli.Prompt(ctx, resumedLead.SessionID, []protocol.ContentBlock{{
+		Type: protocol.ContentText,
+		Text: "[TRY_BLOCKED_CREATE]",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	_ = waitForTurnIdle(t, ctx, cli, resumedLead.SessionID)
+	capturedSystemMu.Lock()
+	afterResumeSys := lastLeadSystem
+	capturedSystemMu.Unlock()
+	if !strings.Contains(afterResumeSys, "## Active Team Roster") || !strings.Contains(afterResumeSys, "DISABLED") {
+		t.Fatalf("expected freshly resumed ModeTeamLead to include Active Team Roster + DISABLED on first turn, got:\n%s", afterResumeSys)
+	}
+	resumedA, err := cli.SessionResume(ctx, protocol.SessionResumeParams{Ref: chatA.SessionID, Root: repo})
+	if err != nil {
+		t.Fatalf("SessionResume(chatA): %v", err)
+	}
+	if resumedA.Status.SystemPromptID != "creative-assistant" {
+		t.Fatalf("expected resumed chatA to retain per-chat SystemPromptID=creative-assistant, got %q", resumedA.Status.SystemPromptID)
+	}
+	reattachRes, err := cli.TeamConfigure(ctx, protocol.TeamConfigureParams{
+		SessionID:       resumedLead.SessionID,
+		AttachSessionID: resumedA.SessionID,
+	})
+	if err != nil {
+		t.Fatalf("TeamConfigure(re-attach): %v", err)
+	}
+	if len(reattachRes.Status.Team.Members) != 1 || reattachRes.Status.Team.Members[0].Name != "studio-creative-lead" || reattachRes.Status.Team.Members[0].Description != updatedDesc {
+		t.Fatalf("expected savedMemberMeta to survive resume + re-attach, got %+v", reattachRes.Status.Team.Members)
+	}
+}
+
+func TestTeamLeadScenarioMatrixRegressions(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("SAGITTARIUS_HOME", home)
+	t.Setenv("DAEMON_TEST_KEY", "test-key")
+	repoA := t.TempDir()
+	repoB := t.TempDir()
+
+	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		writeSSETextDone(w, flusher, "ok")
+	}))
+	defer llm.Close()
+
+	seedDaemonSettingsWithURL(t, home, llm.URL+"/v1")
+	srv, err := daemon.NewServer(daemon.ServerOptions{SkipLoginShellEnv: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	defer func() { _ = srv.Close() }()
+
+	cli := newTestDaemonClient(t, ctx, srv)
+	if _, err := cli.ProjectOpen(ctx, repoA); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cli.ProjectOpen(ctx, repoB); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Custom prompt fan-out + spectator Settings/Cancel gates on leased member.
+	member, err := cli.SessionNew(ctx, protocol.SessionNewParams{Root: repoA, Mode: "ask"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cli.PromptsSave(ctx, protocol.PromptsSaveParams{
+		SessionID: member.SessionID,
+		Name:      "specialist",
+		Body:      "You are the original specialist.",
+		Create:    true,
+	}); err != nil {
+		t.Fatalf("PromptsSave(create): %v", err)
+	}
+	if _, err := cli.PromptsSelect(ctx, protocol.PromptsSelectParams{
+		SessionID: member.SessionID,
+		PresetID:  "specialist",
+		Scope:     "chat",
+	}); err != nil {
+		t.Fatalf("PromptsSelect(specialist): %v", err)
+	}
+
+	leadA, err := cli.SessionNew(ctx, protocol.SessionNewParams{Root: repoA, Mode: "team-lead"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cli.TeamConfigure(ctx, protocol.TeamConfigureParams{
+		SessionID:       leadA.SessionID,
+		AttachSessionID: member.SessionID,
+		AttachRoleName:  "coder",
+	}); err != nil {
+		t.Fatalf("TeamConfigure(attach): %v", err)
+	}
+
+	// Leased member must reject human Cancel, MemoryMutate(setReadOnly), ProvidersSwitch, and PromptsDelete.
+	if err := cli.Cancel(ctx, member.SessionID, ""); err == nil {
+		t.Fatal("expected Cancel on leased member to be rejected")
+	}
+	if _, err := cli.MemoryMutate(ctx, protocol.MemoryMutateParams{
+		SessionID: member.SessionID,
+		Action:    "setReadOnly",
+		ReadOnly:  true,
+	}); err == nil {
+		t.Fatal("expected MemoryMutate(setReadOnly) on leased member to be rejected")
+	}
+	if _, err := cli.ProvidersSwitch(ctx, protocol.ProvidersSwitchParams{
+		SessionID:  member.SessionID,
+		ProviderID: "local",
+	}); err == nil {
+		t.Fatal("expected ProvidersSwitch on leased member to be rejected")
+	}
+	if _, err := cli.PromptsDelete(ctx, member.SessionID, "specialist"); err == nil {
+		t.Fatal("expected PromptsDelete on leased member to be rejected")
+	}
+
+	// Sibling chat in locked repoA must not be allowed to enter ModeTeamLead.
+	if _, err := cli.SessionNew(ctx, protocol.SessionNewParams{Root: repoA, Mode: "team-lead"}); err == nil {
+		t.Fatal("expected SessionNew(mode=team-lead) in locked repoA to be rejected")
+	}
+
+	// Renaming & deleting custom prompt from Lead A must fan out to leased member's ScopeChat!
+	if _, err := cli.PromptsSave(ctx, protocol.PromptsSaveParams{
+		SessionID:  leadA.SessionID,
+		RenameFrom: "specialist",
+		Name:       "senior-specialist",
+		Body:       "You are the renamed senior specialist.",
+	}); err != nil {
+		t.Fatalf("PromptsSave(rename): %v", err)
+	}
+	memPromptsAfterRename, err := cli.PromptsList(ctx, member.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if memPromptsAfterRename.ChatID != "senior-specialist" {
+		t.Fatalf("expected leased member ChatID to fan out rename to senior-specialist, got %q", memPromptsAfterRename.ChatID)
+	}
+	if _, err := cli.PromptsDelete(ctx, leadA.SessionID, "senior-specialist"); err != nil {
+		t.Fatalf("PromptsDelete(from leadA): %v", err)
+	}
+	memPromptsAfterDel, err := cli.PromptsList(ctx, member.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if memPromptsAfterDel.ChatID != "" {
+		t.Fatalf("expected leased member ChatID to clear after custom prompt delete, got %q", memPromptsAfterDel.ChatID)
+	}
+
+	// 2. Switching Lead A out of team-lead mode -> agent mode:
+	// (a) another Team Lead can adopt Lead A, and (b) closing + resuming Lead A stays in agent mode!
+	if _, err := cli.OpsInvoke(ctx, protocol.OpsInvokeParams{
+		SessionID: leadA.SessionID,
+		Path:      []string{"agent"},
+	}); err != nil {
+		t.Fatalf("OpsInvoke(leadA -> agent): %v", err)
+	}
+	if _, err := cli.Prompt(ctx, leadA.SessionID, []protocol.ContentBlock{{Type: protocol.ContentText, Text: "normal agent turn"}}); err != nil {
+		t.Fatal(err)
+	}
+	_ = waitForTurnIdle(t, ctx, cli, leadA.SessionID)
+
+	// Close & resume Lead A: must stay in "agent" mode, NOT revert to "team-lead"!
+	if err := cli.SessionClose(ctx, leadA.SessionID); err != nil {
+		t.Fatal(err)
+	}
+	resumedFormerLead, err := cli.SessionResume(ctx, protocol.SessionResumeParams{Ref: leadA.SessionID, Root: repoA})
+	if err != nil {
+		t.Fatalf("SessionResume(former leadA): %v", err)
+	}
+	if resumedFormerLead.Status.Mode != "agent" {
+		t.Fatalf("expected deactivated Team Lead to resume in agent mode, got %q", resumedFormerLead.Status.Mode)
+	}
+
+	// And a new Team Lead B in repoB (with repoA granted) can adopt resumedFormerLead!
+	leadB, err := cli.SessionNew(ctx, protocol.SessionNewParams{Root: repoB, Mode: "team-lead"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	adoptFormerRes, err := cli.TeamConfigure(ctx, protocol.TeamConfigureParams{
+		SessionID:       leadB.SessionID,
+		GrantRoot:       repoA,
+		AttachSessionID: resumedFormerLead.SessionID,
+		AttachRoleName:  "former-lead-worker",
+	})
+	if err != nil {
+		t.Fatalf("expected adopting deactivated former Team Lead to succeed, got: %v", err)
+	}
+	if len(adoptFormerRes.Status.Team.Members) != 1 || adoptFormerRes.Status.Team.Members[0].Name != "former-lead-worker" {
+		t.Fatalf("unexpected adopted former lead summary: %+v", adoptFormerRes.Status.Team.Members)
+	}
+}

@@ -84,6 +84,9 @@ func (s *Server) handleSessionArchive(ctx context.Context, raw json.RawMessage) 
 
 		if in.Archived {
 			s.team.OnSessionClosing(ms.id)
+			if s.gchat != nil {
+				s.gchat.OnSessionClosed(ms.id)
+			}
 			if closeErr := ms.Close("archived"); closeErr != nil {
 				slog.Warn("daemon: close archived session failed", "session", sid, "err", closeErr)
 			}

@@ -387,6 +387,12 @@
     "defaultValue": "true"
   },
   {
+    "key": "sagittarius.team.allowCreateMembers",
+    "label": "Allow Team Lead to create members",
+    "kind": "bool",
+    "defaultValue": "true"
+  },
+  {
     "key": "sagittarius.team.maxMemberTurns",
     "label": "Max delegated member turns",
     "kind": "int",

@@ -295,7 +295,7 @@ func (h *appHooks) rebuildRunner(ctx context.Context, syncModeProvider bool) (st
 
 	next := ui.StatusBar{
 		Left:      workspaceLeft(h.app.runner),
-		Right:     statusRightLabel(label, resolvedModel, effectiveSettings),
+		Right:     statusRightLabelForRunner(h.app.runner, label, resolvedModel, effectiveSettings),
 		Detail:    systemPromptStatusDetail(h.app.runner, effectiveSettings),
 		Mode:      h.app.runner.InteractionMode().String(),
 		RunAsUser: h.app.runAsUser(),
@@ -548,8 +548,8 @@ func (a *App) setInteractionModeInternal(ctx context.Context, mode modes.Mode) (
 	prevMode := a.runner.InteractionMode()
 	if prevMode == modes.ModeTeamLead && mode != modes.ModeTeamLead {
 		if tc := a.runner.TeamController(); tc != nil {
-			if err := tc.ReleaseMember(ctx, TeamReleaseMemberReq{MemberID: "all"}); err != nil {
-				return "", fmt.Errorf("release team members before leaving team-lead mode: %w", err)
+			if err := tc.DeactivateLead(ctx); err != nil {
+				return "", fmt.Errorf("deactivate team-lead mode: %w", err)
 			}
 		}
 	}
@@ -621,7 +621,7 @@ func (a *App) setInteractionModeInternal(ctx context.Context, mode modes.Mode) (
 	effSettings := h.app.effectiveSettings()
 	detail := systemPromptStatusDetail(h.app.runner, effSettings)
 	h.app.statusMu.Lock()
-	h.app.status.Right = statusRightLabel(h.app.providerDisplay, model, effSettings)
+	h.app.status.Right = statusRightLabelForRunner(h.app.runner, h.app.providerDisplay, model, effSettings)
 	h.app.status.Detail = detail
 	h.app.status.Mode = mode.String()
 	h.app.statusMu.Unlock()
@@ -971,7 +971,8 @@ func (a *App) OrchestratorStatus() (active, configured bool, compactSummary, ful
 		return false, false, "", ""
 	}
 	sag := merged.Sagittarius
-	return config.OrchestratorActive(sag),
+	pinned := a.runner != nil && a.runner.ModelPinned()
+	return !pinned && config.OrchestratorActive(sag),
 		config.HasRoutingOverrides(sag),
 		config.OrchestratorSummary(sag),
 		config.OrchestratorFullSummary(sag)
@@ -1081,6 +1082,22 @@ func (a *App) SetSubagentEnabled(ctx context.Context, class config.SubagentClass
 		}
 	}
 	return nil
+}
+
+// SelectModelByLead updates a leased Team Member's per-chat provider/model on
+// behalf of the daemon TeamCoordinator, pausing Orchestrator only when caller
+// specifies pauseOrchestrator=true.
+func (a *App) SelectModelByLead(ctx context.Context, providerID, model string, pauseOrchestrator bool) error {
+	if a == nil || a.runner == nil {
+		return fmt.Errorf("runner not available")
+	}
+	if strings.TrimSpace(model) == "" && strings.TrimSpace(providerID) != "" {
+		if _, err := provider.ResolveEndpointForProvider(a.effectiveSettings(), config.NormalizeProviderID(providerID)); err != nil {
+			return err
+		}
+	}
+	_, _, err := a.selectLiveModel(ctx, providerID, model, config.ScopeChat, pauseOrchestrator)
+	return err
 }
 
 // selectCurrentModel validates a pick and routes through selectLiveModel.

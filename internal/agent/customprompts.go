@@ -197,7 +197,84 @@ func (a *App) retargetCustomPromptSelection(from, to string) (bool, error) {
 		}
 		changed = true
 	}
+	if chat := a.ChatSettingsSnapshot(); chat != nil && chat.Sagittarius != nil && chat.Sagittarius.SystemPrompt != nil &&
+		strings.TrimSpace(chat.Sagittarius.SystemPrompt.Custom) == from {
+		if err := a.persistChat(func(cs *config.Settings) error {
+			if cs.Sagittarius == nil || cs.Sagittarius.SystemPrompt == nil {
+				return nil
+			}
+			if strings.TrimSpace(cs.Sagittarius.SystemPrompt.Custom) != from {
+				return nil
+			}
+			next := *cs.Sagittarius.SystemPrompt
+			next.Custom = to
+			if next.IsEmpty() && len(next.Extra) == 0 {
+				cs.Sagittarius.SystemPrompt = nil
+			} else {
+				cs.Sagittarius.SystemPrompt = &next
+			}
+			return nil
+		}); err != nil {
+			return changed, err
+		}
+		changed = true
+	}
 	return changed, nil
+}
+
+// SyncExternalCustomPromptChange updates this session's ScopeChat selection and
+// reloads its system prompt when another session edits (from == to), renames
+// (from -> to), or deletes (to == "") a custom prompt.
+func (a *App) SyncExternalCustomPromptChange(ctx context.Context, from, to string) (bool, error) {
+	if a == nil || strings.TrimSpace(from) == "" {
+		return false, nil
+	}
+	from = strings.TrimSpace(from)
+	to = strings.TrimSpace(to)
+	if a.docs != nil {
+		_, _ = a.docs.Refresh()
+	}
+	if from == to {
+		if a.runner != nil && a.selectedCustomPrompt() == from {
+			if err := a.runner.ReloadSystemInstruction(); err != nil {
+				return false, err
+			}
+			a.refreshStatusDetail()
+			return true, nil
+		}
+		return false, nil
+	}
+	chatChanged := false
+	if chat := a.ChatSettingsSnapshot(); chat != nil && chat.Sagittarius != nil && chat.Sagittarius.SystemPrompt != nil &&
+		strings.TrimSpace(chat.Sagittarius.SystemPrompt.Custom) == from {
+		if err := a.persistChat(func(cs *config.Settings) error {
+			if cs.Sagittarius == nil || cs.Sagittarius.SystemPrompt == nil {
+				return nil
+			}
+			if strings.TrimSpace(cs.Sagittarius.SystemPrompt.Custom) != from {
+				return nil
+			}
+			next := *cs.Sagittarius.SystemPrompt
+			next.Custom = to
+			if next.IsEmpty() && len(next.Extra) == 0 {
+				cs.Sagittarius.SystemPrompt = nil
+			} else {
+				cs.Sagittarius.SystemPrompt = &next
+			}
+			return nil
+		}); err != nil {
+			return false, err
+		}
+		chatChanged = true
+	}
+	activeWasFrom := a.runner != nil && a.runner.ActiveCustomPrompt() == from
+	if chatChanged || activeWasFrom || (to != "" && a.selectedCustomPrompt() == to) {
+		if err := a.reloadAfterSelectionChange(ctx); err != nil {
+			return chatChanged, err
+		}
+		return true, nil
+	}
+	return false, nil
 }
 
 // reloadAfterSelectionChange pushes a settings change that affects the system

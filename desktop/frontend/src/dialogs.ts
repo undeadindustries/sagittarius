@@ -373,19 +373,27 @@ export class DialogController {
       target.tab,
       Boolean(sid),
       (tab, content, shell) => {
+        const activeLeasedBy = ws.getActiveSession()?.handle.status.leasedBy;
+        const leasedByTitle = activeLeasedBy
+          ? activeLeasedBy.leadTitle || activeLeasedBy.memberName || "Team Lead"
+          : "";
         switch (tab) {
-          case "general":
+          case "general": {
+            const initialQuery = ws.consumePendingSettingsSearch();
             return renderGeneralSettingsTab(content, sid, {
               root: settingsWs.root,
               hostId: settingsWs.hostId,
               credentialBackend: ws.getCredentialBackend(),
+              ...(initialQuery ? { initialQuery } : {}),
               onRegisterUnsavedGuard: (fn) => shell.registerUnsavedGuard(fn),
               onNotify,
             });
+          }
           case "providers":
             return renderProvidersBody(content, sid, ws);
           case "models":
             return renderModelsSettingsTab(content, sid, {
+              ...(leasedByTitle ? { leasedByTitle } : {}),
               onOpenTab: (t) => {
                 void shell.selectTab(t);
               },
@@ -406,6 +414,7 @@ export class DialogController {
               {
                 root: ws.getActiveRoot(),
                 hostId: ws.getActiveHostId(),
+                ...(leasedByTitle ? { leasedByTitle } : {}),
                 onOpenTab: (t) => {
                   void shell.selectTab(t);
                 },
@@ -423,7 +432,10 @@ export class DialogController {
               (next) => {
                 promptsSubTab = next;
               },
-              { onNotify },
+              {
+                onNotify,
+                ...(leasedByTitle ? { leasedByTitle } : {}),
+              },
             );
           case "mcp":
             return renderMCPAndToolsTab(
@@ -564,6 +576,14 @@ export class DialogController {
         label: "Background Processes...",
         desc: "Inspect logs or kill background shell processes",
         run: () => this.open("bgproc"),
+      },
+      {
+        label: "Toggle Google Chat Bridge",
+        desc: "Connect or disconnect the active chat with your Google Chat 1:1 DM (/google-chat)",
+        run: () => {
+          this.close();
+          void ws.toggleGoogleChatBridge();
+        },
       },
       {
         label: "Toggle Terminal",

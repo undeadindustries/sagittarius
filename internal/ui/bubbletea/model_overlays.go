@@ -638,6 +638,7 @@ func (m *model) activateConfirm(ev ui.StreamEvent) {
 	}
 	m.confirmCard = c
 	m.confirmReply = ev.ConfirmReply
+	m.confirmInteractionID = ev.InteractionID
 	m.confirmChoice = 0
 	m.confirmOneShot = ev.OneShotOnly
 	m.syncViewportContent()
@@ -681,6 +682,7 @@ func (m *model) sendConfirm(d ui.ConfirmDecision) {
 	}
 	m.confirmReply <- d
 	m.confirmReply = nil
+	m.confirmInteractionID = ""
 	m.confirmChoice = 0
 	m.confirmOneShot = false
 	m.status.Left = ""
@@ -850,6 +852,7 @@ func (m *model) sendAskAnswer(a ui.AskAnswer) {
 	}
 	m.askReply <- a
 	m.askReply = nil
+	m.askInteractionID = ""
 	m.askChoice = 0
 	m.askOtherMode = false
 	m.status.Left = ""
@@ -866,31 +869,93 @@ func (m *model) sendAskAnswer(a ui.AskAnswer) {
 // timeout). Without it the composer keeps intercepting keys for a prompt whose
 // answer would be rejected, and the card stays stuck on its inline menu.
 func (m *model) dismissResolvedPrompt(ev ui.StreamEvent) {
+	if ev.InteractionID != "" {
+		// 1. Check queued pending confirmations first so an out-of-order
+		// resolution (e.g. Member B resolved in Desktop while Member A is on
+		// screen) removes Member B from the queue without disturbing Member A.
+		for i, q := range m.pendingConfirms {
+			if q.InteractionID == ev.InteractionID {
+				m.pendingConfirms = append(m.pendingConfirms[:i], m.pendingConfirms[i+1:]...)
+				if !q.MirroredConfirm && q.ToolCallID != "" {
+					if qc := m.cardByID[q.ToolCallID]; qc != nil && qc.phase == toolConfirming {
+						qc.phase = toolRunning
+						qc.body = ""
+						qc.diff = ""
+					}
+				}
+				if ev.Text != "" {
+					m.addBlock(roleInfo, ev.Text)
+				}
+				m.syncViewportContent()
+				return
+			}
+		}
+		// 2. Check active ask_user prompt.
+		if m.askReply != nil && m.askInteractionID == ev.InteractionID {
+			m.askReply = nil
+			m.askInteractionID = ""
+			m.askChoice = 0
+			m.askOtherMode = false
+			if m.activeCard != nil && m.activeCard.phase == toolAsking {
+				m.activeCard.phase = toolRunning
+				m.activeCard.body = ""
+			}
+			if ev.Text != "" {
+				m.addBlock(roleInfo, ev.Text)
+			}
+			if m.confirmReply != nil {
+				m.status.Left = "confirm tool"
+			} else {
+				m.status.Left = ""
+				m.setWorkingLabel(m.busyLabel())
+			}
+			m.syncViewportContent()
+			return
+		}
+		// 3. If it does not match the active confirmation (when ID-tagged),
+		// record the informational note without clobbering unrelated live prompts.
+		if m.confirmReply == nil || (m.confirmInteractionID != "" && m.confirmInteractionID != ev.InteractionID) {
+			if ev.Text != "" {
+				m.addBlock(roleInfo, ev.Text)
+				m.syncViewportContent()
+			}
+			return
+		}
+	}
+
 	if m.confirmReply == nil && m.askReply == nil {
 		return
 	}
-	m.confirmReply = nil
-	m.confirmChoice = 0
-	m.confirmOneShot = false
-	m.askReply = nil
-	m.askChoice = 0
-	m.askOtherMode = false
-	m.status.Left = ""
-	c := m.confirmCard
-	if c == nil {
-		c = m.activeCard
-	}
-	m.confirmCard = nil
-	if c != nil {
-		switch {
-		case c.phase == toolConfirming && c.toolName == wireContinueAgent:
-			m.settleContinueCard(ev.ResolvedDecision)
-		case c.phase == toolConfirming && c.mirroredConfirm:
-			m.settleMirroredConfirmCard(c, ev.ResolvedDecision)
-		case c.phase == toolConfirming || c.phase == toolAsking:
-			c.phase = toolRunning
-			c.body = ""
-			c.diff = ""
+	if m.confirmReply != nil {
+		m.confirmReply = nil
+		m.confirmInteractionID = ""
+		m.confirmChoice = 0
+		m.confirmOneShot = false
+		c := m.confirmCard
+		if c == nil {
+			c = m.activeCard
+		}
+		m.confirmCard = nil
+		if c != nil {
+			switch {
+			case c.phase == toolConfirming && c.toolName == wireContinueAgent:
+				m.settleContinueCard(ev.ResolvedDecision)
+			case c.phase == toolConfirming && c.mirroredConfirm:
+				m.settleMirroredConfirmCard(c, ev.ResolvedDecision)
+			case c.phase == toolConfirming:
+				c.phase = toolRunning
+				c.body = ""
+				c.diff = ""
+			}
+		}
+	} else {
+		m.askReply = nil
+		m.askInteractionID = ""
+		m.askChoice = 0
+		m.askOtherMode = false
+		if m.activeCard != nil && m.activeCard.phase == toolAsking {
+			m.activeCard.phase = toolRunning
+			m.activeCard.body = ""
 		}
 	}
 	if ev.Text != "" {
@@ -900,7 +965,12 @@ func (m *model) dismissResolvedPrompt(ev ui.StreamEvent) {
 		m.popNextConfirm()
 		return
 	}
-	m.setWorkingLabel(m.busyLabel())
+	if m.askReply != nil {
+		m.status.Left = "answer question"
+	} else {
+		m.status.Left = ""
+		m.setWorkingLabel(m.busyLabel())
+	}
 	m.syncViewportContent()
 }
 
@@ -914,6 +984,7 @@ func (m *model) clearAskState() {
 		return
 	}
 	m.askReply = nil
+	m.askInteractionID = ""
 	m.askChoice = 0
 	m.askOtherMode = false
 	if m.status.Left == "answer question" {

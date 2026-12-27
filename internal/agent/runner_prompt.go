@@ -141,6 +141,9 @@ func (r *Runner) SystemPrompt() string {
 // system instruction, or "" when a built-in prompt is in use (including the
 // fallback after a failed load).
 func (r *Runner) ActiveCustomPrompt() string {
+	if r.InteractionMode() == modes.ModeTeamLead {
+		return ""
+	}
 	r.modelMu.RLock()
 	defer r.modelMu.RUnlock()
 	if r.systemPromptOverride != "" || r.customPromptBody == "" {
@@ -154,6 +157,9 @@ func (r *Runner) ActiveCustomPrompt() string {
 func (r *Runner) EffectivePersonaPreset() string {
 	if r == nil {
 		return ""
+	}
+	if r.InteractionMode() == modes.ModeTeamLead {
+		return config.PersonalityTeamLead
 	}
 	return config.EffectiveSystemPromptID(r.settingsSnapshot(), r.activeProviderID(), r.Model())
 }
@@ -191,11 +197,18 @@ func (r *Runner) rebuildBasePrompt() {
 	providerID := r.activeProviderID()
 
 	toolNames := r.toolDeclarationNames()
-	customBody := r.customPromptBodyFor(config.ResolveCustomPrompt(settings, providerID, model))
+	isTeamLead := r.InteractionMode() == modes.ModeTeamLead
+	var customBody string
+	personality := prompt.Personality(config.ResolvePersonality(settings, providerID, model))
+	if isTeamLead {
+		personality = prompt.PersonalityTeamLead
+	} else {
+		customBody = r.customPromptBodyFor(config.ResolveCustomPrompt(settings, providerID, model))
+	}
 	base := prompt.Build(prompt.Options{
 		CustomBody:    customBody,
 		ToolsDisabled: toolsDisabled,
-		Personality:   prompt.Personality(config.ResolvePersonality(settings, providerID, model)),
+		Personality:   personality,
 		Variant:       prompt.Variant(config.ResolveVariant(settings, providerID, model)),
 		Identity: prompt.Identity{
 			Model:        model,
@@ -244,7 +257,23 @@ func (r *Runner) applyModeSystemSuffix() {
 		return
 	}
 
-	suffix := modes.SystemPromptSuffixWithTools(r.InteractionMode(), r.sagittariusSettings(), toolsEnabled)
+	var suffix string
+	if r.InteractionMode() == modes.ModeTeamLead {
+		if tc := r.TeamController(); tc != nil {
+			if roster, allowCreate, ok := tc.TeamRosterPrompt(); ok {
+				suffix = modes.TeamLeadSystemPromptSuffix(r.sagittariusSettings(), toolsEnabled, allowCreate)
+				if roster != "" {
+					suffix = appendDirective(suffix, roster)
+				}
+			} else {
+				suffix = modes.SystemPromptSuffixWithTools(modes.ModeTeamLead, r.sagittariusSettings(), toolsEnabled)
+			}
+		} else {
+			suffix = modes.SystemPromptSuffixWithTools(modes.ModeTeamLead, r.sagittariusSettings(), toolsEnabled)
+		}
+	} else {
+		suffix = modes.SystemPromptSuffixWithTools(r.InteractionMode(), r.sagittariusSettings(), toolsEnabled)
+	}
 	// Only inject the interrogation directive while actively grilling. Paused
 	// sessions must not steer the model to keep asking questions, and
 	// summarizing/complete sessions are past the interview phase.

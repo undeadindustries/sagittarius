@@ -80,6 +80,8 @@ func PersonalityDefaultTemperature(personality string) *float64 {
 		return new(0.55)
 	case PersonalityCreativeAssistant:
 		return new(0.85)
+	case PersonalityTeamLead:
+		return new(0.35)
 	case PersonalityProgrammer:
 		return new(0.35)
 	default:

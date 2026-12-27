@@ -12,6 +12,7 @@ import (
 	"github.com/undeadindustries/sagittarius/internal/customprompt"
 	"github.com/undeadindustries/sagittarius/internal/goal"
 	"github.com/undeadindustries/sagittarius/internal/grill"
+	"github.com/undeadindustries/sagittarius/internal/modes"
 	"github.com/undeadindustries/sagittarius/internal/planflow"
 	"github.com/undeadindustries/sagittarius/internal/tools"
 )
@@ -415,6 +416,9 @@ func (h *appHooks) ApplySystemPromptPreset(ctx context.Context, presetID string,
 	if h.app == nil || h.app.runner == nil {
 		return "", fmt.Errorf("runner not available")
 	}
+	if scope == config.ScopeChat && h.app.runner.InteractionMode() == modes.ModeTeamLead {
+		return "", fmt.Errorf("team-lead mode uses the built-in Team Lead system prompt and cannot be changed while in team-lead mode")
+	}
 	presetID = strings.TrimSpace(presetID)
 	clearing := presetID == ""
 
@@ -460,6 +464,11 @@ func (h *appHooks) ApplySystemPromptPreset(ctx context.Context, presetID string,
 	projectDirDisplay := h.app.docs.ProjectDirName()
 	var where string
 	switch {
+	case targetScope == config.ScopeChat:
+		where = "saved for this chat"
+		if clearing {
+			where = "cleared for this chat"
+		}
 	case targetScope == config.ScopeGlobal:
 		where = fmt.Sprintf("saved to %s/settings.json", globalDirDisplay)
 		if clearing {
@@ -527,7 +536,17 @@ func (h *appHooks) ApplySystemPromptPreset(ctx context.Context, presetID string,
 // controls the active prompt after a /system-prompt write, so the user is not
 // surprised when the footer or next turn keeps a different persona.
 func (a *App) systemPromptShadowWarning(writtenScope config.SettingScope) string {
+	if a != nil && a.runner != nil && a.runner.InteractionMode() == modes.ModeTeamLead {
+		return "Note: Team Lead mode always uses the built-in Team Lead system prompt while active."
+	}
+	if writtenScope == config.ScopeChat {
+		return ""
+	}
 	var notes []string
+	if chat := a.ChatSettingsSnapshot(); chat != nil && chat.Sagittarius != nil && !chat.Sagittarius.SystemPrompt.IsEmpty() {
+		notes = append(notes, "Note: this chat has a per-chat system prompt override that takes precedence. Clear it with /system-prompt clear --chat (or Clear Override on This Chat scope).")
+		return strings.Join(notes, "\n")
+	}
 	if eff := a.effectiveSettings(); eff != nil && a.runner != nil {
 		providerID := eff.ActiveProvider()
 		model := a.runner.Model()
@@ -556,6 +575,21 @@ func (a *App) systemPromptShadowWarning(writtenScope config.SettingScope) string
 		}
 	}
 	return strings.Join(notes, "\n")
+}
+
+// ApplySystemPromptPresetByLead sets or clears a per-chat system prompt on a
+// leased Team Member on behalf of the daemon TeamCoordinator.
+func (a *App) ApplySystemPromptPresetByLead(ctx context.Context, presetID string) error {
+	if a == nil {
+		return fmt.Errorf("app not available")
+	}
+	switch strings.ToLower(strings.TrimSpace(presetID)) {
+	case "clear", "reset", "default":
+		presetID = ""
+	}
+	h := &appHooks{app: a}
+	_, err := h.ApplySystemPromptPreset(ctx, presetID, config.ScopeChat)
+	return err
 }
 
 // ListCustomPrompts returns stored custom prompt names for /system-prompt
@@ -612,6 +646,16 @@ func (h *appHooks) ResolvePlanCard(planPath string) (planflow.Card, error) {
 // footer detail string ("System Prompt: <label>") for (providerID, model)
 // against s without requiring a live Runner rebuild.
 func ResolveSystemPromptPreview(s *config.Settings, providerID, model string) (presetID, detail string) {
+	return ResolveSystemPromptPreviewForMode(s, modes.ModeAgent, providerID, model)
+}
+
+// ResolveSystemPromptPreviewForMode is ResolveSystemPromptPreview aware of the
+// interaction mode so ModeTeamLead always resolves to the locked Team Lead
+// persona during mid-turn pending simulations.
+func ResolveSystemPromptPreviewForMode(s *config.Settings, mode modes.Mode, providerID, model string) (presetID, detail string) {
+	if mode == modes.ModeTeamLead {
+		return config.PersonalityTeamLead, "System Prompt: Team Lead"
+	}
 	if s == nil {
 		return config.PersonalityProgrammer, "System Prompt: Programmer"
 	}

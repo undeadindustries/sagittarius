@@ -265,6 +265,7 @@ func (m *model) handleStreamGen(gen uint64, ev ui.StreamEvent) (tea.Model, tea.C
 			c.askRecommended = ev.AskRecommended
 		}
 		m.askReply = ev.AskReply
+		m.askInteractionID = ev.InteractionID
 		m.askChoice = ev.AskRecommended
 		m.askOtherMode = false
 		m.syncViewportContent()

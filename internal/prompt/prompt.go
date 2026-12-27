@@ -28,6 +28,7 @@ const (
 	PersonalitySysadmin          Personality = config.PersonalitySysadmin
 	PersonalityPersonalAssistant Personality = config.PersonalityPersonalAssistant
 	PersonalityCreativeAssistant Personality = config.PersonalityCreativeAssistant
+	PersonalityTeamLead          Personality = config.PersonalityTeamLead
 	// PersonalityAssistant is the legacy generic id, canonicalized to
 	// personal-assistant during resolution.
 	PersonalityAssistant Personality = config.PersonalityAssistant
@@ -162,7 +163,7 @@ func renderEnvironment(opts Options) string {
 	}
 	header += "."
 	if inRepo {
-		if opts.ToolsDisabled {
+		if opts.ToolsDisabled || normalizePersonality(opts.Personality) == PersonalityTeamLead {
 			header += " Git status may be out of date."
 		} else {
 			header += " Git status may be out of date; run `git status` for the current state."
@@ -232,7 +233,8 @@ func Build(opts Options) string {
 	} else {
 		base = buildForPersonality(opts)
 	}
-	return joinSections([]string{base, renderEnvironment(opts), renderCommandPresentationRules(opts.ToolsDisabled)})
+	omitShellPreference := opts.ToolsDisabled || normalizePersonality(opts.Personality) == PersonalityTeamLead
+	return joinSections([]string{base, renderEnvironment(opts), renderCommandPresentationRules(omitShellPreference)})
 }
 
 // renderIdentity builds the self-identification block. roleNoun completes the

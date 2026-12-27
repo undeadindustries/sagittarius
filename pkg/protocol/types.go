@@ -203,6 +203,7 @@ type SessionSummary struct {
 	IsTeamLead          bool   `json:"isTeamLead,omitempty"`
 	LeasedBySessionID   string `json:"leasedBySessionId,omitempty"`
 	TeamMemberName      string `json:"teamMemberName,omitempty"`
+	GoogleChatBridged   bool   `json:"googleChatBridged,omitempty"`
 }
 
 // CheckpointSummary describes a saved /chat checkpoint in session/list.
@@ -390,6 +391,37 @@ type StatusSnapshot struct {
 	// ProjectLockedBy identifies an active Team Lead holding the project mutex
 	// on this workspace when viewing an unleased sibling session.
 	ProjectLockedBy *ProjectLockInfo `json:"projectLockedBy,omitempty"`
+	// GoogleChatBridged is true when this session currently owns the daemon's
+	// 1:1 Google Chat DM bridge.
+	GoogleChatBridged bool `json:"googleChatBridged,omitempty"`
+	// GoogleChatConfigured is true when global Google Chat bridge settings
+	// (spaceId, projectId, subscriptionId, authorizedUsers) are present.
+	GoogleChatConfigured bool `json:"googleChatConfigured,omitempty"`
+	// GoogleChatState reports live bridge connectivity ("off", "connecting",
+	// "connected", "reconnecting", "error") for this session.
+	GoogleChatState string `json:"googleChatState,omitempty"`
+	// GoogleChatError holds the latest non-empty bridge error when degraded.
+	GoogleChatError string `json:"googleChatError,omitempty"`
+}
+
+// GoogleChatSetParams enables or disables the daemon's 1:1 Google Chat DM
+// bridge on SessionID. Enabling on a new session automatically hands over
+// the DM from any previously bridged session.
+type GoogleChatSetParams struct {
+	SessionID string `json:"sessionId"`
+	Enabled   bool   `json:"enabled"`
+}
+
+// GoogleChatStatusResult reports daemon-wide Google Chat bridge health and
+// which session (if any) currently owns the 1:1 DM.
+type GoogleChatStatusResult struct {
+	Configured       bool     `json:"configured"`
+	MissingFields    []string `json:"missingFields,omitempty"`
+	State            string   `json:"state"`
+	SpaceID          string   `json:"spaceId,omitempty"`
+	BridgedSessionID string   `json:"bridgedSessionId,omitempty"`
+	BridgedTitle     string   `json:"bridgedTitle,omitempty"`
+	LastError        string   `json:"lastError,omitempty"`
 }
 
 // TeamWorkspaceGrant describes one workspace root granted to a Team Lead.
@@ -404,6 +436,7 @@ type TeamWorkspaceGrant struct {
 type TeamMemberSummary struct {
 	SessionID        string `json:"sessionId"`
 	Name             string `json:"name"`
+	Description      string `json:"description,omitempty"`
 	Title            string `json:"title,omitempty"`
 	HostID           string `json:"hostId,omitempty"`
 	Root             string `json:"root"`
@@ -411,6 +444,7 @@ type TeamMemberSummary struct {
 	Provider         string `json:"provider,omitempty"`
 	Model            string `json:"model,omitempty"`
 	Orchestrator     bool   `json:"orchestrator,omitempty"`
+	SystemPrompt     string `json:"systemPrompt,omitempty"`
 	State            string `json:"state"`
 	PlanApproved     bool   `json:"planApproved,omitempty"`
 	ApprovedPlanPath string `json:"approvedPlanPath,omitempty"`
@@ -431,6 +465,7 @@ type TeamPendingConfirm struct {
 type TeamLeadStatus struct {
 	TeamID                 string               `json:"teamId"`
 	RequirePlanBeforeEdits bool                 `json:"requirePlanBeforeEdits"`
+	AllowCreateMembers     bool                 `json:"allowCreateMembers"`
 	MemberTurnsUsed        int                  `json:"memberTurnsUsed"`
 	MaxMemberTurns         int                  `json:"maxMemberTurns"`
 	Grants                 []TeamWorkspaceGrant `json:"grants,omitempty"`
@@ -458,15 +493,20 @@ type ProjectLockInfo struct {
 // TeamConfigureParams mutates a Team Lead session's project grants, attached
 // existing sessions, released members, or plan-before-edits guardrail.
 type TeamConfigureParams struct {
-	SessionID              string `json:"sessionId"`
-	GrantHostID            string `json:"grantHostId,omitempty"`
-	GrantRoot              string `json:"grantRoot,omitempty"`
-	RevokeHostID           string `json:"revokeHostId,omitempty"`
-	RevokeRoot             string `json:"revokeRoot,omitempty"`
-	AttachSessionID        string `json:"attachSessionId,omitempty"`
-	AttachRoleName         string `json:"attachRoleName,omitempty"`
-	ReleaseMember          string `json:"releaseMember,omitempty"`
-	RequirePlanBeforeEdits *bool  `json:"requirePlanBeforeEdits,omitempty"`
+	SessionID               string  `json:"sessionId"`
+	GrantHostID             string  `json:"grantHostId,omitempty"`
+	GrantRoot               string  `json:"grantRoot,omitempty"`
+	RevokeHostID            string  `json:"revokeHostId,omitempty"`
+	RevokeRoot              string  `json:"revokeRoot,omitempty"`
+	AttachSessionID         string  `json:"attachSessionId,omitempty"`
+	AttachRoleName          string  `json:"attachRoleName,omitempty"`
+	AttachRoleDescription   string  `json:"attachRoleDescription,omitempty"`
+	UpdateMemberID          string  `json:"updateMemberId,omitempty"`
+	UpdateMemberName        string  `json:"updateMemberName,omitempty"`
+	UpdateMemberDescription *string `json:"updateMemberDescription,omitempty"`
+	ReleaseMember           string  `json:"releaseMember,omitempty"`
+	RequirePlanBeforeEdits  *bool   `json:"requirePlanBeforeEdits,omitempty"`
+	AllowCreateMembers      *bool   `json:"allowCreateMembers,omitempty"`
 }
 
 // TeamConfigureResult returns the updated Team Lead status snapshot.
@@ -530,6 +570,7 @@ type SessionHandle struct {
 	IsTeamLead          bool   `json:"isTeamLead,omitempty"`
 	LeasedBySessionID   string `json:"leasedBySessionId,omitempty"`
 	TeamMemberName      string `json:"teamMemberName,omitempty"`
+	GoogleChatBridged   bool   `json:"googleChatBridged,omitempty"`
 }
 
 // SessionAttachParams subscribes the connection to a live session's event
@@ -703,6 +744,11 @@ type ContentBlock struct {
 type PromptParams struct {
 	SessionID string         `json:"sessionId"`
 	Content   []ContentBlock `json:"content"`
+	// ClientID optionally identifies the submitting client so peer-echoed
+	// scrollback events are not double-rendered by the originator.
+	ClientID string `json:"clientId,omitempty"`
+	// Origin optionally labels the submitting surface (e.g. "google_chat").
+	Origin string `json:"origin,omitempty"`
 }
 
 // PromptResult returns immediately once the turn is accepted.
@@ -944,6 +990,8 @@ type Event struct {
 	Diff           string              `json:"diff,omitempty"`
 	ScrollbackRole string              `json:"scrollbackRole,omitempty"`
 	Origin         string              `json:"origin,omitempty"`
+	ClientID       string              `json:"clientId,omitempty"`
+	ImageCount     int                 `json:"imageCount,omitempty"`
 	Dialog         string              `json:"dialog,omitempty"`
 	Status         *StatusSnapshot     `json:"status,omitempty"`
 	Interaction    *InteractionPayload `json:"interaction,omitempty"`

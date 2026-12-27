@@ -225,6 +225,26 @@ func (c *Client) TeamTakeOver(ctx context.Context, params protocol.TeamTakeOverP
 	return &out, nil
 }
 
+// GoogleChatStatus returns the daemon's Google Chat bridge status and active
+// bridged session.
+func (c *Client) GoogleChatStatus(ctx context.Context) (*protocol.GoogleChatStatusResult, error) {
+	var out protocol.GoogleChatStatusResult
+	if err := c.conn.Call(ctx, protocol.MethodGoogleChatStatus, struct{}{}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// GoogleChatSet enables or disables the daemon's 1:1 Google Chat DM bridge on
+// params.SessionID.
+func (c *Client) GoogleChatSet(ctx context.Context, params protocol.GoogleChatSetParams) (*protocol.GoogleChatStatusResult, error) {
+	var out protocol.GoogleChatStatusResult
+	if err := c.conn.Call(ctx, protocol.MethodGoogleChatSet, params, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // ModesSet sets, clears, or resets a mode or subagent routing override.
 func (c *Client) ModesSet(ctx context.Context, p protocol.ModesSetParams) (*protocol.OKResult, error) {
 	var out protocol.OKResult

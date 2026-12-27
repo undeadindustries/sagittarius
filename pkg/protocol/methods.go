@@ -98,6 +98,9 @@ const (
 	MethodTeamConfigure = "team/configure"
 	MethodTeamTakeOver  = "team/takeOver"
 
+	MethodGoogleChatStatus = "googlechat/status"
+	MethodGoogleChatSet    = "googlechat/set"
+
 	MethodMCPList          = "mcp/list"
 	MethodMCPSave          = "mcp/save"
 	MethodMCPRemove        = "mcp/remove"

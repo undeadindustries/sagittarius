@@ -122,9 +122,10 @@ type EventRecord struct {
 
 // Message origin values stored on MessageRecord.Origin.
 const (
-	OriginUser     = "user"
-	OriginHarness  = "harness"
-	OriginTeamLead = "team_lead"
+	OriginUser       = "user"
+	OriginHarness    = "harness"
+	OriginTeamLead   = "team_lead"
+	OriginGoogleChat = "google_chat"
 )
 
 // MessageRecord is one line of JSONL (a single turn).
@@ -229,12 +230,32 @@ type TeamGrantSnapshot struct {
 	Root   string `json:"root"`
 }
 
+// TeamMemberSnapshot persists one leased Team Member's role name and brief
+// description in session JSONL.
+type TeamMemberSnapshot struct {
+	SessionID   string `json:"sessionId"`
+	Name        string `json:"name,omitempty"`
+	Description string `json:"description,omitempty"`
+}
+
 // TeamSnapshot persists Team Lead coordination metadata in session JSONL via $set.
 type TeamSnapshot struct {
-	TeamID                 string              `json:"teamId"`
-	RequirePlanBeforeEdits bool                `json:"requirePlanBeforeEdits"`
-	Grants                 []TeamGrantSnapshot `json:"grants,omitempty"`
-	MemberSessionIDs       []string            `json:"memberSessionIds,omitempty"`
+	TeamID                 string               `json:"teamId"`
+	Active                 *bool                `json:"active,omitempty"`
+	RequirePlanBeforeEdits bool                 `json:"requirePlanBeforeEdits"`
+	AllowCreateMembers     *bool                `json:"allowCreateMembers,omitempty"`
+	Grants                 []TeamGrantSnapshot  `json:"grants,omitempty"`
+	MemberSessionIDs       []string             `json:"memberSessionIds,omitempty"`
+	Members                []TeamMemberSnapshot `json:"members,omitempty"`
+}
+
+// IsActive reports whether snap represents an active Team Lead session (nil
+// Active defaults to true for backward compatibility with earlier records).
+func (ts *TeamSnapshot) IsActive() bool {
+	if ts == nil || ts.TeamID == "" {
+		return false
+	}
+	return ts.Active == nil || *ts.Active
 }
 
 // SetRecord carries a $set metadata update appended mid-session.
@@ -366,6 +387,8 @@ type SessionInfo struct {
 	BranchedFromPreview string
 	// BranchedDuringTurn is true when the fork happened during an active parent turn.
 	BranchedDuringTurn bool
+	// IsTeamLead is true when persisted TeamState marks the session as an active Team Lead.
+	IsTeamLead bool
 	// Index is the 1-based position in the sorted list.
 	Index int
 }

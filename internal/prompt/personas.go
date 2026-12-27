@@ -70,6 +70,8 @@ func buildForPersonality(opts Options) string {
 		return personaPrompt(personalAssistantProfile, opts)
 	case PersonalityCreativeAssistant:
 		return personaPrompt(creativeAssistantProfile, opts)
+	case PersonalityTeamLead:
+		return buildTeamLeadPrompt(opts)
 	case PersonalityProgrammer:
 		return buildProgrammerPrompt(opts)
 	default:

@@ -34,6 +34,7 @@ export interface GeneralSettingsTabCallbacks {
   root?: string;
   hostId?: string;
   credentialBackend?: string;
+  initialQuery?: string;
   onRegisterUnsavedGuard?: (fn: () => boolean) => void;
   onNotify?: (msg: string, isError?: boolean) => void;
 }
@@ -371,7 +372,7 @@ export async function renderGeneralSettingsTab(
   let projectDirName = DEFAULT_PROJECT_DIR;
   let version = 0;
   let rows: SettingValueRow[] = [];
-  let query = "";
+  let query = (callbacks?.initialQuery ?? "").trim();
   let onlyModified = false;
   let loadSeq = 0;
   let switchingScope = false;
@@ -455,6 +456,9 @@ export async function renderGeneralSettingsTab(
       placeholder: "Filter settings by name, key, or description...",
     },
   });
+  if (query) {
+    searchInput.value = query;
+  }
 
   const allFilterBtn = btn(
     "All",

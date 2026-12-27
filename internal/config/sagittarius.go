@@ -16,6 +16,7 @@ const (
 	PersonalitySysadmin          = "sysadmin"
 	PersonalityPersonalAssistant = "personal-assistant"
 	PersonalityCreativeAssistant = "creative-assistant"
+	PersonalityTeamLead          = "team-lead"
 	// PersonalityAssistant is the legacy generic id. It is accepted on read and
 	// canonicalized to personal-assistant (see CanonicalPersonality).
 	PersonalityAssistant = "assistant"
@@ -26,6 +27,7 @@ var knownPersonalities = map[string]struct{}{
 	PersonalitySysadmin:          {},
 	PersonalityPersonalAssistant: {},
 	PersonalityCreativeAssistant: {},
+	PersonalityTeamLead:          {},
 	PersonalityAssistant:         {},
 }
 
@@ -49,6 +51,8 @@ func CanonicalPersonality(id string) (string, bool) {
 		return PersonalityPersonalAssistant, true
 	case PersonalityCreativeAssistant:
 		return PersonalityCreativeAssistant, true
+	case PersonalityTeamLead:
+		return PersonalityTeamLead, true
 	case PersonalityAssistant:
 		return PersonalityPersonalAssistant, true
 	default:
@@ -303,6 +307,7 @@ type SagittariusGoalConfig struct {
 // Default Team Lead configuration values.
 const (
 	DefaultTeamRequirePlanBeforeEdits = true
+	DefaultTeamAllowCreateMembers     = true
 	DefaultTeamMaxMemberTurns         = 60
 	MaxTeamMaxMemberTurns             = 500
 )
@@ -312,6 +317,9 @@ type SagittariusTeamConfig struct {
 	// RequirePlanBeforeEdits enforces a plan review step before a leased Team
 	// Member can switch into agent or debug mode (default true).
 	RequirePlanBeforeEdits *bool `json:"requirePlanBeforeEdits,omitzero"`
+	// AllowCreateMembers controls whether Team Lead may call team_create_member
+	// (default true). When false, Team Lead coordinates only user-attached chats.
+	AllowCreateMembers *bool `json:"allowCreateMembers,omitzero"`
 	// MaxMemberTurns caps total delegated member turns per Team Lead session
 	// before pausing for human check-in (default 60; 0 = unlimited).
 	MaxMemberTurns *int                       `json:"maxMemberTurns,omitzero"`
@@ -325,6 +333,15 @@ func ResolveTeamRequirePlanBeforeEdits(s *SagittariusSettings) bool {
 		return DefaultTeamRequirePlanBeforeEdits
 	}
 	return *s.Team.RequirePlanBeforeEdits
+}
+
+// ResolveTeamAllowCreateMembers returns whether Team Lead is permitted to
+// create or adopt Team Member sessions itself (default true).
+func ResolveTeamAllowCreateMembers(s *SagittariusSettings) bool {
+	if s == nil || s.Team == nil || s.Team.AllowCreateMembers == nil {
+		return DefaultTeamAllowCreateMembers
+	}
+	return *s.Team.AllowCreateMembers
 }
 
 // ResolveTeamMaxMemberTurns returns the delegated member-turn cap (default 60;

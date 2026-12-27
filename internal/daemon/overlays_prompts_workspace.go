@@ -8,6 +8,7 @@ import (
 
 	"github.com/undeadindustries/sagittarius/internal/config"
 	"github.com/undeadindustries/sagittarius/internal/customprompt"
+	"github.com/undeadindustries/sagittarius/internal/modes"
 	"github.com/undeadindustries/sagittarius/pkg/protocol"
 	"github.com/undeadindustries/sagittarius/pkg/protocol/jsonrpc"
 )
@@ -42,7 +43,10 @@ func (s *Server) handlePromptsList(_ context.Context, raw json.RawMessage) (any,
 			Variant:     p.Variant,
 		})
 	}
-	var globalID, projectID string
+	var chatID, globalID, projectID string
+	if cs := ms.app.ChatSettingsSnapshot(); cs != nil {
+		chatID = config.ProjectSystemPromptPresetID(cs)
+	}
 	if ms.eng != nil && ms.eng.Docs != nil {
 		if g := ms.eng.Docs.GlobalSnapshot(); g != nil {
 			globalID = config.ProjectSystemPromptPresetID(g)
@@ -51,8 +55,33 @@ func (s *Server) handlePromptsList(_ context.Context, raw json.RawMessage) (any,
 			projectID = config.ProjectSystemPromptPresetID(p)
 		}
 	}
+	currentID := deps.CurrentPresetID()
+	effectiveMode := modes.ModeAgent
+	if ms.eng != nil && ms.eng.Runner != nil {
+		effectiveMode = ms.eng.Runner.InteractionMode()
+	}
+	if ms.hasPending() {
+		sim := ms.simulateNextTurn()
+		effectiveMode = sim.mode
+		if sim.simChat != nil {
+			chatID = config.ProjectSystemPromptPresetID(sim.simChat)
+		} else {
+			chatID = ""
+		}
+		if sim.simGlobal != nil {
+			globalID = config.ProjectSystemPromptPresetID(sim.simGlobal)
+		}
+		if sim.simProject != nil {
+			projectID = config.ProjectSystemPromptPresetID(sim.simProject)
+		}
+		currentID = config.ProjectSystemPromptPresetID(sim.effective)
+	}
+	if effectiveMode == modes.ModeTeamLead {
+		currentID = config.PersonalityTeamLead
+	}
 	return protocol.PromptsListResult{
-		CurrentID:        deps.CurrentPresetID(),
+		CurrentID:        currentID,
+		ChatID:           chatID,
 		GlobalID:         globalID,
 		ProjectID:        projectID,
 		ProjectAvailable: deps.ProjectAvailable(),
@@ -90,7 +119,7 @@ func (s *Server) handlePromptsSelect(ctx context.Context, raw json.RawMessage) (
 		return nil, err
 	}
 	deps := ms.app.SystemPromptDialogDeps()
-	scope, err := resolveEffectiveScope(in.Scope, deps.ProjectAvailable())
+	scope, err := resolveChatAwareScope(in.Scope, deps.ProjectAvailable())
 	if err != nil {
 		return nil, err
 	}
@@ -105,6 +134,20 @@ func (s *Server) handlePromptsSelect(ctx context.Context, raw json.RawMessage) (
 		return nil, err
 	}
 	defer ms.opMu.Unlock()
+
+	effectiveMode := modes.ModeAgent
+	if ms.eng != nil && ms.eng.Runner != nil {
+		effectiveMode = ms.eng.Runner.InteractionMode()
+	}
+	if busy && ms.hasPending() {
+		effectiveMode = ms.simulateNextTurn().mode
+	}
+	if scope == config.ScopeChat && effectiveMode == modes.ModeTeamLead {
+		return nil, &jsonrpc.RPCError{
+			Code:    jsonrpc.ErrInvalidParams,
+			Message: "Team Lead mode uses the built-in Team Lead system prompt and cannot be changed while in team-lead mode",
+		}
+	}
 
 	if busy {
 		ms.stagePending(pendingEntry{
@@ -143,6 +186,7 @@ func (s *Server) handlePromptsSave(ctx context.Context, raw json.RawMessage) (an
 	}
 	deps := ms.app.SystemPromptDialogDeps()
 	var info string
+	var fanFrom, fanTo string
 	if err := ms.withIdleOp(func() error {
 		var pErr error
 		switch {
@@ -156,6 +200,8 @@ func (s *Server) handlePromptsSave(ctx context.Context, raw json.RawMessage) (an
 			if rErr != nil {
 				return rErr
 			}
+			fanFrom, _ = customprompt.NormalizeName(in.RenameFrom)
+			fanTo, _ = customprompt.NormalizeName(in.Name)
 			if in.Body != "" {
 				saveInfo, sErr := deps.SaveCustomPrompt(ctx, in.Name, in.Body, false)
 				if sErr != nil {
@@ -167,13 +213,22 @@ func (s *Server) handlePromptsSave(ctx context.Context, raw json.RawMessage) (an
 			}
 		case strings.TrimSpace(in.ImportPath) != "":
 			info, pErr = deps.ImportCustomPrompt(ctx, in.Name, in.ImportPath, in.Create)
+			if pErr == nil {
+				fanFrom, _ = customprompt.NormalizeName(in.Name)
+				fanTo = fanFrom
+			}
 		default:
 			info, pErr = deps.SaveCustomPrompt(ctx, in.Name, in.Body, in.Create)
+			if pErr == nil {
+				fanFrom, _ = customprompt.NormalizeName(in.Name)
+				fanTo = fanFrom
+			}
 		}
 		return pErr
 	}); err != nil {
 		return nil, err
 	}
+	s.fanOutCustomPromptChange(ctx, ms.id, fanFrom, fanTo)
 	return protocol.OKResult{OK: true, Info: info}, nil
 }
 
@@ -186,6 +241,10 @@ func (s *Server) handlePromptsDelete(ctx context.Context, raw json.RawMessage) (
 	if err != nil {
 		return nil, err
 	}
+	if err := s.team.CheckHumanMutationAllowed(ms); err != nil {
+		return nil, err
+	}
+	normName, _ := customprompt.NormalizeName(in.Name)
 	var info string
 	if err := ms.withIdleOp(func() error {
 		var dErr error
@@ -194,7 +253,47 @@ func (s *Server) handlePromptsDelete(ctx context.Context, raw json.RawMessage) (
 	}); err != nil {
 		return nil, err
 	}
+	s.fanOutCustomPromptChange(ctx, ms.id, normName, "")
 	return protocol.OKResult{OK: true, Info: info}, nil
+}
+
+func (s *Server) fanOutCustomPromptChange(ctx context.Context, originSessionID, from, to string) {
+	if s == nil || strings.TrimSpace(from) == "" {
+		return
+	}
+	s.mu.Lock()
+	peers := make([]*managedSession, 0, len(s.sessions))
+	for id, ms := range s.sessions {
+		if ms != nil && id != originSessionID {
+			peers = append(peers, ms)
+		}
+	}
+	s.mu.Unlock()
+
+	for _, peer := range peers {
+		if peer.opMu.TryLock() {
+			changed, _ := peer.app.SyncExternalCustomPromptChange(ctx, from, to)
+			peer.opMu.Unlock()
+			if changed {
+				peer.emitCurrentStatus()
+			}
+			continue
+		}
+		p := peer
+		p.mu.Lock()
+		closed := p.closed
+		if !closed {
+			p.bgWG.Go(func() {
+				p.opMu.Lock()
+				changed, _ := p.app.SyncExternalCustomPromptChange(p.ctx, from, to)
+				p.opMu.Unlock()
+				if changed {
+					p.emitCurrentStatus()
+				}
+			})
+		}
+		p.mu.Unlock()
+	}
 }
 
 func (s *Server) handleMemoryGet(_ context.Context, raw json.RawMessage) (any, error) {
@@ -259,12 +358,27 @@ func (s *Server) handleMemoryMutate(ctx context.Context, raw json.RawMessage) (a
 	if err != nil {
 		return nil, err
 	}
+	if err := s.team.CheckHumanMutationAllowed(ms); err != nil {
+		return nil, err
+	}
 	h := ms.app.SlashHooks()
 	if h == nil {
 		return nil, fmt.Errorf("session hooks unavailable")
 	}
 	projAvail := ms.app.SettingsDialogDeps().ProjectAvailable()
 	action := strings.TrimSpace(in.Action)
+	switch action {
+	case "add":
+		if sc, sErr := memoryScope(in.Scope, projAvail); sErr == nil && sc == config.ScopeProject {
+			if err := s.team.CheckProjectWriteAllowed(ms); err != nil {
+				return nil, err
+			}
+		}
+	case "remove", "compactApply":
+		if err := s.team.CheckProjectWriteAllowed(ms); err != nil {
+			return nil, err
+		}
+	}
 	if action == memoryActionCompactPreview {
 		// The preview is an LLM call that can take many seconds, so it must not
 		// run under opMu (see ensureIdle).
@@ -421,6 +535,12 @@ func (s *Server) handleHooksList(_ context.Context, raw json.RawMessage) (any, e
 }
 
 func (s *Server) handleHooksMutate(ctx context.Context, raw json.RawMessage) (any, error) {
+	if principalFrom(ctx).isGoogleChat() {
+		return nil, &jsonrpc.RPCError{
+			Code:    protocol.ErrCodePermissionDenied,
+			Message: "modifying lifecycle hooks from Google Chat is blocked for security",
+		}
+	}
 	var in protocol.HooksMutateParams
 	if err := json.Unmarshal(raw, &in); err != nil {
 		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}

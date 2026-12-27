@@ -184,7 +184,7 @@ func NewApp(cfg AppConfig) *App {
 			}
 		}
 	}
-	app.status.Right = statusRightLabel(cfg.ProviderLabel, cfg.Model, app.effectiveSettings())
+	app.status.Right = statusRightLabelForRunner(cfg.Runner, cfg.ProviderLabel, cfg.Model, app.effectiveSettings())
 	app.status.Detail = systemPromptStatusDetail(cfg.Runner, app.effectiveSettings())
 	if runAs := strings.TrimSpace(cfg.RunAsUser); runAs != "" {
 		app.status.RunAsUser = runAs
@@ -377,11 +377,11 @@ func providerModelLabel(providerDisplay, model string) string {
 	}
 }
 
-// statusRightLabel decorates providerModelLabel with an "Orchestrator · "
+// statusRightLabelForRunner decorates providerModelLabel with an "Orchestrator · "
 // prefix when multi-model auto-routing is actively governing the session.
-func statusRightLabel(providerDisplay, model string, s *config.Settings) string {
+func statusRightLabelForRunner(runner *Runner, providerDisplay, model string, s *config.Settings) string {
 	base := providerModelLabel(providerDisplay, model)
-	if base == "" || s == nil || !config.OrchestratorActive(s.Sagittarius) {
+	if base == "" || s == nil || (runner != nil && runner.ModelPinned()) || !config.OrchestratorActive(s.Sagittarius) {
 		return base
 	}
 	return "Orchestrator · " + base
@@ -1080,6 +1080,9 @@ func systemPromptStatusDetail(runner *Runner, settings *config.Settings) string 
 // -> per-model override -> per-provider override -> sagittarius.systemPrompt ->
 // built-in default (Programmer).
 func resolveSystemPromptLabel(runner *Runner, settings *config.Settings) string {
+	if runner != nil && runner.InteractionMode() == modes.ModeTeamLead {
+		return "Team Lead"
+	}
 	if settings == nil {
 		return "Programmer"
 	}

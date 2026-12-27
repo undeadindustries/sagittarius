@@ -145,6 +145,8 @@ import type {
   SettingsGetResult,
   SettingsWriteResult,
   StatusSnapshot,
+  GoogleChatSetParams,
+  GoogleChatStatusResult,
   TeamConfigureParams,
   TeamConfigureResult,
   TeamTakeOverParams,
@@ -283,6 +285,12 @@ export const rpc = {
   teamTakeOver(params: TeamTakeOverParams): Promise<TeamTakeOverResult> {
     return invoke<TeamTakeOverResult>("TeamTakeOver", params);
   },
+  googleChatStatus(): Promise<GoogleChatStatusResult> {
+    return invoke<GoogleChatStatusResult>("GoogleChatStatus");
+  },
+  googleChatSet(params: GoogleChatSetParams): Promise<GoogleChatStatusResult> {
+    return invoke<GoogleChatStatusResult>("GoogleChatSet", params);
+  },
   sessionNew(params: {
     root: string;
     hostId?: string;
@@ -357,7 +365,10 @@ export const rpc = {
     return invoke<SessionYoloResult>("SessionYolo", sessionId);
   },
 
-  prompt(sessionId: string, content: ContentBlock[]): Promise<string> {
+  prompt(sessionId: string, content: ContentBlock[], clientId = ""): Promise<string> {
+    if (clientId) {
+      return invoke<string>("PromptWithClient", sessionId, content, clientId);
+    }
     return invoke<string>("Prompt", sessionId, content);
   },
   cancel(sessionId: string, turnId = ""): Promise<void> {

@@ -401,8 +401,9 @@ func userTranscriptEntry(msg *session.MessageRecord) (protocol.TranscriptEntry, 
 		displayText = "(attachment)"
 	}
 	origin := ""
-	if msg.Origin == session.OriginTeamLead {
-		origin = session.OriginTeamLead
+	switch msg.Origin {
+	case session.OriginTeamLead, session.OriginGoogleChat:
+		origin = msg.Origin
 	}
 	return protocol.TranscriptEntry{Role: "user", Origin: origin, Text: displayText, ImageCount: images}, true
 }

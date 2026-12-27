@@ -58,6 +58,8 @@ export interface ResolvedInteractionNote {
 
 export interface SessionViewState {
   handle: SessionHandle;
+  /** Per-window client identifier so self-echo is suppressed without hiding pop-out or peer prompts. */
+  selfClientId: string;
   latestSeq: number;
   activeTurnId: string;
   completedTurnIds: Set<string>;
@@ -379,9 +381,10 @@ function cloneStatusSnapshot(status: StatusSnapshot): StatusSnapshot {
   return copy;
 }
 
-export function createSessionState(handle: SessionHandle): SessionViewState {
+export function createSessionState(handle: SessionHandle, selfClientId = ""): SessionViewState {
   return {
     handle: { ...handle, status: cloneStatusSnapshot(handle.status) },
+    selfClientId,
     latestSeq: handle.latestSeq,
     activeTurnId: "",
     completedTurnIds: new Set<string>(),
@@ -554,8 +557,9 @@ export function effectiveShowThinking(state: SessionViewState): boolean {
 export function applySnapshotToSession(
   prev: SessionViewState | undefined,
   snap: SessionSnapshotResult,
+  selfClientId = "",
 ): SessionViewState {
-  const next = createSessionState(snap.session);
+  const next = createSessionState(snap.session, selfClientId || prev?.selfClientId || "");
   next.latestSeq = snap.latestSeq;
   const snapTurn = snap.activeTurn ?? "";
   // Keep ignoring a force-stopped turn only while the daemon still runs it;
@@ -759,6 +763,13 @@ function updateStatus(handle: SessionHandle, status: StatusSnapshot): void {
   } else {
     delete handle.leasedBySessionId;
     delete handle.teamMemberName;
+  }
+  if (status.googleChatBridged !== undefined) {
+    if (status.googleChatBridged) {
+      handle.googleChatBridged = true;
+    } else {
+      delete handle.googleChatBridged;
+    }
   }
 }
 
@@ -1026,15 +1037,34 @@ export function applyDaemonEvent(
             text,
           });
         } else {
-          // Replayed user turns (/chat resume, /chat load) render as "You"
-          // bubbles, matching the TUI's scrollback.
-          state.items.push({
-            kind: "user",
-            id: `sb-${state.nextLocalId++}`,
-            text,
-            imageCount: 0,
-            ...(ev.origin ? { origin: ev.origin } : {}),
-          });
+          // Replayed user turns (/chat resume, /chat load) and peer prompts
+          // (Google Chat, --attach, pop-out windows) render as user bubbles.
+          // Skip self-echo when this exact Desktop window already appended the
+          // prompt optimistically before calling session/prompt.
+          const lastItem = state.items[state.items.length - 1];
+          const isSelfDesktopEcho = state.selfClientId
+            ? Boolean(ev.clientId && ev.clientId === state.selfClientId)
+            : Boolean(ev.clientId?.startsWith("desktop-")) &&
+              lastItem?.kind === "user" &&
+              lastItem.text === text;
+          if (!isSelfDesktopEcho) {
+            const displayText = text || ((ev.imageCount ?? 0) > 0 ? "(attachment)" : "");
+            state.items.push({
+              kind: "user",
+              id: `sb-${state.nextLocalId++}`,
+              text: displayText,
+              imageCount: ev.imageCount ?? 0,
+              ...(ev.origin ? { origin: ev.origin } : {}),
+            });
+            if (
+              ev.turnId &&
+              state.activeTurnId === "" &&
+              ev.turnId !== state.abandonedTurnId &&
+              !state.completedTurnIds.has(ev.turnId)
+            ) {
+              activateTurn(state, ev.turnId, nowMs);
+            }
+          }
         }
       } else {
         state.items.push({

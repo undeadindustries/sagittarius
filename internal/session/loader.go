@@ -550,6 +550,7 @@ func loadSessionInfoWithLimit(filePath, currentSessionID string, maxLineBytes in
 			Isolated:            meta.Isolated,
 			BranchedFromPreview: meta.BranchedFromPreview,
 			BranchedDuringTurn:  meta.BranchedDuringTurn,
+			IsTeamLead:          meta.TeamState.IsActive(),
 		},
 		hasUOrA: hasUOrA,
 	}, nil

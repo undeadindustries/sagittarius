@@ -456,6 +456,8 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 	initialMode := modes.DefaultFromSettings(settings)
 	if opts.ModeOverride != nil {
 		initialMode = *opts.ModeOverride
+	} else if resumedRecord != nil && resumedRecord.TeamState.IsActive() && opts.TeamController != nil {
+		initialMode = modes.ModeTeamLead
 	}
 	if initialMode == modes.ModeTeamLead && opts.TeamController == nil {
 		releaseDocs()

@@ -14,11 +14,11 @@ We test Sagittarius against OpenCode, Hermes, and DeepSeek. The goal of these co
 
 ## Why Sagittarius
 
-**It does not let a repository take over the agent.** Settings have two scopes: global (`~/.sagittarius/settings.json`) and project (`<repo>/.sagittarius/settings.json`). API keys, provider URLs, wire formats, and provider definitions come only from the global file. A cloned repository cannot send your requests to a different endpoint. Keys live in environment variables, the OS keychain, or an encrypted file, never in settings.
+**It does not let a repository take over the agent.** Settings resolve in three tiers: per-chat overrides (saved in the session JSONL for models, Orchestrator routing, subagents, and system prompts), project (`<repo>/.sagittarius/settings.json`), and global (`~/.sagittarius/settings.json`). API keys, provider URLs, wire formats, and provider definitions come only from the global file. A cloned repository cannot send your requests to a different endpoint. Keys live in environment variables, the OS keychain, or an encrypted file, never in settings.
 
-**It can undo what it wrote.** Sagittarius snapshots each file before the agent changes it. `/diff` shows what changed in the session, and `/undo` reverts it.
+**It can undo what it wrote.** Sagittarius snapshots each file before the agent changes it. `/diff` shows what changed in the session, and `/undo` reverts it. In the Desktop app, the **Changes** panel lets you review diffs by file or by turn and accept or reject individual hunks.
 
-**It has personas for code and for servers.** The `programmer` and `sysadmin` system prompts each have a full and a lite variant. The sysadmin prompt detects the OS, release, init system, and package manager before it acts. It detects them again on the target host when it works over SSH or inside a container.
+**It has personas for code, servers, and specialist chats.** Built-in personas (`programmer`, `sysadmin`, `personal-assistant`, and `creative-assistant`, each with full and lite variants) plus custom Markdown prompts in `~/.sagittarius/prompts/` can be set per chat, per project, or globally. Two chats in the same repository can use completely different personas without colliding. The sysadmin prompt detects the OS, release, init system, and package manager before it acts, and detects them again on the target host over SSH or inside a container.
 
 **It stays in scope.** The system prompts tell the model to change only what the request needs. They also tell it to prefer the standard library, then dependencies the project already uses. After each write, Sagittarius runs the project's own checks. Linter warnings on lines the session did not change go to you, not to the model, so a one-line fix does not turn into a refactor.
 
@@ -26,9 +26,13 @@ We test Sagittarius against OpenCode, Hermes, and DeepSeek. The goal of these co
 
 **It talks to the providers you already use.** Sagittarius includes three built-in Google providers: Gemini API key (`gemini-apikey`), Vertex AI (`gemini-vertex`), and Gemini Enterprise (`gemini-enterprise`). Vertex AI bills pay-as-you-go on `aiplatform.googleapis.com` ([docs/vertex-ai.md](docs/vertex-ai.md)), whereas per-seat Gemini Enterprise licenses use Discovery Engine `:streamAssist` with human OAuth or ADC ([docs/gemini-enterprise.md](docs/gemini-enterprise.md)). Do not use raw Vertex AI for a per-seat Gemini Enterprise license. Sagittarius also has native adapters for Anthropic Messages (Claude with prompt caching, tool use, and adaptive or extended thinking), OpenAI Chat Completions (OpenRouter, DeepSeek, local vLLM, llama-server, and compatible endpoints), and the OpenAI Responses API. Separate connect and first-token timeouts catch a server that accepts a request and stops responding. No Node.js or Python runtime is necessary.
 
-**Each mode can use a different model.** The modes are `agent`, `plan` (read-only, except for `docs/plans/`), `ask` (read-only), and `debug`. You can route each mode to a different provider and model, and switch with `Shift+Tab`.
+**Orchestrator routes each role to the right model.** Assign different providers and models to `agent`, `plan` (read-only except `docs/plans/`), `ask` (read-only), `debug`, `team-lead`, subagent classes (`research`, `coding`, `reviewer`), and the `/goal` evaluator. Toggle **Orchestrator** on or off per chat, per project, or globally (`/orchestrator on|off`, `/model`, or the Desktop model picker) to pause into single-model mode without losing saved routes. Switch workspace modes with `Shift+Tab` or `Alt+1`..`Alt+4` (see [docs/interaction-modes.md](docs/interaction-modes.md)).
 
-**It works over SSH and without a terminal.** The Bubble Tea TUI has in-app drag selection and rejoins wrapped lines when you copy. Over SSH and tmux, it copies to your local clipboard with OSC 52. Headless mode (`-p`, `--slash`, `--output-format stream-json`) runs in scripts and CI. Sagittarius can also export Harbor ATIF v1.7 trajectories and attach to a Google Chat DM.
+**Team Lead mode coordinates specialist chats across projects.** In the Desktop app and `sagittarius --attach`, switch a chat to `team-lead` (`/team-lead`) to manage specialist Team Member chats. Team Lead can create new members or coordinate chats you already primed (`+ Attach Chat` or `/team attach`). It runs on a locked manager persona with a prompt-cache-safe Active Team Roster, and it never edits source code or runs shell commands directly. A per-project turn mutex serializes writers while leaving read-only `ask` chats and `/btw` side questions open. The **Plan gate** requires members to write and get approval on a plan before editing, even under yolo. Turn **Create members: OFF** (`/team create-members off`) to restrict Team Lead to chats you attach, review member tool confirmations that bubble up to you, or click **Take Over** (`/takeover`) to reclaim any chat immediately (see [docs/interaction-modes.md](docs/interaction-modes.md#team-lead-mode)).
+
+**Autonomous `/goal` runs build, test, and visual-check loops.** Run `/goal <objective>` (or `/goal --interview <objective>` to answer clarifying questions first and lock a spec in `docs/plans/<slug>-goal.md`) to work iteratively until an independent read-only Evaluator verifies every acceptance criterion and check command. Both workers and the Evaluator can inspect workspace images via `read_file` and screenshots returned by MCP tools, with automatic turn-age image eviction so long visual loops do not exhaust context.
+
+**It works in the terminal, over SSH, as a desktop app, and in Google Chat.** The Bubble Tea TUI has in-app drag selection, rejoins wrapped lines when you copy, and copies to your local clipboard over SSH and tmux with OSC 52. The Desktop app adds a collapsible right panel with a virtualized file explorer, CodeMirror 6 editor with LSP navigation and rename, interactive **Changes** diff review, inline **Plan** comments, integrated **Terminal**, `/btw` side questions, and a turn-navigation rail with fork and rewind. You can link any live Desktop, Team Lead, or `--attach` chat to a 1:1 Google Chat DM (`/google-chat on` or the **Google Chat** header button) to monitor `/goal` runs, answer questions or tool approvals, and send prompts from your phone ([docs/google-chat.md](docs/google-chat.md)). Headless mode (`-p`, `--slash`, `--output-format stream-json`, `--google-chat-only`) runs in scripts and CI and exports Harbor ATIF v1.7 trajectories.
 
 ## Installation
 
@@ -58,7 +62,7 @@ sudo mv sagittarius /usr/local/bin/
 sagittarius --version
 ```
 
-To pin a version, set `VERSION` by hand (for example `VERSION=v0.30.1`) and skip the first command. If you only plan to connect to a Linux or macOS server over SSH from your laptop, you do not need to install Sagittarius on the server manually â€” SSH sessions install and update a helper binary in `~/.sagittarius/bin/sagittarius` automatically (see [docs/remote.md](docs/remote.md)).
+To pin a version, set `VERSION` by hand (for example `VERSION=v0.30.1`) and skip the first command. If you only plan to connect to a Linux or macOS server over SSH from your laptop, you do not need to install Sagittarius on the server manually: SSH sessions install and update a helper binary in `~/.sagittarius/bin/sagittarius` automatically (see [docs/remote.md](docs/remote.md)).
 
 The macOS CLI and desktop app are not signed with an Apple Developer account, so Gatekeeper blocks the first run. Remove the quarantine flag after you install:
 
@@ -120,8 +124,8 @@ On macOS, Option chords work even when the terminal sends special characters (`Â
 
 **Agent behavior and tools**
 
-- [Interaction modes](docs/interaction-modes.md): agent, plan, ask, debug, and per-mode model routing
-- [System prompts](docs/system-prompts.md): personas, variants, and scope rules
+- [Interaction modes](docs/interaction-modes.md): agent, plan, ask, debug, Team Lead coordination, and Orchestrator model routing
+- [System prompts](docs/system-prompts.md): personas, custom prompts, variants, and per-chat, project, and global scope rules
 - [Shell execution](docs/shell-execution.md): the PTY shell and background processes
 - [Snapshots and undo](docs/snapshots-and-undo.md): `/diff` and `/undo`
 - [Code quality](docs/code-quality.md): project checks and LSP diagnostics

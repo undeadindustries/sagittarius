@@ -13,6 +13,7 @@ const BUILTIN_PROMPT_LABELS: Readonly<Record<string, string>> = {
   sysadmin: "System administrator",
   "personal-assistant": "Personal assistant",
   "creative-assistant": "Creative assistant",
+  "team-lead": "Team Lead",
 };
 
 export interface PromptTypeGroup {

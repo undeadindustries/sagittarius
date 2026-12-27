@@ -16,10 +16,12 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 	"uuid"
 
 	"github.com/undeadindustries/sagittarius/internal/agent"
 	"github.com/undeadindustries/sagittarius/internal/config"
+	"github.com/undeadindustries/sagittarius/internal/customprompt"
 	"github.com/undeadindustries/sagittarius/internal/modes"
 	"github.com/undeadindustries/sagittarius/internal/promptimg"
 	"github.com/undeadindustries/sagittarius/internal/provider"
@@ -38,6 +40,7 @@ const (
 	maxTeamReplyInlineBytes       = 32 * 1024
 	minApprovedPlanBytes          = 32
 	maxTeamEvalReadBytes          = 512 * 1024
+	maxMemberDescriptionRunes     = 240
 )
 
 var memberSlugCleanupRe = regexp.MustCompile(`[^a-z0-9_-]+`)
@@ -52,6 +55,28 @@ func sanitizeMemberSlug(raw string) string {
 	}
 	if s == "" {
 		return "member"
+	}
+	return s
+}
+
+func sanitizeMemberDescription(raw, fallbackCharter string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" && fallbackCharter != "" {
+		for line := range strings.SplitSeq(fallbackCharter, "\n") {
+			trimmed := strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(line), "#-* "))
+			if trimmed != "" {
+				s = trimmed
+				break
+			}
+		}
+	}
+	if s == "" {
+		return ""
+	}
+	s = strings.Join(strings.Fields(s), " ")
+	if utf8.RuneCountInString(s) > maxMemberDescriptionRunes {
+		runes := []rune(s)
+		s = strings.TrimSpace(string(runes[:maxMemberDescriptionRunes]))
 	}
 	return s
 }
@@ -88,6 +113,7 @@ type memberLease struct {
 	leadID              string
 	memberID            string
 	name                string
+	description         string
 	wsKey               string
 	hostID              string
 	root                string
@@ -97,8 +123,26 @@ type memberLease struct {
 	approvedPlanPath    string
 	approvedPlanSHA256  string
 	pendingConfirmCount int
+	mirroredConfirms    map[string]struct{}
 	activeTurn          *memberTurnRecord
 	queuedCancel        context.CancelFunc
+}
+
+func (m *memberLease) drainMirroredConfirmsLocked() []string {
+	if m == nil || len(m.mirroredConfirms) == 0 {
+		if m != nil {
+			m.pendingConfirmCount = 0
+		}
+		return nil
+	}
+	out := make([]string, 0, len(m.mirroredConfirms))
+	for id := range m.mirroredConfirms {
+		out = append(out, id)
+	}
+	m.mirroredConfirms = nil
+	m.pendingConfirmCount = 0
+	sort.Strings(out)
+	return out
 }
 
 func (m *memberLease) cancelQueuedLocked() {
@@ -111,11 +155,14 @@ func (m *memberLease) cancelQueuedLocked() {
 type teamState struct {
 	teamID                 string
 	leadID                 string
+	active                 bool
 	requirePlanBeforeEdits bool
+	allowCreateMembers     bool
 	memberTurnsUsed        int
 	maxMemberTurns         int
 	grants                 map[string]teamGrant
 	members                map[string]*memberLease // keyed by memberSessionID
+	savedMemberMeta        map[string]session.TeamMemberSnapshot
 	notifyCh               chan struct{}
 }
 
@@ -180,6 +227,14 @@ func (c *sessionTeamController) EnsureInitialized(ctx context.Context) error {
 	return c.srv.team.EnsureLeadInitialized(ctx, ms)
 }
 
+func (c *sessionTeamController) DeactivateLead(ctx context.Context) error {
+	ms := c.session()
+	if ms == nil {
+		return nil
+	}
+	return c.srv.team.DeactivateLead(ctx, ms)
+}
+
 func (c *sessionTeamController) IsLeasedMember() bool {
 	ms := c.session()
 	return ms != nil && c.srv.team.IsLeased(ms.id)
@@ -221,15 +276,16 @@ func (c *sessionTeamController) RevokeWorkspace(_ context.Context, hostID, root 
 	return c.srv.team.RevokeWorkspace(ms, hostID, root)
 }
 
-func (c *sessionTeamController) AttachExistingSession(ctx context.Context, memberSessionID, roleName string) (agent.TeamMemberInfo, error) {
+func (c *sessionTeamController) AttachExistingSession(ctx context.Context, memberSessionID, roleName, description string) (agent.TeamMemberInfo, error) {
 	ms := c.session()
 	if ms == nil {
 		return agent.TeamMemberInfo{}, agent.ErrNoTeamController
 	}
-	return c.srv.team.CreateMember(ctx, ms, agent.TeamCreateMemberReq{
+	return c.srv.team.createOrAttachMember(ctx, ms, agent.TeamCreateMemberReq{
 		Name:           roleName,
+		Description:    description,
 		AdoptSessionID: memberSessionID,
-	})
+	}, true)
 }
 
 func (c *sessionTeamController) SetRequirePlanBeforeEdits(_ context.Context, require bool) error {
@@ -238,6 +294,22 @@ func (c *sessionTeamController) SetRequirePlanBeforeEdits(_ context.Context, req
 		return agent.ErrNoTeamController
 	}
 	return c.srv.team.SetRequirePlanBeforeEdits(ms, require)
+}
+
+func (c *sessionTeamController) SetAllowCreateMembers(_ context.Context, allow bool) error {
+	ms := c.session()
+	if ms == nil {
+		return agent.ErrNoTeamController
+	}
+	return c.srv.team.SetAllowCreateMembers(ms, allow)
+}
+
+func (c *sessionTeamController) TeamRosterPrompt() (string, bool, bool) {
+	ms := c.session()
+	if ms == nil {
+		return "", false, false
+	}
+	return c.srv.team.TeamRosterPrompt(ms.id)
 }
 
 func (c *sessionTeamController) Status(_ context.Context) (agent.TeamStatusResult, error) {
@@ -365,10 +437,10 @@ func (tc *teamCoordinator) SummaryBadges(sessionID string) (isLead bool, leasedB
 	if tc == nil || sessionID == "" {
 		return false, "", ""
 	}
-	var hasTeam, hasMembers bool
+	var isActiveLead, hasMembers bool
 	tc.mu.Lock()
 	if ts, ok := tc.teams[sessionID]; ok {
-		hasTeam = true
+		isActiveLead = ts.active
 		hasMembers = len(ts.members) > 0
 	}
 	if lease := tc.leasedBy[sessionID]; lease != nil {
@@ -379,7 +451,7 @@ func (tc *teamCoordinator) SummaryBadges(sessionID string) (isLead bool, leasedB
 
 	if hasMembers {
 		isLead = true
-	} else if hasTeam {
+	} else if isActiveLead {
 		if ms, err := tc.srv.lookupSession(sessionID); err == nil && ms.eng != nil && ms.eng.Runner != nil && ms.eng.Runner.InteractionMode() == modes.ModeTeamLead {
 			isLead = true
 		}
@@ -499,6 +571,7 @@ func (tc *teamCoordinator) EnsureLeadInitialized(_ context.Context, leadMS *mana
 		}
 	}
 	reqPlan := config.ResolveTeamRequirePlanBeforeEdits(sag)
+	allowCreate := config.ResolveTeamAllowCreateMembers(sag)
 	maxTurns := config.ResolveTeamMaxMemberTurns(sag)
 
 	isGeneral := leadMS.eng.Workspace.HostID == "" && storage.IsGeneralWorkspace(leadMS.eng.Root)
@@ -510,8 +583,27 @@ func (tc *teamCoordinator) EnsureLeadInitialized(_ context.Context, leadMS *mana
 		tc.mu.Unlock()
 		return fmt.Errorf("session is leased as a Team Member and cannot become a Team Lead")
 	}
-	if _, exists := tc.teams[leadMS.id]; exists {
+	if !isGeneral && strings.TrimSpace(ownWS.Root) != "" {
+		if holder := tc.projectLocks[ownWS.Key()]; holder != "" && holder != leadMS.id {
+			tc.mu.Unlock()
+			return fmt.Errorf("cannot enter Team Lead mode: project %s is currently locked by another Team Lead (%s)", ownWS.Root, tc.leadTitle(holder))
+		}
+	}
+	if existing, exists := tc.teams[leadMS.id]; exists {
+		if existing.active {
+			tc.mu.Unlock()
+			return nil
+		}
+		existing.active = true
+		if !isGeneral && strings.TrimSpace(ownWS.Root) != "" {
+			key := ownWS.Key()
+			if _, ok := existing.grants[key]; !ok {
+				existing.grants[key] = teamGrant{hostID: ownWS.HostID, root: ownWS.Root, wsKey: key}
+			}
+		}
 		tc.mu.Unlock()
+		tc.persistTeamState(leadMS)
+		tc.refreshLeadRosterPrompt(leadMS)
 		return nil
 	}
 	tc.mu.Unlock()
@@ -532,11 +624,20 @@ func (tc *teamCoordinator) EnsureLeadInitialized(_ context.Context, leadMS *mana
 		tc.mu.Unlock()
 		return fmt.Errorf("session is leased as a Team Member and cannot become a Team Lead")
 	}
-	if _, exists := tc.teams[leadMS.id]; !exists {
+	if !isGeneral && strings.TrimSpace(ownWS.Root) != "" {
+		if holder := tc.projectLocks[ownWS.Key()]; holder != "" && holder != leadMS.id {
+			tc.mu.Unlock()
+			return fmt.Errorf("cannot enter Team Lead mode: project %s is currently locked by another Team Lead (%s)", ownWS.Root, tc.leadTitle(holder))
+		}
+	}
+	if existing, exists := tc.teams[leadMS.id]; !exists {
 		teamID := ""
 		if persisted != nil && strings.TrimSpace(persisted.TeamID) != "" {
 			teamID = strings.TrimSpace(persisted.TeamID)
 			reqPlan = persisted.RequirePlanBeforeEdits
+			if persisted.AllowCreateMembers != nil {
+				allowCreate = *persisted.AllowCreateMembers
+			}
 		} else {
 			shortID := uuid.New().String()
 			if idx := strings.IndexByte(shortID, '-'); idx > 0 {
@@ -547,10 +648,13 @@ func (tc *teamCoordinator) EnsureLeadInitialized(_ context.Context, leadMS *mana
 		ts := &teamState{
 			teamID:                 teamID,
 			leadID:                 leadMS.id,
+			active:                 true,
 			requirePlanBeforeEdits: reqPlan,
+			allowCreateMembers:     allowCreate,
 			maxMemberTurns:         maxTurns,
 			grants:                 make(map[string]teamGrant),
 			members:                make(map[string]*memberLease),
+			savedMemberMeta:        make(map[string]session.TeamMemberSnapshot),
 			notifyCh:               make(chan struct{}),
 		}
 		if persisted != nil {
@@ -562,7 +666,13 @@ func (tc *teamCoordinator) EnsureLeadInitialized(_ context.Context, leadMS *mana
 				key := ws.Key()
 				ts.grants[key] = teamGrant{hostID: ws.HostID, root: ws.Root, wsKey: key}
 			}
+			for _, mm := range persisted.Members {
+				if strings.TrimSpace(mm.SessionID) != "" {
+					ts.savedMemberMeta[strings.TrimSpace(mm.SessionID)] = mm
+				}
+			}
 		}
+		ownGrantAdded := false
 		if !isGeneral && strings.TrimSpace(ownWS.Root) != "" {
 			key := ownWS.Key()
 			if _, ok := ts.grants[key]; !ok {
@@ -571,15 +681,53 @@ func (tc *teamCoordinator) EnsureLeadInitialized(_ context.Context, leadMS *mana
 					root:   ownWS.Root,
 					wsKey:  key,
 				}
+				ownGrantAdded = true
 			}
 		}
 		tc.teams[leadMS.id] = ts
+		created = true
+		if persisted != nil && persisted.IsActive() && !ownGrantAdded {
+			// Skip an immediate overwrite of restored active TeamSnapshot while
+			// members are not yet re-attached; persistTeamState still preserves
+			// savedMemberMeta on subsequent mutations.
+			tc.mu.Unlock()
+			tc.refreshLeadRosterPrompt(leadMS)
+			return nil
+		}
+	} else if !existing.active {
+		existing.active = true
 		created = true
 	}
 	tc.mu.Unlock()
 
 	if created {
 		tc.persistTeamState(leadMS)
+		tc.refreshLeadRosterPrompt(leadMS)
+	}
+	return nil
+}
+
+// DeactivateLead releases all leased members, marks teamState inactive in
+// memory and JSONL (preserving grants and savedMemberMeta if the user later
+// switches back to team-lead mode), and allows other Team Leads to adopt this
+// session while it is in normal mode.
+func (tc *teamCoordinator) DeactivateLead(ctx context.Context, leadMS *managedSession) error {
+	if tc == nil || leadMS == nil {
+		return nil
+	}
+	if err := tc.ReleaseMember(ctx, leadMS, agent.TeamReleaseMemberReq{MemberID: "all"}); err != nil {
+		return err
+	}
+	changed := false
+	tc.mu.Lock()
+	if ts := tc.teams[leadMS.id]; ts != nil && ts.active {
+		ts.active = false
+		changed = true
+	}
+	tc.mu.Unlock()
+	if changed {
+		tc.persistTeamState(leadMS)
+		leadMS.emitCurrentStatus()
 	}
 	return nil
 }
@@ -598,11 +746,16 @@ func (tc *teamCoordinator) persistTeamState(leadMS *managedSession) {
 		tc.mu.Unlock()
 		return
 	}
+	allowCreate := ts.allowCreateMembers
+	active := ts.active
 	snap := &session.TeamSnapshot{
 		TeamID:                 ts.teamID,
+		Active:                 &active,
 		RequirePlanBeforeEdits: ts.requirePlanBeforeEdits,
+		AllowCreateMembers:     &allowCreate,
 		Grants:                 make([]session.TeamGrantSnapshot, 0, len(ts.grants)),
 		MemberSessionIDs:       make([]string, 0, len(ts.members)),
+		Members:                make([]session.TeamMemberSnapshot, 0, len(ts.members)+len(ts.savedMemberMeta)),
 	}
 	for _, g := range ts.grants {
 		snap.Grants = append(snap.Grants, session.TeamGrantSnapshot{
@@ -610,8 +763,25 @@ func (tc *teamCoordinator) persistTeamState(leadMS *managedSession) {
 			Root:   g.root,
 		})
 	}
-	for mid := range ts.members {
+	attached := make(map[string]bool, len(ts.members))
+	for mid, m := range ts.members {
+		attached[mid] = true
 		snap.MemberSessionIDs = append(snap.MemberSessionIDs, mid)
+		snap.Members = append(snap.Members, session.TeamMemberSnapshot{
+			SessionID:   mid,
+			Name:        m.name,
+			Description: m.description,
+		})
+	}
+	for mid, saved := range ts.savedMemberMeta {
+		if attached[mid] || strings.TrimSpace(mid) == "" {
+			continue
+		}
+		snap.Members = append(snap.Members, session.TeamMemberSnapshot{
+			SessionID:   mid,
+			Name:        saved.Name,
+			Description: saved.Description,
+		})
 	}
 	tc.mu.Unlock()
 
@@ -622,6 +792,9 @@ func (tc *teamCoordinator) persistTeamState(leadMS *managedSession) {
 		return snap.Grants[i].Root < snap.Grants[j].Root
 	})
 	sort.Strings(snap.MemberSessionIDs)
+	sort.Slice(snap.Members, func(i, j int) bool {
+		return snap.Members[i].SessionID < snap.Members[j].SessionID
+	})
 	_ = rec.SetTeamState(snap)
 }
 
@@ -716,6 +889,7 @@ func (tc *teamCoordinator) RevokeWorkspace(leadMS *managedSession, hostID, root 
 	key := ws.Key()
 
 	var releasedIDs []string
+	var detachedConfirmIDs []string
 	tc.mu.Lock()
 	ts := tc.teams[leadMS.id]
 	if ts == nil {
@@ -735,6 +909,7 @@ func (tc *teamCoordinator) RevokeWorkspace(leadMS *managedSession, hostID, root 
 		if m.wsKey == key {
 			tc.genSeq++
 			m.leaseGen = tc.genSeq
+			detachedConfirmIDs = append(detachedConfirmIDs, m.drainMirroredConfirmsLocked()...)
 			delete(ts.members, mid)
 			delete(tc.leasedBy, mid)
 			releasedIDs = append(releasedIDs, mid)
@@ -747,6 +922,8 @@ func (tc *teamCoordinator) RevokeWorkspace(leadMS *managedSession, hostID, root 
 	ts.broadcastLocked()
 	tc.mu.Unlock()
 
+	tc.emitDetachedConfirms(leadMS.id, detachedConfirmIDs, "revoked")
+
 	for _, mid := range releasedIDs {
 		if ms, lErr := tc.srv.lookupSession(mid); lErr == nil {
 			ms.mu.Lock()
@@ -755,6 +932,7 @@ func (tc *teamCoordinator) RevokeWorkspace(leadMS *managedSession, hostID, root 
 		}
 	}
 	tc.persistTeamState(leadMS)
+	tc.refreshLeadRosterPrompt(leadMS)
 	tc.emitStatusForSessions(append(releasedIDs, leadMS.id))
 	tc.emitStatusForWorkspace(key)
 	return nil
@@ -783,10 +961,105 @@ func (tc *teamCoordinator) SetRequirePlanBeforeEdits(leadMS *managedSession, req
 	return nil
 }
 
+func (tc *teamCoordinator) SetAllowCreateMembers(leadMS *managedSession, allow bool) error {
+	if err := requireLeadMode(leadMS); err != nil {
+		return err
+	}
+	if err := tc.EnsureLeadInitialized(context.Background(), leadMS); err != nil {
+		return err
+	}
+	tc.mu.Lock()
+	if ts := tc.teams[leadMS.id]; ts != nil {
+		ts.allowCreateMembers = allow
+	}
+	tc.mu.Unlock()
+
+	tc.persistTeamState(leadMS)
+	tc.refreshLeadRosterPrompt(leadMS)
+	leadMS.emitCurrentStatus()
+	return nil
+}
+
+func (tc *teamCoordinator) refreshLeadRosterPrompt(leadMS *managedSession) {
+	if leadMS == nil || leadMS.eng == nil || leadMS.eng.Runner == nil {
+		return
+	}
+	leadMS.eng.Runner.RefreshTeamSystemPrompt()
+}
+
+// TeamRosterPrompt renders a prompt-cache-stable Active Team Roster block
+// containing only invariant member identity and descriptions (omitting volatile
+// turn/mode/approval state so member turns do not invalidate KV caches).
+// It also returns the live allowCreateMembers policy and ok=true when the lead
+// teamState is initialized.
+func (tc *teamCoordinator) TeamRosterPrompt(leadID string) (string, bool, bool) {
+	if tc == nil || leadID == "" {
+		return "", false, false
+	}
+	type entry struct {
+		name        string
+		memberID    string
+		hostID      string
+		root        string
+		description string
+	}
+	tc.mu.Lock()
+	ts := tc.teams[leadID]
+	if ts == nil {
+		tc.mu.Unlock()
+		return "", false, false
+	}
+	allowCreate := ts.allowCreateMembers
+	entries := make([]entry, 0, len(ts.members))
+	for _, m := range ts.members {
+		entries = append(entries, entry{
+			name:        m.name,
+			memberID:    m.memberID,
+			hostID:      m.hostID,
+			root:        m.root,
+			description: m.description,
+		})
+	}
+	tc.mu.Unlock()
+
+	sort.Slice(entries, func(i, j int) bool { return entries[i].name < entries[j].name })
+
+	var b strings.Builder
+	b.WriteString("## Active Team Roster\n")
+	if allowCreate {
+		b.WriteString("- Member creation by Team Lead (`team_create_member`): allowed.\n")
+	} else {
+		b.WriteString("- Member creation by Team Lead (`team_create_member`): DISABLED. Coordinate ONLY the user-attached Team Members listed below; do NOT call `team_create_member`.\n")
+	}
+	if len(entries) == 0 {
+		if allowCreate {
+			b.WriteString("- Current Team Members: none attached yet (call `team_create_member` when you need a specialist).\n")
+		} else {
+			b.WriteString("- Current Team Members: none attached yet. Ask the user to attach their specialist chat(s) via '+ Attach Chat' or `/team attach` before delegating.\n")
+		}
+		return strings.TrimRight(b.String(), "\n"), allowCreate, true
+	}
+	for _, e := range entries {
+		wsLabel := e.root
+		if e.hostID != "" {
+			wsLabel = e.hostID + ":" + e.root
+		}
+		if e.description != "" {
+			fmt.Fprintf(&b, "- `%s` (id: `%s`, workspace: `%s`): %s\n", e.name, e.memberID, wsLabel, e.description)
+		} else {
+			fmt.Fprintf(&b, "- `%s` (id: `%s`, workspace: `%s`)\n", e.name, e.memberID, wsLabel)
+		}
+	}
+	return strings.TrimRight(b.String(), "\n"), allowCreate, true
+}
+
 // CreateMember creates a new specialist chat session in a granted workspace or
-// adopts an existing idle session, prepares .sagittarius/team/<team-id>/<name>/
-// and .git/info/exclude, and acquires both the session lease and project mutex.
+// adopts an existing idle session on behalf of the Team Lead model.
 func (tc *teamCoordinator) CreateMember(ctx context.Context, leadMS *managedSession, req agent.TeamCreateMemberReq) (agent.TeamMemberInfo, error) {
+	return tc.createOrAttachMember(ctx, leadMS, req, false)
+}
+
+func (tc *teamCoordinator) createOrAttachMember(ctx context.Context, leadMS *managedSession, req agent.TeamCreateMemberReq, humanInitiated bool) (agent.TeamMemberInfo, error) {
 	if err := requireLeadMode(leadMS); err != nil {
 		return agent.TeamMemberInfo{}, err
 	}
@@ -794,7 +1067,8 @@ func (tc *teamCoordinator) CreateMember(ctx context.Context, leadMS *managedSess
 		return agent.TeamMemberInfo{}, err
 	}
 	adoptID := strings.TrimSpace(req.AdoptSessionID)
-	roleSlug := sanitizeMemberSlug(req.Name)
+	rawName := strings.TrimSpace(req.Name)
+	rawDesc := strings.TrimSpace(req.Description)
 
 	tc.mu.Lock()
 	ts := tc.teams[leadMS.id]
@@ -802,6 +1076,21 @@ func (tc *teamCoordinator) CreateMember(ctx context.Context, leadMS *managedSess
 		tc.mu.Unlock()
 		return agent.TeamMemberInfo{}, fmt.Errorf("team lead session is not initialized")
 	}
+	if !humanInitiated && !ts.allowCreateMembers {
+		tc.mu.Unlock()
+		return agent.TeamMemberInfo{}, fmt.Errorf("creating or adopting Team Members is disabled for this Team Lead (allowCreateMembers=false); coordinate only the user-attached Team Members shown in team_status, or ask the user to attach another chat via '+ Attach Chat' / '/team attach'")
+	}
+	if adoptID != "" {
+		if saved, ok := ts.savedMemberMeta[adoptID]; ok {
+			if rawName == "" && saved.Name != "" {
+				rawName = saved.Name
+			}
+			if rawDesc == "" && saved.Description != "" {
+				rawDesc = saved.Description
+			}
+		}
+	}
+	roleSlug := sanitizeMemberSlug(rawName)
 	reqPlan := ts.requirePlanBeforeEdits
 	teamID := ts.teamID
 	// Ensure unique role name within this team.
@@ -816,10 +1105,11 @@ func (tc *teamCoordinator) CreateMember(ctx context.Context, leadMS *managedSess
 			return agent.TeamMemberInfo{}, fmt.Errorf("team lead cannot adopt itself as a Team Member")
 		}
 		tc.mu.Lock()
-		_, adoptIsLead := tc.teams[adoptID]
+		adoptTS := tc.teams[adoptID]
+		adoptIsActiveLead := adoptTS != nil && (adoptTS.active || len(adoptTS.members) > 0)
 		existingAdoptLease := tc.leasedBy[adoptID]
 		tc.mu.Unlock()
-		if adoptIsLead {
+		if adoptIsActiveLead {
 			return agent.TeamMemberInfo{}, fmt.Errorf("cannot adopt another Team Lead session")
 		}
 		if existingAdoptLease != nil {
@@ -845,6 +1135,11 @@ func (tc *teamCoordinator) CreateMember(ctx context.Context, leadMS *managedSess
 		if !tc.isWorkspaceGranted(leadMS.id, ws.Key()) {
 			return agent.TeamMemberInfo{}, fmt.Errorf("workspace %q is not granted to this Team Lead; grant the project first", ws.Root)
 		}
+		tc.mu.Lock()
+		if inactiveTS := tc.teams[adoptID]; inactiveTS != nil && !inactiveTS.active && len(inactiveTS.members) == 0 {
+			delete(tc.teams, adoptID)
+		}
+		tc.mu.Unlock()
 		memberMS = adopted
 	} else {
 		targetRoot := strings.TrimSpace(req.WorkspaceRoot)
@@ -917,9 +1212,14 @@ func (tc *teamCoordinator) CreateMember(ctx context.Context, leadMS *managedSess
 		// Inherit approval mode ONLY when creating inside Team Lead's own
 		// workspace (never escalate privileges onto a separate project).
 		inheritYolo := wsKey == leadMS.workspaceKey() && leadMS.eng.Runner.ApprovalMode() == agent.ApprovalYolo
-		chatCfg, cfgErr := buildMemberChatSettings(leadMerged, req.Orchestrator, req.Provider, req.Model, req.ModeRoutes)
+		targetMerged := leadMerged
+		if wsDocs, _, relDocs, dErr := tc.srv.openSettingsDocs(ctx, config.ScopeGlobal, ws.HostID, ws.Root); dErr == nil && wsDocs != nil {
+			targetMerged = wsDocs.Merged()
+			relDocs()
+		}
+		chatCfg, cfgErr := buildMemberChatSettings(leadMS, targetMerged, req.Orchestrator, req.Provider, req.Model, req.ModeRoutes, req.SystemPrompt)
 		if cfgErr != nil {
-			return agent.TeamMemberInfo{}, fmt.Errorf("configure Team Member model: %w", cfgErr)
+			return agent.TeamMemberInfo{}, fmt.Errorf("configure Team Member model/prompt: %w", cfgErr)
 		}
 		title := fmt.Sprintf("[Team] %s", roleSlug)
 		opened, _, oErr := tc.srv.openManagedSession(ctx, openManagedParams{
@@ -936,8 +1236,8 @@ func (tc *teamCoordinator) CreateMember(ctx context.Context, leadMS *managedSess
 		memberMS = opened
 		createdNew = true
 	} else {
-		// Adopted session: apply mode/model/Orchestrator adjustments under member's opMu.
-		if err := applyMemberConfiguration(ctx, memberMS, parsedMode, req.Orchestrator, req.Provider, req.Model, req.ModeRoutes); err != nil {
+		// Adopted session: apply mode/model/Orchestrator/prompt adjustments under member's opMu.
+		if err := applyMemberConfiguration(ctx, memberMS, parsedMode, req.Orchestrator, req.Provider, req.Model, req.ModeRoutes, req.SystemPrompt); err != nil {
 			return agent.TeamMemberInfo{}, err
 		}
 	}
@@ -971,11 +1271,13 @@ func (tc *teamCoordinator) CreateMember(ctx context.Context, leadMS *managedSess
 		cleanupAbortedMember()
 		return agent.TeamMemberInfo{}, fmt.Errorf("project %s was locked concurrently by another Team Lead", ws.Root)
 	}
+	desc := sanitizeMemberDescription(rawDesc, req.RoleCharter)
 	tc.genSeq++
 	lease := &memberLease{
 		leadID:         leadMS.id,
 		memberID:       memberMS.id,
 		name:           roleSlug,
+		description:    desc,
 		wsKey:          wsKey,
 		hostID:         ws.HostID,
 		root:           ws.Root,
@@ -983,6 +1285,11 @@ func (tc *teamCoordinator) CreateMember(ctx context.Context, leadMS *managedSess
 		leaseGen:       tc.genSeq,
 	}
 	ts.members[memberMS.id] = lease
+	ts.savedMemberMeta[memberMS.id] = session.TeamMemberSnapshot{
+		SessionID:   memberMS.id,
+		Name:        roleSlug,
+		Description: desc,
+	}
 	tc.leasedBy[memberMS.id] = lease
 	tc.projectLocks[wsKey] = leadMS.id
 	if _, ok := tc.projectTurnGates[wsKey]; !ok {
@@ -997,6 +1304,7 @@ func (tc *teamCoordinator) CreateMember(ctx context.Context, leadMS *managedSess
 	memberMS.mu.Unlock()
 
 	tc.persistTeamState(leadMS)
+	tc.refreshLeadRosterPrompt(leadMS)
 	info := tc.memberInfoSnapshot(memberMS, lease)
 	leadMS.emitCurrentStatus()
 	memberMS.emitCurrentStatus()
@@ -1061,11 +1369,26 @@ func (tc *teamCoordinator) ConfigureMember(ctx context.Context, leadMS *managedS
 		return agent.TeamMemberInfo{}, fmt.Errorf("plan approval required before switching member %q to %s: keep member in 'plan' mode to write a plan under docs/plans/ or .sagittarius/team/, inspect the file, and call team_configure_member with approve_plan_path", lease.name, targetMode.String())
 	}
 
-	if err := applyMemberConfiguration(ctx, memberMS, targetMode, req.Orchestrator, req.Provider, req.Model, req.ModeRoutes); err != nil {
+	if err := applyMemberConfiguration(ctx, memberMS, targetMode, req.Orchestrator, req.Provider, req.Model, req.ModeRoutes, req.SystemPrompt); err != nil {
 		return agent.TeamMemberInfo{}, err
 	}
 
+	rosterChanged := false
 	tc.mu.Lock()
+	if req.Description != nil {
+		nextDesc := sanitizeMemberDescription(*req.Description, "")
+		if lease.description != nextDesc {
+			lease.description = nextDesc
+			if ts := tc.teams[leadMS.id]; ts != nil {
+				ts.savedMemberMeta[lease.memberID] = session.TeamMemberSnapshot{
+					SessionID:   lease.memberID,
+					Name:        lease.name,
+					Description: lease.description,
+				}
+			}
+			rosterChanged = true
+		}
+	}
 	if req.NewTask {
 		lease.planApproved = false
 		lease.approvedPlanPath = ""
@@ -1078,9 +1401,49 @@ func (tc *teamCoordinator) ConfigureMember(ctx context.Context, leadMS *managedS
 	}
 	tc.mu.Unlock()
 
+	if rosterChanged {
+		tc.persistTeamState(leadMS)
+		tc.refreshLeadRosterPrompt(leadMS)
+	}
 	leadMS.emitCurrentStatus()
 	memberMS.emitCurrentStatus()
 	return tc.memberInfoSnapshot(memberMS, lease), nil
+}
+
+func (tc *teamCoordinator) UpdateMemberMeta(leadMS *managedSession, memberID, rawName string, rawDesc *string) error {
+	if err := requireLeadMode(leadMS); err != nil {
+		return err
+	}
+	tc.mu.Lock()
+	ts := tc.teams[leadMS.id]
+	if ts == nil {
+		tc.mu.Unlock()
+		return fmt.Errorf("team lead session is not initialized")
+	}
+	lease := ts.members[strings.TrimSpace(memberID)]
+	if lease == nil {
+		tc.mu.Unlock()
+		return fmt.Errorf("unknown Team Member %q", memberID)
+	}
+	if strings.TrimSpace(rawName) != "" {
+		slug := sanitizeMemberSlug(rawName)
+		lease.name = uniqueMemberNameLocked(ts, slug, lease.memberID)
+	}
+	if rawDesc != nil {
+		lease.description = sanitizeMemberDescription(*rawDesc, "")
+	}
+	ts.savedMemberMeta[lease.memberID] = session.TeamMemberSnapshot{
+		SessionID:   lease.memberID,
+		Name:        lease.name,
+		Description: lease.description,
+	}
+	memberSessID := lease.memberID
+	tc.mu.Unlock()
+
+	tc.persistTeamState(leadMS)
+	tc.refreshLeadRosterPrompt(leadMS)
+	tc.emitStatusForSessions([]string{memberSessID, leadMS.id})
+	return nil
 }
 
 // Send dispatches a prompt (or answers a pending ask_user interaction) on a
@@ -1330,6 +1693,12 @@ func (tc *teamCoordinator) answerMemberAsk(
 	askID := strings.TrimSpace(req.InteractionID)
 	kind, ok := memberMS.PendingInteractionKind(askID)
 	if !ok || kind != protocol.InteractionAsk {
+		tc.mu.Lock()
+		if lease.activeTurn != nil && lease.activeTurn.activeAskID == askID {
+			lease.activeTurn.question = nil
+			lease.activeTurn.activeAskID = ""
+		}
+		tc.mu.Unlock()
 		return agent.TeamSendResult{}, fmt.Errorf("unknown or already-resolved member question %q", askID)
 	}
 	ansText := strings.TrimSpace(req.Answer)
@@ -1417,6 +1786,27 @@ func (tc *teamCoordinator) Wait(ctx context.Context, leadMS *managedSession, req
 		filterSet[strings.ToLower(strings.TrimSpace(id))] = true
 	}
 
+	type watchedMember struct {
+		id   string
+		name string
+		gen  uint64
+	}
+	tc.mu.Lock()
+	initTS := tc.teams[leadMS.id]
+	if initTS == nil {
+		tc.mu.Unlock()
+		return agent.TeamWaitResult{}, fmt.Errorf("team lead session is not active")
+	}
+	watched := make([]watchedMember, 0, len(initTS.members))
+	for _, m := range initTS.members {
+		if len(filterSet) > 0 && !filterSet[strings.ToLower(m.memberID)] && !filterSet[strings.ToLower(m.name)] {
+			continue
+		}
+		watched = append(watched, watchedMember{id: m.memberID, name: m.name, gen: m.leaseGen})
+	}
+	sort.Slice(watched, func(i, j int) bool { return watched[i].name < watched[j].name })
+	tc.mu.Unlock()
+
 	for {
 		tc.mu.Lock()
 		ts := tc.teams[leadMS.id]
@@ -1428,17 +1818,20 @@ func (tc *teamCoordinator) Wait(ctx context.Context, leadMS *managedSession, req
 		var items []agent.TeamWaitItem
 		runningCount := 0
 		readyCount := 0
+		var activeLeases []*memberLease
 
-		memberList := make([]*memberLease, 0, len(ts.members))
-		for _, m := range ts.members {
-			if len(filterSet) > 0 && !filterSet[strings.ToLower(m.memberID)] && !filterSet[strings.ToLower(m.name)] {
+		for _, w := range watched {
+			m := ts.members[w.id]
+			if m == nil || m.leaseGen != w.gen {
+				readyCount++
+				items = append(items, agent.TeamWaitItem{
+					MemberID:   w.id,
+					MemberName: w.name,
+					Status:     "taken_over_by_user",
+				})
 				continue
 			}
-			memberList = append(memberList, m)
-		}
-		sort.Slice(memberList, func(i, j int) bool { return memberList[i].name < memberList[j].name })
-
-		for _, m := range memberList {
+			activeLeases = append(activeLeases, m)
 			item := snapshotWaitItemLocked(m)
 			if item.Status == "running" || item.Status == "waiting_approval" {
 				runningCount++
@@ -1447,9 +1840,9 @@ func (tc *teamCoordinator) Wait(ctx context.Context, leadMS *managedSession, req
 			}
 			items = append(items, item)
 		}
-		doneWaiting := len(memberList) == 0 || runningCount == 0 || (!waitAll && readyCount > 0)
+		doneWaiting := len(watched) == 0 || runningCount == 0 || (!waitAll && readyCount > 0)
 		if doneWaiting {
-			for _, m := range memberList {
+			for _, m := range activeLeases {
 				if m.activeTurn != nil && !m.activeTurn.running && m.activeTurn.question == nil {
 					m.activeTurn.reported = true
 				}
@@ -1501,6 +1894,7 @@ func (tc *teamCoordinator) ReleaseMember(_ context.Context, leadMS *managedSessi
 
 	var targetIDs []string
 	var affectedWS []string
+	var detachedConfirmIDs []string
 	wsSeen := make(map[string]bool)
 
 	tc.mu.Lock()
@@ -1516,6 +1910,7 @@ func (tc *teamCoordinator) ReleaseMember(_ context.Context, leadMS *managedSessi
 			if !req.StopOnly {
 				tc.genSeq++
 				m.leaseGen = tc.genSeq
+				detachedConfirmIDs = append(detachedConfirmIDs, m.drainMirroredConfirmsLocked()...)
 				delete(ts.members, mid)
 				delete(tc.leasedBy, mid)
 				if !wsSeen[m.wsKey] {
@@ -1534,6 +1929,9 @@ func (tc *teamCoordinator) ReleaseMember(_ context.Context, leadMS *managedSessi
 	if len(targetIDs) == 0 && !releaseAll {
 		return fmt.Errorf("unknown Team Member %q", ref)
 	}
+	if !req.StopOnly {
+		tc.emitDetachedConfirms(leadMS.id, detachedConfirmIDs, "released")
+	}
 	for _, mid := range targetIDs {
 		if ms, err := tc.srv.lookupSession(mid); err == nil {
 			ms.CancelTurn("")
@@ -1544,6 +1942,7 @@ func (tc *teamCoordinator) ReleaseMember(_ context.Context, leadMS *managedSessi
 	}
 	if !req.StopOnly {
 		tc.persistTeamState(leadMS)
+		tc.refreshLeadRosterPrompt(leadMS)
 	}
 	tc.emitStatusForSessions(append(targetIDs, leadMS.id))
 	for _, wsKey := range affectedWS {
@@ -1567,6 +1966,7 @@ func (tc *teamCoordinator) TakeOver(_ context.Context, in protocol.TeamTakeOverP
 		}
 		wsKey := ws.Key()
 		var notifyIDs []string
+		var detachedConfirmIDs []string
 		tc.mu.Lock()
 		leadID := tc.projectLocks[wsKey]
 		if leadID != "" {
@@ -1578,6 +1978,7 @@ func (tc *teamCoordinator) TakeOver(_ context.Context, in protocol.TeamTakeOverP
 						m.cancelQueuedLocked()
 						tc.genSeq++
 						m.leaseGen = tc.genSeq
+						detachedConfirmIDs = append(detachedConfirmIDs, m.drainMirroredConfirmsLocked()...)
 						delete(ts.members, mid)
 						delete(tc.leasedBy, mid)
 						notifyIDs = append(notifyIDs, mid)
@@ -1587,6 +1988,7 @@ func (tc *teamCoordinator) TakeOver(_ context.Context, in protocol.TeamTakeOverP
 			}
 		}
 		tc.mu.Unlock()
+		tc.emitDetachedConfirms(leadID, detachedConfirmIDs, "takeover")
 		for _, id := range notifyIDs {
 			if id == leadID {
 				continue
@@ -1603,6 +2005,7 @@ func (tc *teamCoordinator) TakeOver(_ context.Context, in protocol.TeamTakeOverP
 		if leadID != "" {
 			if leadMS, err := tc.srv.lookupSession(leadID); err == nil {
 				tc.persistTeamState(leadMS)
+				tc.refreshLeadRosterPrompt(leadMS)
 			}
 		}
 		tc.emitStatusForSessions(notifyIDs)
@@ -1617,6 +2020,7 @@ func (tc *teamCoordinator) TakeOver(_ context.Context, in protocol.TeamTakeOverP
 	}
 
 	var leadID, wsKey string
+	var detachedConfirmIDs []string
 	tc.mu.Lock()
 	lease := tc.leasedBy[sid]
 	if lease != nil {
@@ -1625,6 +2029,7 @@ func (tc *teamCoordinator) TakeOver(_ context.Context, in protocol.TeamTakeOverP
 		wsKey = lease.wsKey
 		tc.genSeq++
 		lease.leaseGen = tc.genSeq
+		detachedConfirmIDs = lease.drainMirroredConfirmsLocked()
 		delete(tc.leasedBy, sid)
 		if ts := tc.teams[leadID]; ts != nil {
 			delete(ts.members, sid)
@@ -1634,6 +2039,8 @@ func (tc *teamCoordinator) TakeOver(_ context.Context, in protocol.TeamTakeOverP
 	}
 	tc.mu.Unlock()
 
+	tc.emitDetachedConfirms(leadID, detachedConfirmIDs, "takeover")
+
 	if in.CancelTurn {
 		ms.CancelTurn("")
 	}
@@ -1642,6 +2049,10 @@ func (tc *teamCoordinator) TakeOver(_ context.Context, in protocol.TeamTakeOverP
 	ms.mu.Unlock()
 
 	if leadID != "" {
+		if leadMS, err := tc.srv.lookupSession(leadID); err == nil {
+			tc.persistTeamState(leadMS)
+			tc.refreshLeadRosterPrompt(leadMS)
+		}
 		tc.emitStatusForSessions([]string{leadID})
 	}
 	if wsKey != "" {
@@ -1830,6 +2241,30 @@ func (tc *teamCoordinator) OnMemberAskRequested(memberID string, payload protoco
 	}
 }
 
+// OnMemberAskResolved clears a pending member ask_user prompt when it resolves,
+// times out, or cancels so team_wait / team_send never report an expired question.
+func (tc *teamCoordinator) OnMemberAskResolved(memberID, interactionID string) {
+	if tc == nil || memberID == "" {
+		return
+	}
+	var leadID string
+	tc.mu.Lock()
+	if lease := tc.leasedBy[memberID]; lease != nil && lease.activeTurn != nil {
+		if interactionID == "" || lease.activeTurn.activeAskID == interactionID {
+			lease.activeTurn.question = nil
+			lease.activeTurn.activeAskID = ""
+			leadID = lease.leadID
+			if ts := tc.teams[leadID]; ts != nil {
+				ts.broadcastLocked()
+			}
+		}
+	}
+	tc.mu.Unlock()
+	if leadID != "" {
+		tc.emitStatusForSessions([]string{leadID})
+	}
+}
+
 // OnMemberConfirmRequested bubbles a human-only ConfirmTool interaction from a
 // leased member onto the Team Lead's status snapshot and live event stream.
 func (tc *teamCoordinator) OnMemberConfirmRequested(memberID, _ string, payload protocol.InteractionPayload) {
@@ -1842,7 +2277,11 @@ func (tc *teamCoordinator) OnMemberConfirmRequested(memberID, _ string, payload 
 	if lease != nil {
 		leadID = lease.leadID
 		memberName = lease.name
-		lease.pendingConfirmCount++
+		if lease.mirroredConfirms == nil {
+			lease.mirroredConfirms = make(map[string]struct{})
+		}
+		lease.mirroredConfirms[payload.InteractionID] = struct{}{}
+		lease.pendingConfirmCount = len(lease.mirroredConfirms)
 		if ts := tc.teams[leadID]; ts != nil {
 			ts.broadcastLocked()
 		}
@@ -1876,13 +2315,18 @@ func (tc *teamCoordinator) OnMemberConfirmResolved(memberID, interactionID, deci
 	tc.mu.Lock()
 	lease := tc.leasedBy[memberID]
 	var leadID string
+	var wasMirrored bool
 	if lease != nil {
-		leadID = lease.leadID
-		if lease.pendingConfirmCount > 0 {
-			lease.pendingConfirmCount--
+		if _, ok := lease.mirroredConfirms[interactionID]; ok {
+			delete(lease.mirroredConfirms, interactionID)
+			wasMirrored = true
 		}
-		if ts := tc.teams[leadID]; ts != nil {
-			ts.broadcastLocked()
+		lease.pendingConfirmCount = len(lease.mirroredConfirms)
+		if wasMirrored {
+			leadID = lease.leadID
+			if ts := tc.teams[leadID]; ts != nil {
+				ts.broadcastLocked()
+			}
 		}
 	}
 	tc.mu.Unlock()
@@ -1898,6 +2342,25 @@ func (tc *teamCoordinator) OnMemberConfirmResolved(memberID, interactionID, deci
 		})
 		leadMS.emitCurrentStatus()
 	}
+}
+
+func (tc *teamCoordinator) emitDetachedConfirms(leadID string, ids []string, by string) {
+	if tc == nil || leadID == "" || len(ids) == 0 {
+		return
+	}
+	leadMS, err := tc.srv.lookupSession(leadID)
+	if err != nil {
+		return
+	}
+	for _, id := range ids {
+		leadMS.emit(protocol.Event{
+			Type:          protocol.EventInteractionResolved,
+			InteractionID: id,
+			Decision:      protocol.DecisionDeny,
+			AnsweredBy:    by,
+		})
+	}
+	leadMS.emitCurrentStatus()
 }
 
 // OnSessionClosing cleans up all Team Lead state, member leases, and project
@@ -1939,11 +2402,15 @@ func (tc *teamCoordinator) OnSessionClosing(sessionID string) {
 		delete(tc.teams, sessionID)
 	}
 	// Case 2: closing session was a leased Team Member.
+	var closedMemberLeadID string
+	var closedConfirmIDs []string
 	if lease, ok := tc.leasedBy[sessionID]; ok {
 		lease.cancelQueuedLocked()
 		tc.genSeq++
 		lease.leaseGen = tc.genSeq
+		closedConfirmIDs = lease.drainMirroredConfirmsLocked()
 		delete(tc.leasedBy, sessionID)
+		closedMemberLeadID = lease.leadID
 		notifySessions = append(notifySessions, lease.leadID)
 		if !wsSeen[lease.wsKey] {
 			wsSeen[lease.wsKey] = true
@@ -1956,6 +2423,14 @@ func (tc *teamCoordinator) OnSessionClosing(sessionID string) {
 		}
 	}
 	tc.mu.Unlock()
+
+	if closedMemberLeadID != "" {
+		tc.emitDetachedConfirms(closedMemberLeadID, closedConfirmIDs, "closed")
+		if leadMS, err := tc.srv.lookupSession(closedMemberLeadID); err == nil {
+			tc.persistTeamState(leadMS)
+			tc.refreshLeadRosterPrompt(leadMS)
+		}
+	}
 
 	for _, mid := range cancelMembers {
 		if ms, err := tc.srv.lookupSession(mid); err == nil {
@@ -2005,6 +2480,7 @@ func (tc *teamCoordinator) EnrichStatus(ms *managedSession, snap *protocol.Statu
 		isLead          bool
 		teamID          string
 		reqPlan         bool
+		allowCreate     bool
 		turnsUsed       int
 		maxTurns        int
 		grants          []teamGrant
@@ -2019,6 +2495,7 @@ func (tc *teamCoordinator) EnrichStatus(ms *managedSession, snap *protocol.Statu
 		isLead = true
 		teamID = ts.teamID
 		reqPlan = ts.requirePlanBeforeEdits
+		allowCreate = ts.allowCreateMembers
 		turnsUsed = ts.memberTurnsUsed
 		maxTurns = ts.maxMemberTurns
 		grants = make([]teamGrant, 0, len(ts.grants))
@@ -2109,6 +2586,7 @@ func (tc *teamCoordinator) EnrichStatus(ms *managedSession, snap *protocol.Statu
 		protoMembers = append(protoMembers, protocol.TeamMemberSummary{
 			SessionID:        info.MemberID,
 			Name:             info.Name,
+			Description:      info.Description,
 			Title:            info.Title,
 			HostID:           info.HostID,
 			Root:             info.Root,
@@ -2116,6 +2594,7 @@ func (tc *teamCoordinator) EnrichStatus(ms *managedSession, snap *protocol.Statu
 			Provider:         info.Provider,
 			Model:            info.Model,
 			Orchestrator:     info.Orchestrator,
+			SystemPrompt:     info.SystemPrompt,
 			State:            info.State,
 			PlanApproved:     info.PlanApproved,
 			ApprovedPlanPath: info.ApprovedPlanPath,
@@ -2126,6 +2605,7 @@ func (tc *teamCoordinator) EnrichStatus(ms *managedSession, snap *protocol.Statu
 	snap.Team = &protocol.TeamLeadStatus{
 		TeamID:                 teamID,
 		RequirePlanBeforeEdits: reqPlan,
+		AllowCreateMembers:     allowCreate,
 		MemberTurnsUsed:        turnsUsed,
 		MaxMemberTurns:         maxTurns,
 		Grants:                 protoGrants,
@@ -2156,6 +2636,7 @@ func (tc *teamCoordinator) ToolStatus(leadMS *managedSession) (agent.TeamStatusR
 		members = append(members, agent.TeamMemberInfo{
 			MemberID:         m.SessionID,
 			Name:             m.Name,
+			Description:      m.Description,
 			Title:            m.Title,
 			HostID:           m.HostID,
 			Root:             m.Root,
@@ -2163,6 +2644,7 @@ func (tc *teamCoordinator) ToolStatus(leadMS *managedSession) (agent.TeamStatusR
 			Provider:         m.Provider,
 			Model:            m.Model,
 			Orchestrator:     m.Orchestrator,
+			SystemPrompt:     m.SystemPrompt,
 			State:            m.State,
 			PlanApproved:     m.PlanApproved,
 			ApprovedPlanPath: m.ApprovedPlanPath,
@@ -2172,6 +2654,7 @@ func (tc *teamCoordinator) ToolStatus(leadMS *managedSession) (agent.TeamStatusR
 	return agent.TeamStatusResult{
 		TeamID:                 snap.Team.TeamID,
 		RequirePlanBeforeEdits: snap.Team.RequirePlanBeforeEdits,
+		AllowCreateMembers:     snap.Team.AllowCreateMembers,
 		MemberTurnsUsed:        snap.Team.MemberTurnsUsed,
 		MaxMemberTurns:         snap.Team.MaxMemberTurns,
 		Grants:                 grants,
@@ -2343,10 +2826,14 @@ func (tc *teamCoordinator) memberInfoSnapshot(memberMS *managedSession, lease *m
 
 	orchActive, _, _, _ := memberMS.app.OrchestratorStatus()
 	tc.mu.Lock()
+	memberName := lease.name
+	memberDesc := lease.description
 	planApproved := lease.planApproved
 	approvedPath := lease.approvedPlanPath
 	scratchRel := lease.teamScratchRel
 	if l := tc.leasedBy[memberMS.id]; l != nil {
+		memberName = l.name
+		memberDesc = l.description
 		planApproved = l.planApproved
 		approvedPath = l.approvedPlanPath
 		scratchRel = l.teamScratchRel
@@ -2358,7 +2845,8 @@ func (tc *teamCoordinator) memberInfoSnapshot(memberMS *managedSession, lease *m
 
 	return agent.TeamMemberInfo{
 		MemberID:         memberMS.id,
-		Name:             lease.name,
+		Name:             memberName,
+		Description:      memberDesc,
 		Title:            memberMS.liveTitle(),
 		HostID:           lease.hostID,
 		Root:             lease.root,
@@ -2367,6 +2855,7 @@ func (tc *teamCoordinator) memberInfoSnapshot(memberMS *managedSession, lease *m
 		Provider:         config.ProviderDisplayID(memberMS.eng.Runner.ActiveProviderID()),
 		Model:            memberMS.eng.Runner.Model(),
 		Orchestrator:     orchActive,
+		SystemPrompt:     memberMS.eng.Runner.EffectivePersonaPreset(),
 		State:            state,
 		PlanApproved:     planApproved,
 		ApprovedPlanPath: approvedPath,
@@ -2429,10 +2918,16 @@ func (s *Server) handleTeamConfigure(ctx context.Context, raw json.RawMessage) (
 		}
 	}
 	if strings.TrimSpace(in.AttachSessionID) != "" {
-		if _, err := s.team.CreateMember(ctx, ms, agent.TeamCreateMemberReq{
+		if _, err := s.team.createOrAttachMember(ctx, ms, agent.TeamCreateMemberReq{
 			Name:           in.AttachRoleName,
+			Description:    in.AttachRoleDescription,
 			AdoptSessionID: in.AttachSessionID,
-		}); err != nil {
+		}, true); err != nil {
+			return nil, err
+		}
+	}
+	if strings.TrimSpace(in.UpdateMemberID) != "" {
+		if err := s.team.UpdateMemberMeta(ms, in.UpdateMemberID, in.UpdateMemberName, in.UpdateMemberDescription); err != nil {
 			return nil, err
 		}
 	}
@@ -2445,6 +2940,11 @@ func (s *Server) handleTeamConfigure(ctx context.Context, raw json.RawMessage) (
 	}
 	if in.RequirePlanBeforeEdits != nil {
 		if err := s.team.SetRequirePlanBeforeEdits(ms, *in.RequirePlanBeforeEdits); err != nil {
+			return nil, err
+		}
+	}
+	if in.AllowCreateMembers != nil {
+		if err := s.team.SetAllowCreateMembers(ms, *in.AllowCreateMembers); err != nil {
 			return nil, err
 		}
 	}
@@ -2506,20 +3006,22 @@ func isProjectWriteSlashOp(path []string) bool {
 		return false
 	}
 	switch strings.ToLower(strings.TrimSpace(path[0])) {
-	case "undo", "proceed", "goal", "init", "run":
+	case "undo", "proceed", "goal", "init", "run", "export":
 		return true
 	case "grill":
-		return len(path) > 1 && strings.EqualFold(strings.TrimSpace(path[1]), "done")
+		return len(path) > 1 && (strings.EqualFold(strings.TrimSpace(path[1]), "done") || strings.EqualFold(strings.TrimSpace(path[1]), "finish"))
+	case "chat":
+		return len(path) > 1 && (strings.EqualFold(strings.TrimSpace(path[1]), "share") || strings.EqualFold(strings.TrimSpace(path[1]), "debug"))
 	default:
 		return false
 	}
 }
 
-func uniqueMemberNameLocked(ts *teamState, base, adoptID string) string {
+func uniqueMemberNameLocked(ts *teamState, base, excludeMemberID string) string {
 	taken := make(map[string]bool, len(ts.members))
 	for mid, m := range ts.members {
-		if adoptID != "" && mid == adoptID {
-			return m.name
+		if excludeMemberID != "" && mid == excludeMemberID {
+			continue
 		}
 		taken[m.name] = true
 	}
@@ -2535,39 +3037,104 @@ func uniqueMemberNameLocked(ts *teamState, base, adoptID string) string {
 	return base + "-" + uuid.New().String()[:4]
 }
 
-func buildMemberChatSettings(effective *config.Settings, orch *bool, prov, model string, modeRoutes map[string]string) (*config.Settings, error) {
+func resolveMemberSystemPromptConfig(leadMS *managedSession, rawPrompt string) (*config.SagittariusSystemPromptConfig, error) {
+	sp := strings.TrimSpace(rawPrompt)
+	switch strings.ToLower(sp) {
+	case "", "clear", "reset", "default":
+		return nil, nil
+	}
+	if preset, ok := config.LookupPreset(sp); ok {
+		return &config.SagittariusSystemPromptConfig{
+			Personality: config.CanonicalPersonalityID(preset.Personality),
+			Variant:     config.CanonicalVariant(preset.Variant),
+		}, nil
+	}
+	name, err := customprompt.NormalizeName(sp)
+	if err != nil {
+		return nil, fmt.Errorf("unknown system_prompt %q", sp)
+	}
+	if leadMS != nil && leadMS.app != nil {
+		if _, lErr := leadMS.app.LoadCustomPrompt(name); lErr != nil {
+			return nil, fmt.Errorf("unknown custom system_prompt %q: %w", name, lErr)
+		}
+	}
+	return &config.SagittariusSystemPromptConfig{Custom: name}, nil
+}
+
+func buildMemberChatSettings(leadMS *managedSession, effective *config.Settings, orch *bool, prov, model string, modeRoutes map[string]string, sysPrompt string) (*config.Settings, error) {
 	s := &config.Settings{}
 	hasAny := false
-	if orch != nil {
-		config.SetOrchestratorEnabled(s, *orch)
+	if spCfg, err := resolveMemberSystemPromptConfig(leadMS, sysPrompt); err != nil {
+		return nil, err
+	} else if spCfg != nil {
+		if s.Sagittarius == nil {
+			s.Sagittarius = &config.SagittariusSettings{}
+		}
+		s.Sagittarius.SystemPrompt = spCfg
 		hasAny = true
 	}
 	p := config.NormalizeProviderID(prov)
 	m := strings.TrimSpace(model)
-	if m != "" {
-		if p == "" && effective != nil {
-			p = config.NormalizeProviderID(effective.ActiveProvider())
+	if p == "" && m != "" {
+		spProv, spMod := splitProviderModelSpec(m, effective)
+		if spProv != "" {
+			p = spProv
+			m = spMod
 		}
-		if p != "" {
-			if err := provider.WriteActiveModel(s, p, m); err != nil {
-				return nil, err
+	}
+	if m != "" {
+		if effective != nil {
+			vp, vm, vErr := provider.ValidateModelSelection(effective, p, m)
+			if vErr != nil {
+				return nil, vErr
 			}
-		} else {
-			if s.Sagittarius == nil {
-				s.Sagittarius = &config.SagittariusSettings{}
+			p = vp
+			m = vm
+		} else if p == "" {
+			return nil, fmt.Errorf("provider is required when configuring model %q", m)
+		}
+		if err := provider.WriteActiveModel(s, p, m); err != nil {
+			return nil, err
+		}
+		if orch == nil && len(modeRoutes) == 0 {
+			config.SetOrchestratorEnabled(s, false)
+		}
+		hasAny = true
+	} else if p != "" {
+		if effective != nil {
+			if _, epErr := provider.ResolveEndpointForProvider(effective, p); epErr != nil {
+				return nil, epErr
 			}
-			s.Sagittarius.DefaultModel = m
+		}
+		if err := provider.SetActiveProvider(s, p); err != nil {
+			return nil, err
 		}
 		hasAny = true
 	}
 	for modeKey, spec := range modeRoutes {
 		mk := strings.ToLower(strings.TrimSpace(modeKey))
+		parsedMk, mErr := modes.ParseMode(mk)
+		if mErr != nil || parsedMk == modes.ModeTeamLead {
+			return nil, fmt.Errorf("invalid mode_routes key %q (want ask, plan, agent, or debug)", modeKey)
+		}
 		rp, rm := splitProviderModelSpec(spec, effective)
 		if rm != "" {
-			if err := config.SetModeOverride(s, mk, rp, rm); err == nil {
-				hasAny = true
+			if effective != nil {
+				vp, vm, vErr := provider.ValidateModelSelection(effective, rp, rm)
+				if vErr != nil {
+					return nil, fmt.Errorf("mode_routes[%s]: %w", mk, vErr)
+				}
+				rp, rm = vp, vm
 			}
+			if err := config.SetModeOverride(s, parsedMk.String(), rp, rm); err != nil {
+				return nil, err
+			}
+			hasAny = true
 		}
+	}
+	if orch != nil {
+		config.SetOrchestratorEnabled(s, *orch)
+		hasAny = true
 	}
 	if !hasAny {
 		return nil, nil
@@ -2620,6 +3187,7 @@ func applyMemberConfiguration(
 	orch *bool,
 	prov, model string,
 	modeRoutes map[string]string,
+	sysPrompt string,
 ) error {
 	if err := memberMS.waitWarmup(ctx); err != nil {
 		return err
@@ -2632,23 +3200,33 @@ func applyMemberConfiguration(
 		effective = memberMS.eng.Docs.Merged()
 	}
 
-	if orch != nil {
-		if _, err := memberMS.app.SetOrchestratorEnabled(ctx, *orch, config.ScopeChat); err != nil {
+	if sp := strings.TrimSpace(sysPrompt); sp != "" {
+		if err := memberMS.app.ApplySystemPromptPresetByLead(ctx, sp); err != nil {
 			return err
 		}
 	}
-	if m := strings.TrimSpace(model); m != "" {
-		p := config.NormalizeProviderID(prov)
+	p := config.NormalizeProviderID(prov)
+	m := strings.TrimSpace(model)
+	if p == "" && m != "" {
+		spProv, spMod := splitProviderModelSpec(m, effective)
+		if spProv != "" {
+			p = spProv
+			m = spMod
+		}
+	}
+	if m != "" || p != "" {
 		if p == "" {
 			p = memberMS.app.ModelPickDialogDeps().CurrentProviderID()
 		}
-		if err := memberMS.app.ModelPickDialogDeps().SelectCurrentModel(ctx, p, m, config.ScopeChat); err != nil {
+		pauseOrch := orch == nil && len(modeRoutes) == 0 && m != ""
+		if err := memberMS.app.SelectModelByLead(ctx, p, m, pauseOrch); err != nil {
 			return err
 		}
 	}
 	curModeName := memberMS.eng.Runner.InteractionMode().String()
 	touchedCurrentModeRoute := false
 	if len(modeRoutes) > 0 {
+		memberMS.eng.Runner.UnpinModel()
 		mDeps := memberMS.app.ModesDialogDeps()
 		for modeKey, spec := range modeRoutes {
 			mk := strings.ToLower(strings.TrimSpace(modeKey))
@@ -2661,6 +3239,14 @@ func applyMemberConfiguration(
 					touchedCurrentModeRoute = true
 				}
 			}
+		}
+	}
+	if orch != nil {
+		if *orch {
+			memberMS.eng.Runner.UnpinModel()
+		}
+		if _, err := memberMS.app.SetOrchestratorEnabled(ctx, *orch, config.ScopeChat); err != nil {
+			return err
 		}
 	}
 	if memberMS.eng.Runner.InteractionMode() != targetMode || touchedCurrentModeRoute {

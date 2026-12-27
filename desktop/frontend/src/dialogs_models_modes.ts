@@ -20,6 +20,7 @@ export type SettingsScope = "chat" | "project" | "global";
 export interface ModelsModesCallbacks {
   root?: string;
   hostId?: string;
+  leasedByTitle?: string;
   onOpenTab?: (tab: "providers" | "general") => void;
   onRegisterUnsavedGuard?: (fn: (() => boolean) | null) => void;
   onNotify?: (msg: string, isError?: boolean) => void;
@@ -334,18 +335,23 @@ function buildScopeSegment(
   projectAvailable: boolean,
   disabled: boolean,
   onChange: (next: SettingsScope) => void,
+  chatLockedTitle = "",
 ): HTMLElement {
   const makeScopeBtn = (val: SettingsScope, label: string): HTMLButtonElement => {
+    const isChatLocked = val === "chat" && chatLockedTitle !== "";
     const b = btn(
       label,
       "sag-prov-scope-btn",
       () => {
-        if (scope === val) return;
+        if (isChatLocked || scope === val) return;
         onChange(val);
       },
-      { "aria-pressed": scope === val ? "true" : "false" },
+      {
+        "aria-pressed": scope === val ? "true" : "false",
+        ...(isChatLocked ? { title: chatLockedTitle } : {}),
+      },
     );
-    b.disabled = disabled;
+    b.disabled = disabled || isChatLocked;
     return b;
   };
   const buttons: HTMLButtonElement[] = [makeScopeBtn("chat", "Chat")];
@@ -562,7 +568,11 @@ export async function renderModelsSettingsTab(
   sessionId: string,
   callbacks?: ModelsModesCallbacks,
 ): Promise<void> {
-  let scope: SettingsScope = "chat";
+  const leasedByTitle = (callbacks?.leasedByTitle ?? "").trim();
+  const chatLockTooltip = leasedByTitle
+    ? `Managed by Team Lead (${leasedByTitle}): click Take Over to edit This Chat`
+    : "";
+  let scope: SettingsScope = leasedByTitle ? "global" : "chat";
   let selectedKey = "";
   let modelFilter = "";
   let busy = false;
@@ -615,11 +625,25 @@ export async function renderModelsSettingsTab(
 
   const renderHeader = (projectAvailable: boolean): void => {
     clearNode(headerSlot);
+    if (leasedByTitle) {
+      headerSlot.appendChild(
+        el("div", {
+          className: "alert alert-info py-2 small mb-2",
+          text: `This chat is currently managed by Team Lead (${leasedByTitle}). Per-chat model settings are locked until released or taken over; Project and Global defaults remain editable.`,
+        }),
+      );
+    }
     const actions: HTMLElement[] = [];
-    const scopeSeg = buildScopeSegment(scope, projectAvailable, busy, (next) => {
-      scope = next;
-      renderAllViews();
-    });
+    const scopeSeg = buildScopeSegment(
+      scope,
+      projectAvailable,
+      busy,
+      (next) => {
+        scope = next;
+        renderAllViews();
+      },
+      chatLockTooltip,
+    );
     if (scopeSeg) actions.push(scopeSeg);
     const manageBtn = btn("Manage in Providers", "btn btn-sm btn-outline-light", () => {
       callbacks?.onOpenTab?.("providers");
@@ -1632,7 +1656,11 @@ export async function renderModesAndSubagentsTab(
   callbacks?: ModelsModesCallbacks,
 ): Promise<void> {
   let subTab: "modes" | "subagents" = initialSubTab;
-  let scope: SettingsScope = "chat";
+  const leasedByTitle = (callbacks?.leasedByTitle ?? "").trim();
+  const chatLockTooltip = leasedByTitle
+    ? `Managed by Team Lead (${leasedByTitle}): click Take Over to edit This Chat`
+    : "";
+  let scope: SettingsScope = leasedByTitle ? "global" : "chat";
   let busy = false;
   let busySlot = "";
   let reloadSeq = 0;
@@ -1736,7 +1764,10 @@ export async function renderModesAndSubagentsTab(
           });
       },
     );
-    toggleBtn.disabled = readOnlyBusy || busy;
+    toggleBtn.disabled = readOnlyBusy || busy || Boolean(leasedByTitle);
+    if (leasedByTitle) {
+      toggleBtn.title = chatLockTooltip;
+    }
 
     readOnlySlot.appendChild(
       el("div", { className: "sag-prov-list mb-3" }, [
@@ -2240,11 +2271,25 @@ export async function renderModesAndSubagentsTab(
 
     // Header
     clearNode(headerSlot);
+    if (leasedByTitle) {
+      headerSlot.appendChild(
+        el("div", {
+          className: "alert alert-info py-2 small mb-2",
+          text: `This chat is currently managed by Team Lead (${leasedByTitle}). Per-chat routing and session posture are locked until released or taken over; Project and Global defaults remain editable.`,
+        }),
+      );
+    }
     const headerActions: HTMLElement[] = [];
-    const scopeSeg = buildScopeSegment(scope, latestData.projectAvailable, busy, (next) => {
-      scope = next;
-      renderAllViews();
-    });
+    const scopeSeg = buildScopeSegment(
+      scope,
+      latestData.projectAvailable,
+      busy,
+      (next) => {
+        scope = next;
+        renderAllViews();
+      },
+      chatLockTooltip,
+    );
     if (scopeSeg) headerActions.push(scopeSeg);
 
     headerSlot.appendChild(

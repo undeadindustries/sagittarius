@@ -137,6 +137,25 @@ func TestCheckLifecycleIdleProgression(t *testing.T) {
 			t.Fatalf("explicit with TCP listener = (%q, %v), want exit", reason, evict)
 		}
 	})
+
+	t.Run("active Google Chat bridged session prevents idle exit", func(t *testing.T) {
+		t.Parallel()
+		s := newLifecycleTestServer(ServerOptions{
+			IdleExitAfter:    idleAfter,
+			IdleExitExplicit: true,
+		})
+		s.gchat = &googleChatSupervisor{
+			srv:              s,
+			bridgedSessionID: "sess-gchat-1",
+		}
+		idleSince := t0
+		if reason, evict := s.checkLifecycle(dl, t0.Add(2*idleAfter), &idleSince); reason != "" || evict {
+			t.Fatalf("bridged Google Chat session = (%q, %v), want empty/false", reason, evict)
+		}
+		if !idleSince.IsZero() {
+			t.Fatalf("idleSince with bridged Google Chat session = %v, want zero", idleSince)
+		}
+	})
 }
 
 func TestCheckLifecycleSocketReplacement(t *testing.T) {

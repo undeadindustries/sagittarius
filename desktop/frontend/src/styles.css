@@ -2033,6 +2033,16 @@ dialog.sag-dialog.sag-dialog-wide .sag-dialog-body {
   border: 1px solid color-mix(in srgb, var(--sag-teal) 35%, var(--sag-border));
 }
 
+.sag-session-gchat-tag {
+  font-size: 0.65rem;
+  font-weight: 600;
+  padding: 0.05rem 0.35rem;
+  border-radius: 0.25rem;
+  background-color: color-mix(in srgb, var(--sag-green) 16%, var(--sag-bg-elevated));
+  color: var(--sag-green);
+  border: 1px solid color-mix(in srgb, var(--sag-green) 38%, transparent);
+}
+
 .sag-mode-pill:hover { color: var(--mode-c, var(--bs-body-color)); }
 
 .sag-mode-pill[aria-pressed="true"],

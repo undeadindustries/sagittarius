@@ -29,6 +29,8 @@ func TestNormalizeName(t *testing.T) {
 		{in: strings.Repeat("a", MaxNameLen+1), wantErr: true},
 		{in: "programmer", wantErr: true},
 		{in: "Sysadmin-Lite", wantErr: true},
+		{in: "team-lead", wantErr: true},
+		{in: "Team-Lead-Lite", wantErr: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.in, func(t *testing.T) {

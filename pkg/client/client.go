@@ -727,10 +727,19 @@ func (c *Client) SessionHistory(ctx context.Context, p protocol.SessionHistoryPa
 
 // Prompt submits a turn and returns its assigned turnId immediately.
 func (c *Client) Prompt(ctx context.Context, sessionID string, content []protocol.ContentBlock) (string, error) {
+	return c.PromptWithMeta(ctx, sessionID, content, "", "")
+}
+
+// PromptWithMeta submits a turn with optional clientID and origin metadata so
+// the daemon can cross-echo prompts to peer subscribers without duplicating
+// the bubble on the originating client.
+func (c *Client) PromptWithMeta(ctx context.Context, sessionID string, content []protocol.ContentBlock, clientID, origin string) (string, error) {
 	var out protocol.PromptResult
 	if err := c.conn.Call(ctx, protocol.MethodSessionPrompt, protocol.PromptParams{
 		SessionID: sessionID,
 		Content:   content,
+		ClientID:  clientID,
+		Origin:    origin,
 	}, &out); err != nil {
 		return "", err
 	}

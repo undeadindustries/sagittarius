@@ -102,7 +102,7 @@ func NormalizeName(name string) (string, error) {
 	case !namePattern.MatchString(n):
 		return "", fmt.Errorf("%w: %q may contain only lowercase letters, digits, and hyphens, and must start with a letter or digit", ErrInvalidName, n)
 	}
-	if _, ok := config.LookupPreset(n); ok {
+	if _, ok := config.LookupPreset(n); ok || n == config.PersonalityTeamLead || n == config.PersonalityTeamLead+"-lite" {
 		return "", fmt.Errorf("%w: %q is a built-in system prompt", ErrInvalidName, n)
 	}
 	return n, nil

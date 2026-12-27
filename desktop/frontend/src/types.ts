@@ -99,6 +99,7 @@ export interface SessionSummary {
   isTeamLead?: boolean;
   leasedBySessionId?: string;
   teamMemberName?: string;
+  googleChatBridged?: boolean;
 }
 
 export interface SessionListParams {
@@ -184,6 +185,29 @@ export interface StatusSnapshot {
   leasedBy?: TeamLeaseInfo;
   /** Active Team Lead holding the workspace write lock on unleased sibling chats. */
   projectLockedBy?: ProjectLockInfo;
+  /** True when this session currently owns the daemon's 1:1 Google Chat DM bridge. */
+  googleChatBridged?: boolean;
+  /** True when global Google Chat bridge settings are configured. */
+  googleChatConfigured?: boolean;
+  /** Live bridge connection state ("off" | "connecting" | "connected" | "reconnecting" | "error"). */
+  googleChatState?: string;
+  /** Latest non-empty Google Chat bridge error when degraded. */
+  googleChatError?: string;
+}
+
+export interface GoogleChatSetParams {
+  sessionId: string;
+  enabled: boolean;
+}
+
+export interface GoogleChatStatusResult {
+  configured: boolean;
+  missingFields?: string[];
+  state: string;
+  spaceId?: string;
+  bridgedSessionId?: string;
+  bridgedTitle?: string;
+  lastError?: string;
 }
 
 export interface TeamWorkspaceGrant {
@@ -196,6 +220,7 @@ export interface TeamWorkspaceGrant {
 export interface TeamMemberSummary {
   sessionId: string;
   name: string;
+  description?: string;
   title?: string;
   hostId?: string;
   root: string;
@@ -203,6 +228,7 @@ export interface TeamMemberSummary {
   provider?: string;
   model?: string;
   orchestrator?: boolean;
+  systemPrompt?: string;
   state: string;
   planApproved?: boolean;
   approvedPlanPath?: string;
@@ -220,6 +246,7 @@ export interface TeamPendingConfirm {
 export interface TeamLeadStatus {
   teamId: string;
   requirePlanBeforeEdits: boolean;
+  allowCreateMembers: boolean;
   memberTurnsUsed: number;
   maxMemberTurns: number;
   grants?: TeamWorkspaceGrant[];
@@ -250,8 +277,13 @@ export interface TeamConfigureParams {
   revokeRoot?: string;
   attachSessionId?: string;
   attachRoleName?: string;
+  attachRoleDescription?: string;
+  updateMemberId?: string;
+  updateMemberName?: string;
+  updateMemberDescription?: string;
   releaseMember?: string;
   requirePlanBeforeEdits?: boolean;
+  allowCreateMembers?: boolean;
 }
 
 export interface TeamConfigureResult {
@@ -303,6 +335,7 @@ export interface SessionHandle {
   isTeamLead?: boolean;
   leasedBySessionId?: string;
   teamMemberName?: string;
+  googleChatBridged?: boolean;
 }
 
 export interface SessionForkParams {
@@ -823,6 +856,7 @@ export interface SystemPromptPresetItem {
 
 export interface PromptsListResult {
   currentId?: string;
+  chatId?: string;
   globalId?: string;
   projectId?: string;
   projectAvailable: boolean;
@@ -964,6 +998,8 @@ export interface DaemonEvent {
   diff?: string;
   scrollbackRole?: string;
   origin?: string;
+  clientId?: string;
+  imageCount?: number;
   dialog?: string;
   status?: StatusSnapshot;
   interaction?: InteractionPayload;

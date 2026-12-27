@@ -115,6 +115,7 @@ export interface PromptsHooksCallbacks {
   onNotify?: (msg: string, isError?: boolean) => void;
   globalDirDisplay?: string | undefined;
   projectDirName?: string | undefined;
+  leasedByTitle?: string | undefined;
 }
 
 /**
@@ -294,27 +295,39 @@ export function hookDisplayTitle(h: HookInfoItem): HookDisplayTitle {
 }
 
 function buildScopeSeg(
-  scope: "global" | "project",
+  scope: "chat" | "project" | "global",
   projectAvailable: boolean,
-  onChange: (next: "global" | "project") => void,
-): HTMLElement | null {
-  if (!projectAvailable) return null;
-  const makeBtn = (val: "global" | "project", label: string): HTMLButtonElement =>
-    btn(
+  onChange: (next: "chat" | "project" | "global") => void,
+  chatLockedTitle = "",
+): HTMLElement {
+  const makeBtn = (val: "chat" | "project" | "global", label: string): HTMLButtonElement => {
+    const isLocked = val === "chat" && chatLockedTitle !== "";
+    const b = btn(
       label,
       "sag-prov-scope-btn",
       () => {
-        if (scope !== val) onChange(val);
+        if (!isLocked && scope !== val) onChange(val);
       },
-      { "aria-pressed": scope === val ? "true" : "false" },
+      {
+        "aria-pressed": scope === val ? "true" : "false",
+        ...(isLocked ? { title: chatLockedTitle } : {}),
+      },
     );
+    b.disabled = isLocked;
+    return b;
+  };
+  const buttons: HTMLElement[] = [makeBtn("chat", "This Chat")];
+  if (projectAvailable) {
+    buttons.push(makeBtn("project", "Project"));
+  }
+  buttons.push(makeBtn("global", "Global"));
   return el(
     "div",
     {
       className: "sag-prov-scope-seg",
       attrs: { role: "group", "aria-label": "Target settings scope" },
     },
-    [makeBtn("global", "Global"), makeBtn("project", "Project")],
+    buttons,
   );
 }
 
@@ -571,13 +584,19 @@ function openCustomPromptModal(opts: CustomPromptModalOptions): void {
 
 function buildProvenanceBadge(
   data: PromptsListResult,
-  scope: "global" | "project",
+  scope: "chat" | "project" | "global",
 ): HTMLElement {
+  if (data.chatId) {
+    return el("span", { className: "badge text-bg-success", text: "Chat override" });
+  }
   if (data.projectId) {
+    if (scope === "chat") {
+      return el("span", { className: "badge text-bg-secondary", text: "Inherited from Project" });
+    }
     return el("span", { className: "badge text-bg-info text-dark", text: "Project override" });
   }
   if (data.globalId) {
-    if (data.projectAvailable && scope === "project") {
+    if (scope !== "global") {
       return el("span", { className: "badge text-bg-secondary", text: "Inherited from Global" });
     }
     return el("span", { className: "badge text-bg-primary", text: "Global override" });
@@ -593,7 +612,11 @@ async function renderSystemPromptsSubTab(
   sessionId: string,
   callbacks?: PromptsHooksCallbacks,
 ): Promise<void> {
-  let scope: "global" | "project" = "project";
+  const leasedByTitle = (callbacks?.leasedByTitle ?? "").trim();
+  const chatLockTooltip = leasedByTitle
+    ? `Managed by Team Lead (${leasedByTitle}): click Take Over to edit This Chat`
+    : "";
+  let scope: "chat" | "project" | "global" = leasedByTitle ? "global" : "chat";
   let reloadSeq = 0;
 
   const notify = (msg: string, isError = false): void => {
@@ -614,7 +637,7 @@ async function renderSystemPromptsSubTab(
     }
     if (seq !== reloadSeq) return;
     clearNode(body);
-    if (!data.projectAvailable) scope = "global";
+    if (!data.projectAvailable && scope === "project") scope = "chat";
 
     const flashBox = el("div");
     const showInlineFlash = (msg: string, err = false): void => {
@@ -631,10 +654,19 @@ async function renderSystemPromptsSubTab(
     showInlineFlash(flash, isErr);
     body.appendChild(flashBox);
 
-    const activeScopeOverride = scope === "project" ? (data.projectId ?? "") : (data.globalId ?? "");
+    const isTeamLeadLocked = data.currentId === "team-lead";
+    const chatScopeLocked = isTeamLeadLocked && scope === "chat";
+
+    const activeScopeOverride =
+      scope === "chat"
+        ? (data.chatId ?? "")
+        : scope === "project"
+          ? (data.projectId ?? "")
+          : (data.globalId ?? "");
     const hasScopeOverride = activeScopeOverride.length > 0;
 
     const clearBtn = btn("Clear Scope Override", "btn btn-sm btn-outline-secondary", () => {
+      if (chatScopeLocked) return;
       clearBtn.disabled = true;
       void rpc
         .promptsSelect({ sessionId, presetId: "", scope })
@@ -649,35 +681,47 @@ async function renderSystemPromptsSubTab(
           return load(msg, true);
         });
     });
-    clearBtn.disabled = !hasScopeOverride;
-    if (!hasScopeOverride) {
+    clearBtn.disabled = chatScopeLocked || !hasScopeOverride;
+    if (chatScopeLocked) {
+      clearBtn.title = "Team Lead mode always uses the built-in Team Lead system prompt.";
+    } else if (!hasScopeOverride) {
       clearBtn.title = `No system prompt override is set in ${scope} scope.`;
     }
 
-    const scopeSeg = buildScopeSeg(scope, data.projectAvailable, (next) => {
-      scope = next;
-      void load();
-    });
+    const scopeSeg = buildScopeSeg(
+      scope,
+      data.projectAvailable,
+      (next) => {
+        scope = next;
+        void load();
+      },
+      chatLockTooltip,
+    );
 
+    const scopeSummaryParts = [
+      `Chat: ${data.chatId || "inherited"}`,
+      ...(data.projectAvailable ? [`Project: ${data.projectId || "inherited"}`] : []),
+      `Global: ${data.globalId || "default"}`,
+    ];
+
+    const activeDisplay = isTeamLeadLocked
+      ? "Team Lead (locked in team-lead mode)"
+      : data.currentId || "programmer (default)";
     const scopeDetails: HTMLElement[] = [
       el("span", {
         className: "small font-monospace text-light",
-        text: `Active: ${data.currentId || "programmer (default)"}`,
+        text: `Active: ${activeDisplay}`,
       }),
-      buildProvenanceBadge(data, scope),
+      ...(isTeamLeadLocked
+        ? [el("span", { className: "badge text-bg-info", text: "Team Lead" })]
+        : [buildProvenanceBadge(data, scope)]),
+      el("span", {
+        className: "small text-secondary font-monospace",
+        text: scopeSummaryParts.join(" | "),
+      }),
     ];
-    if (data.projectAvailable) {
-      scopeDetails.push(
-        el("span", {
-          className: "small text-secondary font-monospace",
-          text: `Global: ${data.globalId || "default"} | Project: ${data.projectId || "inherited"}`,
-        }),
-      );
-    }
 
-    const statusActions: HTMLElement[] = [];
-    if (scopeSeg) statusActions.push(scopeSeg);
-    statusActions.push(clearBtn);
+    const statusActions: HTMLElement[] = [scopeSeg, clearBtn];
 
     body.appendChild(
       el("div", { className: "sag-prov-list mb-3" }, [
@@ -689,8 +733,24 @@ async function renderSystemPromptsSubTab(
         ]),
       ]),
     );
+    if (leasedByTitle) {
+      body.appendChild(
+        el("div", {
+          className: "alert alert-info py-2 small mb-3",
+          text: `This chat is currently managed by Team Lead (${leasedByTitle}). Per-chat system prompt settings are locked until released or taken over; Project and Global defaults remain editable.`,
+        }),
+      );
+    } else if (chatScopeLocked) {
+      body.appendChild(
+        el("div", {
+          className: "alert alert-info py-2 small mb-3",
+          text: "Team Lead mode always uses the built-in Team Lead system prompt for this chat. Switch scope to Project or Global to edit defaults for other chats, or switch out of Team Lead mode to customize this chat.",
+        }),
+      );
+    }
 
     const selectPreset = (presetId: string, triggerBtn: HTMLButtonElement): void => {
+      if (chatScopeLocked) return;
       triggerBtn.disabled = true;
       void rpc
         .promptsSelect({ sessionId, presetId, scope })
@@ -708,10 +768,13 @@ async function renderSystemPromptsSubTab(
 
     // Built-in personas grouped into 4 rows with Full | Low context toggles.
     body.appendChild(el("h4", { className: "h6 fw-semibold mb-2", text: "Built-in Personas" }));
-    const selectedForScope =
-      scope === "project"
-        ? (data.projectId || data.currentId)
-        : (data.globalId || (!data.projectAvailable ? data.currentId : "programmer"));
+    const selectedForScope = chatScopeLocked
+      ? ""
+      : scope === "chat"
+        ? (data.chatId || data.currentId || "programmer")
+        : scope === "project"
+          ? (data.projectId || data.globalId || "programmer")
+          : (data.globalId || "programmer");
     const personas = groupBuiltInPresets(data.presets);
     const personaList = el("div", { className: "sag-prov-list mb-4" });
     for (const group of personas) {
@@ -728,9 +791,12 @@ async function renderSystemPromptsSubTab(
           () => selectPreset(fullPreset.id, fullBtn),
           {
             "aria-pressed": fullSelected ? "true" : "false",
-            title: `Select ${fullPreset.id}`,
+            title: chatScopeLocked
+              ? "Locked while in Team Lead mode"
+              : `Select ${fullPreset.id}`,
           },
         );
+        fullBtn.disabled = chatScopeLocked;
         pillButtons.push(fullBtn);
       }
       if (group.lite) {
@@ -741,9 +807,12 @@ async function renderSystemPromptsSubTab(
           () => selectPreset(litePreset.id, liteBtn),
           {
             "aria-pressed": liteSelected ? "true" : "false",
-            title: `Select ${litePreset.id}`,
+            title: chatScopeLocked
+              ? "Locked while in Team Lead mode"
+              : `Select ${litePreset.id}`,
           },
         );
+        liteBtn.disabled = chatScopeLocked;
         pillButtons.push(liteBtn);
       }
 
@@ -840,6 +909,10 @@ async function renderSystemPromptsSubTab(
         active ? "btn btn-sm btn-success" : "btn btn-sm btn-outline-light",
         () => selectPreset(cname, selectBtn),
       );
+      if (chatScopeLocked) {
+        selectBtn.disabled = true;
+        selectBtn.title = "Locked while in Team Lead mode";
+      }
       const editBtn = btn("Edit", "btn btn-sm btn-outline-info", () => {
         editBtn.disabled = true;
         void rpc

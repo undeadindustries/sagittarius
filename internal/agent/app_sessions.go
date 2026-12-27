@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/undeadindustries/sagittarius/internal/config"
+	"github.com/undeadindustries/sagittarius/internal/modes"
 	"github.com/undeadindustries/sagittarius/internal/provider"
 	"github.com/undeadindustries/sagittarius/internal/session"
 	"github.com/undeadindustries/sagittarius/internal/trajectory"
@@ -231,6 +232,9 @@ func (h *appHooks) ResumeSession(ctx context.Context, ref string) (string, []pro
 	if err != nil {
 		return "", nil, err
 	}
+	if tc := h.app.runner.TeamController(); tc != nil && h.app.runner.InteractionMode() == modes.ModeTeamLead {
+		_ = tc.DeactivateLead(ctx)
+	}
 	if err := h.app.runner.SwitchSession(res); err != nil {
 		return "", nil, err
 	}
@@ -239,6 +243,19 @@ func (h *appHooks) ResumeSession(ctx context.Context, ref string) (string, []pro
 	}
 	if _, _, rebuildErr := h.RebuildRunner(ctx); rebuildErr != nil {
 		slog.Warn("resume session: rebuild runner after chat settings restore failed", "err", rebuildErr)
+	}
+	if tc := h.app.runner.TeamController(); tc != nil {
+		if res.Record != nil && res.Record.TeamState.IsActive() {
+			if _, modeErr := h.app.SetInteractionModeByLead(ctx, modes.ModeTeamLead); modeErr != nil {
+				slog.Warn("resume session: restore team-lead mode failed", "err", modeErr)
+			}
+		} else if h.app.runner.InteractionMode() == modes.ModeTeamLead {
+			fallback := modes.DefaultFromSettings(h.app.effectiveSettings())
+			if fallback == modes.ModeTeamLead {
+				fallback = modes.ModeAgent
+			}
+			_, _ = h.app.SetInteractionModeByLead(ctx, fallback)
+		}
 	}
 	history := h.app.runner.History()
 	title := strings.TrimSpace(res.Record.Summary)
@@ -257,6 +274,11 @@ func (h *appHooks) ClearHistory() error {
 	if h.app == nil || h.app.runner == nil {
 		return fmt.Errorf("runner not available")
 	}
+	wasTeamLead := h.app.runner.InteractionMode() == modes.ModeTeamLead
+	tc := h.app.runner.TeamController()
+	if wasTeamLead && tc != nil {
+		_ = tc.DeactivateLead(context.Background())
+	}
 	h.app.runner.ClearHistory()
 	h.app.runner.RotateSession()
 	if merged := h.app.mergedSettings(); merged != nil {
@@ -264,6 +286,9 @@ func (h *appHooks) ClearHistory() error {
 	}
 	if _, _, rebuildErr := h.RebuildRunner(context.Background()); rebuildErr != nil {
 		slog.Warn("clear history: rebuild runner after clearing chat settings failed", "err", rebuildErr)
+	}
+	if wasTeamLead && tc != nil {
+		_ = tc.EnsureInitialized(context.Background())
 	}
 	return nil
 }
@@ -491,10 +516,18 @@ func (h *appHooks) ResumeCheckpoint(ctx context.Context, tag string) (string, []
 	if err != nil {
 		return "", nil, fmt.Errorf("load checkpoint %q: %w", tag, err)
 	}
+	wasTeamLead := h.app.runner.InteractionMode() == modes.ModeTeamLead
+	tc := h.app.runner.TeamController()
+	if wasTeamLead && tc != nil {
+		_ = tc.DeactivateLead(context.Background())
+	}
 	history := session.ConvertToProviderHistory(record)
 	h.app.runner.ReplaceHistory(history, record.SessionGrants)
 	h.app.runner.SeedCalibrationFromRecord(record)
 	h.app.runner.RotateSessionWithHistory("Checkpoint: "+trimmed, history, record.SessionGrants)
+	if wasTeamLead && tc != nil {
+		_ = tc.EnsureInitialized(context.Background())
+	}
 
 	var b strings.Builder
 	// Sagittarius history is provider-neutral, so cross-provider resume is safe;

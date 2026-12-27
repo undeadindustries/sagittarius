@@ -26,6 +26,7 @@ type TeamWorkspaceGrantInfo struct {
 type TeamMemberInfo struct {
 	MemberID         string `json:"member_id"`
 	Name             string `json:"name"`
+	Description      string `json:"description,omitempty"`
 	Title            string `json:"title,omitempty"`
 	HostID           string `json:"host_id,omitempty"`
 	Root             string `json:"root"`
@@ -34,6 +35,7 @@ type TeamMemberInfo struct {
 	Provider         string `json:"provider,omitempty"`
 	Model            string `json:"model,omitempty"`
 	Orchestrator     bool   `json:"orchestrator"`
+	SystemPrompt     string `json:"system_prompt,omitempty"`
 	State            string `json:"state"` // "idle", "working", "waiting_question", "waiting_approval", "error"
 	PlanApproved     bool   `json:"plan_approved"`
 	ApprovedPlanPath string `json:"approved_plan_path,omitempty"`
@@ -70,6 +72,7 @@ type TeamQuestionPrompt struct {
 type TeamStatusResult struct {
 	TeamID                 string                   `json:"team_id"`
 	RequirePlanBeforeEdits bool                     `json:"require_plan_before_edits"`
+	AllowCreateMembers     bool                     `json:"allow_create_members"`
 	MemberTurnsUsed        int                      `json:"member_turns_used"`
 	MaxMemberTurns         int                      `json:"max_member_turns"`
 	Grants                 []TeamWorkspaceGrantInfo `json:"grants"`
@@ -79,6 +82,7 @@ type TeamStatusResult struct {
 // TeamCreateMemberReq configures creation or adoption of a Team Member session.
 type TeamCreateMemberReq struct {
 	Name           string            `json:"name"`
+	Description    string            `json:"description,omitempty"`
 	HostID         string            `json:"host_id,omitempty"`
 	WorkspaceRoot  string            `json:"workspace_root,omitempty"`
 	AdoptSessionID string            `json:"adopt_session_id,omitempty"`
@@ -87,13 +91,15 @@ type TeamCreateMemberReq struct {
 	Provider       string            `json:"provider,omitempty"`
 	Model          string            `json:"model,omitempty"`
 	ModeRoutes     map[string]string `json:"mode_routes,omitempty"`
+	SystemPrompt   string            `json:"system_prompt,omitempty"`
 	RoleCharter    string            `json:"role_charter,omitempty"`
 }
 
 // TeamConfigureMemberReq updates a leased idle Team Member's mode, plan gate,
-// or model/Orchestrator configuration.
+// description, system prompt, or model/Orchestrator configuration.
 type TeamConfigureMemberReq struct {
 	MemberID        string            `json:"member_id"`
+	Description     *string           `json:"description,omitempty"`
 	Mode            string            `json:"mode,omitempty"`
 	ApprovePlanPath string            `json:"approve_plan_path,omitempty"`
 	NewTask         bool              `json:"new_task,omitempty"`
@@ -101,6 +107,7 @@ type TeamConfigureMemberReq struct {
 	Provider        string            `json:"provider,omitempty"`
 	Model           string            `json:"model,omitempty"`
 	ModeRoutes      map[string]string `json:"mode_routes,omitempty"`
+	SystemPrompt    string            `json:"system_prompt,omitempty"`
 }
 
 // TeamSendReq dispatches a prompt (or answers a pending ask_user question) on a
@@ -158,13 +165,16 @@ type TeamReleaseMemberReq struct {
 // Team Lead runner without coupling internal/agent to internal/daemon.
 type TeamController interface {
 	EnsureInitialized(ctx context.Context) error
+	DeactivateLead(ctx context.Context) error
 	IsLeasedMember() bool
 	LeasedByTitle() string
 	TakeOver(ctx context.Context, cancelTurn bool) error
 	GrantWorkspace(ctx context.Context, hostID, root string) error
 	RevokeWorkspace(ctx context.Context, hostID, root string) error
-	AttachExistingSession(ctx context.Context, memberSessionID, roleName string) (TeamMemberInfo, error)
+	AttachExistingSession(ctx context.Context, memberSessionID, roleName, description string) (TeamMemberInfo, error)
 	SetRequirePlanBeforeEdits(ctx context.Context, require bool) error
+	SetAllowCreateMembers(ctx context.Context, allow bool) error
+	TeamRosterPrompt() (roster string, allowCreate bool, ok bool)
 	Status(ctx context.Context) (TeamStatusResult, error)
 	CreateMember(ctx context.Context, req TeamCreateMemberReq) (TeamMemberInfo, error)
 	ConfigureMember(ctx context.Context, req TeamConfigureMemberReq) (TeamMemberInfo, error)
@@ -290,6 +300,10 @@ func (t *teamCreateMemberTool) Declaration() provider.ToolDeclaration {
 					"type":        "string",
 					"description": "Short role slug for this specialist (e.g. 'creative-director', 'luau-coder', 'blender-artist', 'qa-verifier').",
 				},
+				"description": map[string]any{
+					"type":        "string",
+					"description": "Brief 1-2 sentence summary of what this Team Member owns and specializes in (shown in Active Team Roster).",
+				},
 				"workspace_root": map[string]any{
 					"type":        "string",
 					"description": "Granted workspace root path. Omit to use the Team Lead's own workspace when granted.",
@@ -323,6 +337,10 @@ func (t *teamCreateMemberTool) Declaration() provider.ToolDeclaration {
 					"type":        "object",
 					"description": "Optional per-mode model overrides for this member chat, mapping mode ('ask', 'plan', 'agent', 'debug') to '<provider>/<model>' or '<model>'.",
 				},
+				"system_prompt": map[string]any{
+					"type":        "string",
+					"description": "Optional per-chat system prompt preset ID ('programmer', 'sysadmin', 'creative-assistant', 'personal-assistant') or saved custom prompt name.",
+				},
 				"role_charter": map[string]any{
 					"type":        "string",
 					"description": "Optional role responsibilities and constraints written to .sagittarius/team/<team-id>/<name>/charter.md.",
@@ -339,6 +357,7 @@ func (t *teamCreateMemberTool) Execute(ctx context.Context, args map[string]any)
 	}
 	req := TeamCreateMemberReq{
 		Name:           stringFromMap(args, "name"),
+		Description:    stringFromMap(args, "description"),
 		HostID:         stringFromMap(args, "host_id"),
 		WorkspaceRoot:  stringFromMap(args, "workspace_root"),
 		AdoptSessionID: stringFromMap(args, "adopt_session_id"),
@@ -347,6 +366,7 @@ func (t *teamCreateMemberTool) Execute(ctx context.Context, args map[string]any)
 		Provider:       stringFromMap(args, "provider"),
 		Model:          stringFromMap(args, "model"),
 		ModeRoutes:     stringMapFromMap(args, "mode_routes"),
+		SystemPrompt:   stringFromMap(args, "system_prompt"),
 		RoleCharter:    stringFromMap(args, "role_charter"),
 	}
 	info, err := tc.CreateMember(ctx, req)
@@ -373,6 +393,10 @@ func (t *teamConfigureMemberTool) Declaration() provider.ToolDeclaration {
 				"member_id": map[string]any{
 					"type":        "string",
 					"description": "Team Member session ID or role name.",
+				},
+				"description": map[string]any{
+					"type":        "string",
+					"description": "Optional updated 1-2 sentence role description for this member.",
 				},
 				"mode": map[string]any{
 					"type":        "string",
@@ -403,6 +427,10 @@ func (t *teamConfigureMemberTool) Declaration() provider.ToolDeclaration {
 					"type":        "object",
 					"description": "Optional map of mode ('ask', 'plan', 'agent', 'debug') to '<provider>/<model>' or '<model>'.",
 				},
+				"system_prompt": map[string]any{
+					"type":        "string",
+					"description": "Optional per-chat system prompt preset ID or saved custom prompt name.",
+				},
 			},
 			"required": []string{"member_id"},
 		},
@@ -413,8 +441,15 @@ func (t *teamConfigureMemberTool) Execute(ctx context.Context, args map[string]a
 	if tc == nil {
 		return nil, ErrNoTeamController
 	}
+	var descPtr *string
+	if rawDesc, exists := args["description"]; exists {
+		if s, ok := rawDesc.(string); ok {
+			descPtr = &s
+		}
+	}
 	req := TeamConfigureMemberReq{
 		MemberID:        stringFromMap(args, "member_id"),
+		Description:     descPtr,
 		Mode:            stringFromMap(args, "mode"),
 		ApprovePlanPath: stringFromMap(args, "approve_plan_path"),
 		NewTask:         boolValFromMap(args, "new_task"),
@@ -422,6 +457,7 @@ func (t *teamConfigureMemberTool) Execute(ctx context.Context, args map[string]a
 		Provider:        stringFromMap(args, "provider"),
 		Model:           stringFromMap(args, "model"),
 		ModeRoutes:      stringMapFromMap(args, "mode_routes"),
+		SystemPrompt:    stringFromMap(args, "system_prompt"),
 	}
 	info, err := tc.ConfigureMember(ctx, req)
 	if err != nil {

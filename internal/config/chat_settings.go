@@ -13,7 +13,73 @@ func OverlaySettings(base, overlay *Settings) *Settings {
 	if overlay == nil {
 		return base
 	}
-	return mergeSettings(base, overlay)
+	merged := mergeSettings(base, overlay)
+	// When a per-chat overlay explicitly selects a system prompt, return a
+	// shallow-cloned Providers view with provider- and model-level personality
+	// overrides (and promptMode when the chat selects a concrete variant)
+	// cleared so the chat's explicit selection always wins without mutating
+	// base in place.
+	if overlay.Sagittarius != nil && !overlay.Sagittarius.SystemPrompt.IsEmpty() && merged != nil && merged.Providers != nil {
+		clearPromptMode := strings.TrimSpace(overlay.Sagittarius.SystemPrompt.Variant) != ""
+		cp := *merged
+		cp.Providers = cloneProvidersWithoutPersonality(merged.Providers, clearPromptMode)
+		merged = &cp
+	}
+	return merged
+}
+
+func cloneProvidersWithoutPersonality(p *ProvidersSettings, clearPromptMode bool) *ProvidersSettings {
+	if p == nil {
+		return nil
+	}
+	out := *p
+	cloneInst := func(inst *ProviderInstanceConfig) *ProviderInstanceConfig {
+		if inst == nil {
+			return nil
+		}
+		cp := *inst
+		cp.Personality = ""
+		if clearPromptMode {
+			cp.PromptMode = ""
+		}
+		if len(inst.Models) > 0 {
+			models := make(map[string]ProviderModelConfig, len(inst.Models))
+			for k, mc := range inst.Models {
+				mc.Personality = ""
+				if clearPromptMode {
+					mc.PromptMode = ""
+				}
+				models[k] = mc
+			}
+			cp.Models = models
+		}
+		return &cp
+	}
+	out.OpenAI = cloneInst(p.OpenAI)
+	out.GeminiAPIKey = cloneInst(p.GeminiAPIKey)
+	out.OpenAIResponses = cloneInst(p.OpenAIResponses)
+	if len(p.Extra) > 0 {
+		extra := make(map[string]json.RawMessage, len(p.Extra))
+		for k, raw := range p.Extra {
+			if len(raw) == 0 {
+				extra[k] = raw
+				continue
+			}
+			inst, err := decodeConfigFragment[ProviderInstanceConfig](raw)
+			if err != nil || inst == nil {
+				extra[k] = raw
+				continue
+			}
+			stripped := cloneInst(inst)
+			if b, err := encodeConfigFragment(stripped); err == nil {
+				extra[k] = b
+			} else {
+				extra[k] = raw
+			}
+		}
+		out.Extra = extra
+	}
+	return &out
 }
 
 // ParseSettingScope parses a wire or CLI scope string ("chat", "project",
@@ -213,7 +279,18 @@ func sanitizeChatSagittarius(sag *SagittariusSettings) *SagittariusSettings {
 		}
 	}
 
-	if out.Orchestrator == nil && out.Modes == nil && out.Subagents == nil && out.Goal == nil {
+	if sag.SystemPrompt != nil && !sag.SystemPrompt.IsEmpty() {
+		sp := &SagittariusSystemPromptConfig{
+			Personality: strings.TrimSpace(sag.SystemPrompt.Personality),
+			Variant:     strings.TrimSpace(sag.SystemPrompt.Variant),
+			Custom:      strings.TrimSpace(sag.SystemPrompt.Custom),
+		}
+		if !sp.IsEmpty() {
+			out.SystemPrompt = sp
+		}
+	}
+
+	if out.Orchestrator == nil && out.Modes == nil && out.Subagents == nil && out.Goal == nil && out.SystemPrompt == nil {
 		return nil
 	}
 	return out

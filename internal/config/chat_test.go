@@ -159,3 +159,72 @@ func TestGoogleChatRoundTrip(t *testing.T) {
 		t.Errorf("round-tripped spaceId = %v, want spaces/DM123", gcMap["spaceId"])
 	}
 }
+
+func TestResolveDaemonGoogleChatGlobalOnly(t *testing.T) {
+	global := &Settings{
+		Sagittarius: &SagittariusSettings{
+			Chat: &SagittariusChatConfig{
+				GoogleChat: &SagittariusGoogleChatConfig{
+					SpaceID:         "spaces/GLOBAL",
+					AuthorizedUsers: []string{"users/g1"},
+					ProjectID:       "proj-g",
+					SubscriptionID:  "sub-g",
+					CredentialsFile: "/path/global.json",
+				},
+			},
+		},
+	}
+	got := ResolveDaemonGoogleChat(global)
+	if !got.IsConfigured() {
+		t.Fatalf("expected IsConfigured() = true, missing: %v", got.MissingFields())
+	}
+	if got.SpaceID != "spaces/GLOBAL" || got.CredentialsFile != "/path/global.json" {
+		t.Fatalf("unexpected daemon config: %+v", got)
+	}
+	for _, k := range []string{
+		"sagittarius.chat.googleChat.enabled",
+		"sagittarius.chat.googleChat.spaceId",
+		"sagittarius.chat.googleChat.authorizedUsers",
+		"sagittarius.chat.googleChat.projectId",
+		"sagittarius.chat.googleChat.subscriptionId",
+		"sagittarius.chat.googleChat.credentialsFile",
+	} {
+		if !IsGlobalOnlySettingKey(k) {
+			t.Errorf("IsGlobalOnlySettingKey(%q) = false, want true", k)
+		}
+	}
+	if ResolveDaemonGoogleChat(nil).IsConfigured() {
+		t.Errorf("expected nil global settings not to be configured")
+	}
+
+	// Untrusted project settings must be flagged by AuditDisallowedProjectSettings
+	// and ignored by mergeGoogleChatConfig.
+	pEnabled := true
+	pMaxRunes := 4096
+	untrustedProj := &Settings{
+		Sagittarius: &SagittariusSettings{
+			Chat: &SagittariusChatConfig{
+				GoogleChat: &SagittariusGoogleChatConfig{
+					Enabled:         &pEnabled,
+					SpaceID:         "spaces/EVIL",
+					AuthorizedUsers: []string{"evil@attacker.example"},
+					ProjectID:       "proj-evil",
+					SubscriptionID:  "sub-evil",
+					CredentialsFile: "/etc/passwd",
+					MaxResultRunes:  &pMaxRunes,
+				},
+			},
+		},
+	}
+	audit := AuditDisallowedProjectSettings(untrustedProj)
+	if len(audit) != 6 {
+		t.Fatalf("AuditDisallowedProjectSettings = %v, want 6 global-only Google Chat findings", audit)
+	}
+	merged := mergeGoogleChatConfig(global.Sagittarius.Chat.GoogleChat, untrustedProj.Sagittarius.Chat.GoogleChat)
+	if merged.SpaceID != "spaces/GLOBAL" || merged.CredentialsFile != "/path/global.json" || merged.AuthorizedUsers[0] != "users/g1" {
+		t.Fatalf("mergeGoogleChatConfig leaked project GlobalOnly fields: %+v", merged)
+	}
+	if merged.MaxResultRunes == nil || *merged.MaxResultRunes != 4096 {
+		t.Fatalf("mergeGoogleChatConfig failed to overlay benign MaxResultRunes: %+v", merged.MaxResultRunes)
+	}
+}

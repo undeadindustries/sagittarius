@@ -174,6 +174,10 @@ type StreamEvent struct {
 	// so the TUI can update one tool card in place rather than appending
 	// separate lifecycle lines. Empty for providers that don't supply call ids.
 	ToolCallID string
+	// InteractionID uniquely identifies a daemon-managed StreamToolConfirm,
+	// StreamAskUser, or StreamPromptResolved interaction so multi-member
+	// confirmations settle the exact matching card even out of order.
+	InteractionID string
 	// ExitCode is set on StreamToolResult for run_shell_command (nil otherwise)
 	// so the card can show the command's exit status.
 	ExitCode *int

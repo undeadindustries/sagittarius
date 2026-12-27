@@ -67,6 +67,7 @@ type managedSession struct {
 	eng            *engine.Session
 	app            *agent.App
 	team           *teamCoordinator
+	gchat          *googleChatSupervisor
 	logger         *slog.Logger
 	ctx            context.Context
 	cancel         context.CancelFunc
@@ -141,6 +142,7 @@ type sessionParams struct {
 	eng             *engine.Session
 	app             *agent.App
 	team            *teamCoordinator
+	gchat           *googleChatSupervisor
 	leasedRoot      string
 	hostState       string
 	remoteConn      remoteConnector
@@ -180,6 +182,7 @@ func newManagedSession(p sessionParams) *managedSession {
 		eng:             p.eng,
 		app:             p.app,
 		team:            p.team,
+		gchat:           p.gchat,
 		logger:          p.logger,
 		ctx:             ctx,
 		cancel:          cancel,
@@ -509,7 +512,7 @@ func (ms *managedSession) cancelOrphanTimerLocked() {
 // callback acquires ms.mu only to check state, then closes the session outside
 // the lock so no mutex is ever held across I/O.
 func (ms *managedSession) maybeArmOrphanTimerLocked() {
-	if ms.closed || len(ms.subs) > 0 || !ms.isTemporary() || (ms.team != nil && ms.team.IsPinned(ms.id)) {
+	if ms.closed || len(ms.subs) > 0 || !ms.isTemporary() || (ms.team != nil && ms.team.IsPinned(ms.id)) || (ms.gchat != nil && ms.gchat.IsSessionBridged(ms.id)) {
 		return
 	}
 	if ms.orphanTimer != nil {
@@ -518,7 +521,7 @@ func (ms *managedSession) maybeArmOrphanTimerLocked() {
 	var timer *time.Timer
 	timer = time.AfterFunc(ms.orphanGrace, func() {
 		ms.mu.Lock()
-		if ms.closed || len(ms.subs) > 0 || ms.orphanTimer != timer || !ms.isTemporary() || (ms.team != nil && ms.team.IsPinned(ms.id)) {
+		if ms.closed || len(ms.subs) > 0 || ms.orphanTimer != timer || !ms.isTemporary() || (ms.team != nil && ms.team.IsPinned(ms.id)) || (ms.gchat != nil && ms.gchat.IsSessionBridged(ms.id)) {
 			if ms.orphanTimer == timer {
 				ms.orphanTimer = nil
 			}
@@ -664,6 +667,14 @@ func (ms *managedSession) emit(ev protocol.Event) protocol.Event {
 }
 
 func (ms *managedSession) StartPrompt(ctx context.Context, blocks []protocol.ContentBlock) (string, error) {
+	return ms.StartPromptWithMeta(ctx, blocks, "", "")
+}
+
+// StartPromptWithMeta starts a turn on ms and broadcasts a peer user
+// EventScrollback inside onClaimed carrying clientID/origin/imageCount so all
+// attached surfaces (Desktop GUI, TUI --attach, Google Chat) render prompts
+// submitted from another surface live without double-rendering on the sender.
+func (ms *managedSession) StartPromptWithMeta(ctx context.Context, blocks []protocol.ContentBlock, clientID, origin string) (string, error) {
 	opCtx, releaseOp := ms.trackCancellableOp(ctx)
 	defer releaseOp()
 
@@ -673,6 +684,7 @@ func (ms *managedSession) StartPrompt(ctx context.Context, blocks []protocol.Con
 	if err != nil {
 		return "", err
 	}
+	prompt.Origin = strings.TrimSpace(origin)
 
 	ms.opMu.Lock()
 	defer ms.opMu.Unlock()
@@ -693,7 +705,26 @@ func (ms *managedSession) StartPrompt(ctx context.Context, blocks []protocol.Con
 		return "", err
 	}
 
-	return ms.startTurnOpLocked(func(turnCtx context.Context) (<-chan ui.StreamEvent, error) {
+	onClaimed := func() {
+		ms.mu.Lock()
+		claimedTurnID := ms.activeTurnID
+		ms.mu.Unlock()
+		cleanText, attachedBlocks := stripAttachedFileBlocks(prompt.Text)
+		if cleanText == "" && (len(prompt.Images)+attachedBlocks) > 0 {
+			cleanText = "(attachment)"
+		}
+		ms.emit(protocol.Event{
+			TurnID:         claimedTurnID,
+			Type:           protocol.EventScrollback,
+			ScrollbackRole: "user",
+			Origin:         prompt.Origin,
+			ClientID:       strings.TrimSpace(clientID),
+			ImageCount:     len(prompt.Images),
+			Text:           cleanText,
+		})
+	}
+
+	return ms.startTurnOpWithHookLocked(onClaimed, func(turnCtx context.Context) (<-chan ui.StreamEvent, error) {
 		if err := ms.waitWarmup(turnCtx); err != nil {
 			return nil, err
 		}
@@ -847,7 +878,11 @@ func (ms *managedSession) StartTeamPrompt(
 		ms.refreshIfStaleLocked(ms.ctx)
 	}
 	onClaimed := func() {
+		ms.mu.Lock()
+		claimedTurnID := ms.activeTurnID
+		ms.mu.Unlock()
 		ms.emit(protocol.Event{
+			TurnID:         claimedTurnID,
 			Type:           protocol.EventScrollback,
 			ScrollbackRole: "user",
 			Origin:         session.OriginTeamLead,
@@ -1480,6 +1515,9 @@ func (ms *managedSession) resolveAsk(id string, ans protocol.AskAnswerPayload, b
 		Decision:      ans.Text,
 		AnsweredBy:    by,
 	})
+	if ms.team != nil {
+		ms.team.OnMemberAskResolved(ms.id, id)
+	}
 	return nil
 }
 

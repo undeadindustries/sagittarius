@@ -9,7 +9,7 @@ func orchestratorCommand() Command {
 	return Command{
 		Name:        "orchestrator",
 		Description: "Toggle multi-model auto-routing across modes and subagents (on|off|status)",
-		Args:        "[on|off|status] [global|project]",
+		Args:        "[on|off|status] [chat|project|global]",
 		SubCommands: []Command{
 			{
 				Name:        "status",
@@ -19,13 +19,13 @@ func orchestratorCommand() Command {
 			{
 				Name:        "on",
 				Description: "Enable Orchestrator auto-routing using saved mode and subagent overrides",
-				Args:        "[global|project]",
+				Args:        "[chat|project|global]",
 				Handler:     handleOrchestratorOn,
 			},
 			{
 				Name:        "off",
 				Description: "Pause Orchestrator auto-routing (single-model mode; preserves saved overrides)",
-				Args:        "[global|project]",
+				Args:        "[chat|project|global]",
 				Handler:     handleOrchestratorOff,
 			},
 		},

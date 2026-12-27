@@ -619,7 +619,7 @@ func (d *Documents) IsDefined(scope SettingScope, key string) bool {
 // ScopeOf returns the scope that supplies the effective value for key, or
 // ScopeGlobal when neither scope defines it (inheriting the default).
 func (d *Documents) ScopeOf(key string) SettingScope {
-	if d == nil {
+	if d == nil || IsGlobalOnlySettingKey(key) {
 		return ScopeGlobal
 	}
 	d.mu.RLock()
@@ -652,7 +652,7 @@ func (d *Documents) MCPServerScope(name string) SettingScope {
 // ScopeHint returns a short parenthetical note for dialogs showing where the
 // effective value comes from versus where the user is currently editing.
 func (d *Documents) ScopeHint(editingScope SettingScope, key string) string {
-	if d == nil {
+	if d == nil || IsGlobalOnlySettingKey(key) {
 		return ""
 	}
 	d.mu.RLock()
@@ -1464,6 +1464,7 @@ func mergeTeamConfig(global, project *SagittariusTeamConfig) *SagittariusTeamCon
 	}
 	merged := *global
 	merged.RequirePlanBeforeEdits = overlayPtr(global.RequirePlanBeforeEdits, project.RequirePlanBeforeEdits)
+	merged.AllowCreateMembers = overlayPtr(global.AllowCreateMembers, project.AllowCreateMembers)
 	merged.MaxMemberTurns = overlayPtr(global.MaxMemberTurns, project.MaxMemberTurns)
 	merged.Extra = mergeRaw(global.Extra, project.Extra)
 	return &merged
@@ -1626,7 +1627,9 @@ func mergeChatConfig(global, project *SagittariusChatConfig) *SagittariusChatCon
 		return global
 	}
 	if global == nil {
-		return project
+		cp := *project
+		cp.GoogleChat = mergeGoogleChatConfig(nil, project.GoogleChat)
+		return &cp
 	}
 	merged := *global
 	merged.GoogleChat = mergeGoogleChatConfig(global.GoogleChat, project.GoogleChat)
@@ -1638,21 +1641,21 @@ func mergeGoogleChatConfig(global, project *SagittariusGoogleChatConfig) *Sagitt
 	if project == nil {
 		return global
 	}
-	if global == nil {
-		return project
+	// Connection, credential, and allowlist fields on GoogleChat are global-only
+	// so untrusted project .sagittarius/settings.json files cannot override them
+	// in Merged(). Only benign formatting caps (maxResultRunes, confirmTimeout)
+	// may overlay from project scope.
+	var merged SagittariusGoogleChatConfig
+	if global != nil {
+		merged = *global
 	}
-	merged := *global
-	merged.Enabled = overlayPtr(global.Enabled, project.Enabled)
-	merged.SpaceID = overlayStr(global.SpaceID, project.SpaceID)
-	if len(project.AuthorizedUsers) > 0 {
-		merged.AuthorizedUsers = project.AuthorizedUsers
+	merged.MaxResultRunes = overlayPtr(merged.MaxResultRunes, project.MaxResultRunes)
+	merged.ConfirmTimeout = overlayPtr(merged.ConfirmTimeout, project.ConfirmTimeout)
+	if global != nil {
+		merged.Extra = mergeRaw(global.Extra, project.Extra)
+	} else {
+		merged.Extra = project.Extra
 	}
-	merged.ProjectID = overlayStr(global.ProjectID, project.ProjectID)
-	merged.SubscriptionID = overlayStr(global.SubscriptionID, project.SubscriptionID)
-	merged.CredentialsFile = overlayStr(global.CredentialsFile, project.CredentialsFile)
-	merged.MaxResultRunes = overlayPtr(global.MaxResultRunes, project.MaxResultRunes)
-	merged.ConfirmTimeout = overlayPtr(global.ConfirmTimeout, project.ConfirmTimeout)
-	merged.Extra = mergeRaw(global.Extra, project.Extra)
 	return &merged
 }
 

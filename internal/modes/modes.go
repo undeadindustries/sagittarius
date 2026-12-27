@@ -220,12 +220,24 @@ func SystemPromptSuffix(mode Mode, cfg *config.SagittariusSettings) string {
 // selecting tool-aware or tool-disabled built-in guidance according to
 // toolsEnabled while preserving any user-configured mode suffix on cfg.
 func SystemPromptSuffixWithTools(mode Mode, cfg *config.SagittariusSettings, toolsEnabled bool) string {
+	return systemPromptSuffix(mode, cfg, toolsEnabled, config.ResolveTeamAllowCreateMembers(cfg))
+}
+
+// TeamLeadSystemPromptSuffix returns the Team Lead mode suffix using the live
+// per-session allowCreateMembers policy rather than only static settings.json,
+// preventing contradictions when toggled mid-session via /team create-members
+// or the Desktop Team Lead bar.
+func TeamLeadSystemPromptSuffix(cfg *config.SagittariusSettings, toolsEnabled, allowCreateMembers bool) string {
+	return systemPromptSuffix(ModeTeamLead, cfg, toolsEnabled, allowCreateMembers)
+}
+
+func systemPromptSuffix(mode Mode, cfg *config.SagittariusSettings, toolsEnabled, allowCreateMembers bool) string {
 	custom := ""
 	mc := modeConfig(cfg, mode)
 	if mc != nil {
 		custom = strings.TrimSpace(mc.SystemPromptSuffix)
 	}
-	builtin := builtinModeSuffix(mode, toolsEnabled)
+	builtin := builtinModeSuffix(mode, toolsEnabled, allowCreateMembers)
 	switch {
 	case builtin != "" && custom != "":
 		return builtin + "\n\n" + custom
@@ -236,7 +248,7 @@ func SystemPromptSuffixWithTools(mode Mode, cfg *config.SagittariusSettings, too
 	}
 }
 
-func builtinModeSuffix(mode Mode, toolsEnabled bool) string {
+func builtinModeSuffix(mode Mode, toolsEnabled, allowCreateMembers bool) string {
 	if !toolsEnabled {
 		switch mode {
 		case ModePlan:
@@ -266,10 +278,14 @@ func builtinModeSuffix(mode Mode, toolsEnabled bool) string {
 			"Do not ask \"should I proceed?\" in text; the reviewer approves or comments with the review controls. " +
 			"When you receive plan feedback, edit the same plan file to address every comment and call `present_plan` again."
 	case ModeTeamLead:
+		createLine := "- Create or adopt specialist Team Member chats (`team_create_member`) with clear roles and brief 1-2 sentence descriptions (e.g., architect/director, coder, technical artist, QA verifier). Configure per-member `orchestrator`, `model`, or `system_prompt` routing via `team_create_member` / `team_configure_member`.\n"
+		if !allowCreateMembers {
+			createLine = "- Member creation is DISABLED (`allowCreateMembers=false`): do NOT call `team_create_member`. Coordinate only the user-attached Team Members listed in `team_status` and Active Team Roster.\n"
+		}
 		return "**CRITICAL: Team Lead mode ACTIVE** — you coordinate specialist Team Member chat sessions and never edit source code or run shell commands directly.\n\n" +
 			"Role & Execution Boundaries:\n" +
 			"- Inspect granted repositories with read-only tools (`read_file`, `list_directory`, `grep_search`, `find_symbol`, `run_project_checks` with `fix=false`) and check active grants and members first via `team_status`.\n" +
-			"- Create or adopt specialist Team Member chats (`team_create_member`) with clear roles (e.g., architect/director, coder, technical artist, QA verifier). Configure per-member `orchestrator` or `model` routing via `team_create_member` / `team_configure_member`.\n" +
+			createLine +
 			"- Match member mode to the task: use `ask` mode for fast read-only research or design critique (no plan required); use `plan` mode before any code or asset changes so the member writes a concrete plan to `docs/plans/<slug>.md` or `.sagittarius/team/<team-id>/<member>/plan.md`; read and critique that plan yourself, then call `team_configure_member` with `mode=\"agent\"` and `approve_plan_path` before sending execution instructions.\n" +
 			"- Exchange specs, checklists, and QA reports through `.sagittarius/team/<team-id>/` or `docs/plans/` files rather than pasting large transcripts into prompts.\n" +
 			"- Treat member prose summaries as self-reports: always verify `daemon_verified` facts (`changed_files`, `turn_error`, `plan_path`) and run an independent QA/verification pass before declaring work complete.\n" +

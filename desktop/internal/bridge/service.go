@@ -1762,11 +1762,22 @@ func (s *Service) SessionYolo(ctx context.Context, sessionID string) (*protocol.
 }
 
 func (s *Service) Prompt(ctx context.Context, sessionID string, content []protocol.ContentBlock) (string, error) {
+	return s.PromptWithClient(ctx, sessionID, content, "")
+}
+
+// PromptWithClient submits a user turn tagged with the originating window's
+// client ID so peer Desktop windows, TUI --attach, and Google Chat cross-echo
+// the prompt without self-duplicating it in the submitting window.
+func (s *Service) PromptWithClient(ctx context.Context, sessionID string, content []protocol.ContentBlock, clientID string) (string, error) {
 	cli, _, err := s.ensureClient(ctx)
 	if err != nil {
 		return "", err
 	}
-	return cli.Prompt(ctx, sessionID, content)
+	effClientID := strings.TrimSpace(clientID)
+	if effClientID == "" {
+		effClientID = s.clientID
+	}
+	return cli.PromptWithMeta(ctx, sessionID, content, effClientID, "")
 }
 
 func (s *Service) Cancel(ctx context.Context, sessionID, turnID string) error {
@@ -2069,6 +2080,22 @@ func (s *Service) TeamTakeOver(ctx context.Context, p protocol.TeamTakeOverParam
 		return nil, err
 	}
 	return cli.TeamTakeOver(ctx, p)
+}
+
+func (s *Service) GoogleChatStatus(ctx context.Context) (*protocol.GoogleChatStatusResult, error) {
+	cli, _, err := s.ensureClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return cli.GoogleChatStatus(ctx)
+}
+
+func (s *Service) GoogleChatSet(ctx context.Context, p protocol.GoogleChatSetParams) (*protocol.GoogleChatStatusResult, error) {
+	cli, _, err := s.ensureClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return cli.GoogleChatSet(ctx, p)
 }
 
 func (s *Service) MCPList(ctx context.Context, sessionID string) (*protocol.MCPListResult, error) {

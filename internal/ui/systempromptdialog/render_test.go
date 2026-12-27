@@ -401,37 +401,37 @@ func TestResizeOnContentScreen(t *testing.T) {
 func TestPickScopeToggleClearAndHomeDirFallback(t *testing.T) {
 	t.Parallel()
 
-	t.Run("Tab switches scope and Enter saves globally", func(t *testing.T) {
+	t.Run("Tab cycles Chat -> Project -> Global and Enter saves globally", func(t *testing.T) {
 		t.Parallel()
 		deps := newFakeDeps("programmer")
 		m := open(t, deps, 100, 30)
-		m = press(t, m, "tab", "enter")
+		m = press(t, m, "tab", "tab", "enter")
 		if deps.applied != "programmer" || deps.appliedScope != config.ScopeGlobal || !m.Done() {
 			t.Fatalf("applied=(%q, %v) done=%v, want (programmer, global) done=true", deps.applied, deps.appliedScope, m.Done())
 		}
 	})
 
-	t.Run("r clears selected scope", func(t *testing.T) {
+	t.Run("r clears default chat scope", func(t *testing.T) {
 		t.Parallel()
 		deps := newFakeDeps("programmer")
 		m := open(t, deps, 100, 30)
 		m = press(t, m, "r")
-		if deps.applied != "" || deps.appliedScope != config.ScopeProject || !m.Done() {
-			t.Fatalf("applied=(%q, %v) done=%v, want (empty, project) done=true", deps.applied, deps.appliedScope, m.Done())
+		if deps.applied != "" || deps.appliedScope != config.ScopeChat || !m.Done() {
+			t.Fatalf("applied=(%q, %v) done=%v, want (empty, chat) done=true", deps.applied, deps.appliedScope, m.Done())
 		}
-		if !strings.Contains(m.Status(), "cleared in project") {
+		if !strings.Contains(m.Status(), "cleared in chat") {
 			t.Fatalf("status = %q, want clear confirmation", m.Status())
 		}
 	})
 
-	t.Run("home directory hides scope selector and names global file", func(t *testing.T) {
+	t.Run("home directory offers Chat and Global scopes without Project", func(t *testing.T) {
 		t.Parallel()
 		deps := newFakeDeps("programmer")
 		deps.projectAvailable = false
 		m := open(t, deps, 100, 30)
 		view := m.View()
-		if !strings.Contains(view, "~/.sagittarius/settings.json") {
-			t.Fatalf("home-dir view should name global settings file:\n%s", view)
+		if !strings.Contains(view, "Chat (this chat)") || !strings.Contains(view, "Global (") || strings.Contains(view, "Project (") {
+			t.Fatalf("home-dir view should offer Chat and Global without Project:\n%s", view)
 		}
 		m = press(t, m, "tab", "enter")
 		if deps.appliedScope != config.ScopeGlobal || !m.Done() {

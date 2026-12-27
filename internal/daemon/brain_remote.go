@@ -79,6 +79,7 @@ const brainRemoteOrphanCloseTimeout = 10 * time.Second
 type proxiedRemoteSession struct {
 	id             string
 	ws             storage.Workspace
+	gchat          *googleChatSupervisor
 	ring           *eventRing
 	subQueueCap    int
 	coalesceWindow time.Duration
@@ -116,7 +117,7 @@ func newProxiedRemoteSession(
 	if orphanGrace <= 0 {
 		orphanGrace = defaultTemporaryOrphanGrace
 	}
-	stampBrainRemoteHandle(&handle, ws.HostID, string(remote.StateReady))
+	stampBrainRemoteHandle(&handle, ws.HostID, string(remote.StateReady), nil)
 	ps := &proxiedRemoteSession{
 		id:             handle.SessionID,
 		ws:             ws,
@@ -137,7 +138,7 @@ func newProxiedRemoteSession(
 	return ps
 }
 
-func stampBrainRemoteStatus(st *protocol.StatusSnapshot, hostID, hostState string) {
+func stampBrainRemoteStatus(st *protocol.StatusSnapshot, hostID, hostState, sessionID string, gchat *googleChatSupervisor) {
 	if st == nil {
 		return
 	}
@@ -148,14 +149,21 @@ func stampBrainRemoteStatus(st *protocol.StatusSnapshot, hostID, hostState strin
 		st.HostState = string(remote.StateReady)
 	}
 	st.BrainRemote = true
+	if gchat != nil {
+		bridged, configured, gState, gErr := gchat.SessionStatus(sessionID)
+		st.GoogleChatBridged = bridged
+		st.GoogleChatConfigured = configured
+		st.GoogleChatState = gState
+		st.GoogleChatError = gErr
+	}
 }
 
-func stampBrainRemoteHandle(h *protocol.SessionHandle, hostID, hostState string) {
+func stampBrainRemoteHandle(h *protocol.SessionHandle, hostID, hostState string, gchat *googleChatSupervisor) {
 	if h == nil {
 		return
 	}
 	h.HostID = hostID
-	stampBrainRemoteStatus(&h.Status, hostID, hostState)
+	stampBrainRemoteStatus(&h.Status, hostID, hostState, h.SessionID, gchat)
 }
 
 func (ps *proxiedRemoteSession) currentPeer() *brainRemotePeer {
@@ -250,7 +258,7 @@ func (ps *proxiedRemoteSession) setHostState(state, errMsg string) {
 		return
 	}
 	ps.hostStateVal = state
-	stampBrainRemoteStatus(&ps.handle.Status, ps.ws.HostID, state)
+	stampBrainRemoteStatus(&ps.handle.Status, ps.ws.HostID, state, ps.id, ps.gchat)
 	stCopy := ps.handle.Status
 	ps.mu.Unlock()
 
@@ -269,19 +277,36 @@ func (ps *proxiedRemoteSession) setHostState(state, errMsg string) {
 	})
 }
 
+func (ps *proxiedRemoteSession) emitCurrentStatus() {
+	ps.mu.Lock()
+	if ps.closed {
+		ps.mu.Unlock()
+		return
+	}
+	stampBrainRemoteStatus(&ps.handle.Status, ps.ws.HostID, ps.hostStateVal, ps.id, ps.gchat)
+	stCopy := ps.handle.Status
+	ps.mu.Unlock()
+
+	ps.emitLocal(protocol.Event{
+		SessionID: ps.id,
+		Type:      protocol.EventStatus,
+		Status:    &stCopy,
+	})
+}
+
 func (ps *proxiedRemoteSession) Handle() protocol.SessionHandle {
 	ps.mu.Lock()
 	h := ps.handle
 	ps.mu.Unlock()
 	h.LatestSeq = ps.ring.LatestSeq()
-	stampBrainRemoteHandle(&h, ps.ws.HostID, h.Status.HostState)
+	stampBrainRemoteHandle(&h, ps.ws.HostID, h.Status.HostState, ps.gchat)
 	return h
 }
 
 func (ps *proxiedRemoteSession) updateHandle(h protocol.SessionHandle) {
 	ps.mu.Lock()
 	state := ps.hostStateVal
-	stampBrainRemoteHandle(&h, ps.ws.HostID, state)
+	stampBrainRemoteHandle(&h, ps.ws.HostID, state, ps.gchat)
 	ps.handle = h
 	if !h.Status.Temporary {
 		ps.cancelOrphanTimerLocked()
@@ -312,7 +337,7 @@ func (ps *proxiedRemoteSession) onRemoteEvent(ev protocol.Event) {
 	state := ps.hostStateVal
 	if ev.Status != nil {
 		cp := *ev.Status
-		stampBrainRemoteStatus(&cp, ps.ws.HostID, state)
+		stampBrainRemoteStatus(&cp, ps.ws.HostID, state, ps.id, ps.gchat)
 		ev.Status = &cp
 		ps.handle.Status = cp
 		if cp.Mode != "" {
@@ -455,7 +480,7 @@ func (ps *proxiedRemoteSession) cancelOrphanTimerLocked() {
 // to the remote daemon, the remote orphan timer cannot fire on a local UI
 // crash; closing the remote session from here cleans it up deterministically.
 func (ps *proxiedRemoteSession) maybeArmOrphanTimerLocked() {
-	if ps.closed || len(ps.subs) > 0 || !ps.handle.Status.Temporary {
+	if ps.closed || len(ps.subs) > 0 || !ps.handle.Status.Temporary || (ps.gchat != nil && ps.gchat.IsSessionBridged(ps.id)) {
 		return
 	}
 	if ps.orphanTimer != nil {
@@ -464,7 +489,7 @@ func (ps *proxiedRemoteSession) maybeArmOrphanTimerLocked() {
 	var timer *time.Timer
 	timer = time.AfterFunc(ps.orphanGrace, func() {
 		ps.mu.Lock()
-		if ps.closed || len(ps.subs) > 0 || ps.orphanTimer != timer || !ps.handle.Status.Temporary {
+		if ps.closed || len(ps.subs) > 0 || ps.orphanTimer != timer || !ps.handle.Status.Temporary || (ps.gchat != nil && ps.gchat.IsSessionBridged(ps.id)) {
 			if ps.orphanTimer == timer {
 				ps.orphanTimer = nil
 			}
@@ -511,7 +536,7 @@ func (ps *proxiedRemoteSession) Snapshot(ctx context.Context, p protocol.Session
 		return nil, err
 	}
 	state := ps.hostState()
-	stampBrainRemoteHandle(&snap.Session, ps.ws.HostID, state)
+	stampBrainRemoteHandle(&snap.Session, ps.ws.HostID, state, ps.gchat)
 	latest := ps.ring.LatestSeq()
 	snap.LatestSeq = latest
 	snap.Session.LatestSeq = latest
@@ -571,65 +596,65 @@ func (ps *proxiedRemoteSession) forwardRPC(ctx context.Context, method string, r
 	case protocol.MethodProvidersSwitch:
 		var st protocol.StatusSnapshot
 		if json.Unmarshal(res, &st) == nil {
-			stampBrainRemoteStatus(&st, ps.ws.HostID, state)
+			stampBrainRemoteStatus(&st, ps.ws.HostID, state, ps.id, ps.gchat)
 			return st, nil
 		}
 	case protocol.MethodProvidersSaveCustom:
 		var sr protocol.ProvidersSaveCustomResult
 		if json.Unmarshal(res, &sr) == nil {
-			stampBrainRemoteStatus(sr.Status, ps.ws.HostID, state)
+			stampBrainRemoteStatus(sr.Status, ps.ws.HostID, state, ps.id, ps.gchat)
 			return sr, nil
 		}
 	case protocol.MethodProvidersCurate:
 		var cr protocol.ProvidersCurateResult
 		if json.Unmarshal(res, &cr) == nil {
-			stampBrainRemoteStatus(cr.Status, ps.ws.HostID, state)
+			stampBrainRemoteStatus(cr.Status, ps.ws.HostID, state, ps.id, ps.gchat)
 			return cr, nil
 		}
 	case protocol.MethodSessionYolo:
 		var yr protocol.SessionYoloResult
 		if json.Unmarshal(res, &yr) == nil {
-			stampBrainRemoteStatus(&yr.Status, ps.ws.HostID, state)
+			stampBrainRemoteStatus(&yr.Status, ps.ws.HostID, state, ps.id, ps.gchat)
 			return yr, nil
 		}
 	case protocol.MethodOnboardingComplete:
 		var h protocol.SessionHandle
 		if json.Unmarshal(res, &h) == nil {
-			stampBrainRemoteHandle(&h, ps.ws.HostID, state)
+			stampBrainRemoteHandle(&h, ps.ws.HostID, state, ps.gchat)
 			ps.updateHandle(h)
 			return h, nil
 		}
 	case protocol.MethodModelsSelect:
 		var mr protocol.ModelsSelectResult
 		if json.Unmarshal(res, &mr) == nil {
-			stampBrainRemoteHandle(&mr.Session, ps.ws.HostID, state)
+			stampBrainRemoteHandle(&mr.Session, ps.ws.HostID, state, ps.gchat)
 			ps.updateHandle(mr.Session)
 			return mr, nil
 		}
 	case protocol.MethodSessionPromote:
 		var pr protocol.SessionPromoteResult
 		if json.Unmarshal(res, &pr) == nil {
-			stampBrainRemoteHandle(&pr.Session, ps.ws.HostID, state)
+			stampBrainRemoteHandle(&pr.Session, ps.ws.HostID, state, ps.gchat)
 			ps.updateHandle(pr.Session)
 			return pr, nil
 		}
 	case protocol.MethodSessionRewind:
 		var rr protocol.SessionRewindResult
 		if json.Unmarshal(res, &rr) == nil {
-			stampBrainRemoteHandle(&rr.Session, ps.ws.HostID, state)
+			stampBrainRemoteHandle(&rr.Session, ps.ws.HostID, state, ps.gchat)
 			ps.updateHandle(rr.Session)
 			return rr, nil
 		}
 	case protocol.MethodReasoningCycle:
 		var rr protocol.ReasoningCycleResult
 		if json.Unmarshal(res, &rr) == nil {
-			stampBrainRemoteStatus(&rr.Status, ps.ws.HostID, state)
+			stampBrainRemoteStatus(&rr.Status, ps.ws.HostID, state, ps.id, ps.gchat)
 			return rr, nil
 		}
 	case protocol.MethodPromptsSelect:
 		var pr protocol.PromptsSelectResult
 		if json.Unmarshal(res, &pr) == nil {
-			stampBrainRemoteStatus(&pr.Status, ps.ws.HostID, state)
+			stampBrainRemoteStatus(&pr.Status, ps.ws.HostID, state, ps.id, ps.gchat)
 			return pr, nil
 		}
 	}
@@ -914,11 +939,16 @@ func (s *Server) ensureProxiedSession(ctx context.Context, peer *brainRemotePeer
 		s.opts.CoalesceWindow,
 		s.opts.TemporaryOrphanGrace,
 		func(deadID string) {
+			if s.gchat != nil {
+				s.gchat.OnSessionClosed(deadID)
+			}
 			s.mu.Lock()
 			delete(s.proxiedSessions, deadID)
 			s.mu.Unlock()
 		},
 	)
+	ps.gchat = s.gchat
+	stampBrainRemoteHandle(&ps.handle, ws.HostID, ps.hostStateVal, s.gchat)
 	if _, err := peer.cli.SessionAttach(ctx, h.SessionID, 0); err != nil {
 		_ = ps.closeLocal()
 		return nil, err
@@ -967,6 +997,9 @@ func (s *Server) evictBrainHost(hostID string) {
 	s.mu.Unlock()
 
 	for _, ps := range sessions {
+		if s.gchat != nil {
+			s.gchat.OnSessionClosed(ps.id)
+		}
 		_ = ps.closeLocal()
 	}
 	if s.fsWatchMgr != nil {
@@ -1041,9 +1074,32 @@ func (s *Server) registerSessionAware(conn *jsonrpc.Conn, method string, local j
 			var probe struct {
 				SessionID string   `json:"sessionId"`
 				Path      []string `json:"path"`
+				Op        string   `json:"op"`
+				Args      string   `json:"args"`
 			}
 			if json.Unmarshal(raw, &probe) == nil && strings.TrimSpace(probe.SessionID) != "" {
 				if ps := s.lookupProxiedSession(probe.SessionID); ps != nil {
+					if method == protocol.MethodOpsInvoke {
+						pPath := probe.Path
+						if len(pPath) == 0 && strings.TrimSpace(probe.Op) != "" {
+							pPath = strings.Fields(strings.TrimPrefix(strings.TrimSpace(probe.Op), "/"))
+						}
+						if len(pPath) > 0 && (strings.EqualFold(pPath[0], "google-chat") || strings.EqualFold(pPath[0], "gchat")) {
+							return s.handleOpsInvoke(ctx, raw)
+						}
+						if principalFrom(ctx).isGoogleChat() && len(pPath) > 0 && isBlockedGoogleChatOp(pPath[0]) {
+							return nil, &jsonrpc.RPCError{
+								Code:    protocol.ErrCodePermissionDenied,
+								Message: fmt.Sprintf("/%s is blocked from Google Chat for security", strings.ToLower(pPath[0])),
+							}
+						}
+					}
+					if method == protocol.MethodSessionYolo && principalFrom(ctx).isGoogleChat() && !ps.Handle().Yolo {
+						return nil, &jsonrpc.RPCError{
+							Code:    protocol.ErrCodePermissionDenied,
+							Message: "enabling YOLO mode from Google Chat is blocked for security; enable YOLO in Desktop or a local terminal",
+						}
+					}
 					if proxiedMethodStartsTurn(method, probe.Path) {
 						if err := s.checkCanStartTurn(); err != nil {
 							return nil, err
@@ -1095,6 +1151,9 @@ func (s *Server) listBrainRemoteSessions(ctx context.Context, hostID, root, scop
 	out := make([]protocol.SessionSummary, 0, len(res.Sessions))
 	for _, item := range res.Sessions {
 		item.HostID = hostID
+		if s.gchat != nil {
+			item.GoogleChatBridged = s.gchat.IsSessionBridged(item.SessionID)
+		}
 		if item.Root != "" {
 			if ws, wErr := storage.NewRemoteWorkspace(hostID, item.Root); wErr == nil {
 				if slug, sErr := storage.ProjectSlug(ws.Key()); sErr == nil {
@@ -1113,6 +1172,16 @@ func (s *Server) listBrainRemoteSessions(ctx context.Context, hostID, root, scop
 func (s *Server) maybeForwardBrainRemoteSettings(ctx context.Context, method, rawScope, rawHostID, rawRoot string, raw json.RawMessage) (any, bool, error) {
 	if strings.TrimSpace(rawHostID) == "" && !storage.IsRemoteWorkspaceKey(rawRoot) {
 		return nil, false, nil
+	}
+	if method == protocol.MethodSettingsSet || method == protocol.MethodSettingsClear {
+		var keyProbe struct {
+			Key string `json:"key"`
+		}
+		if json.Unmarshal(raw, &keyProbe) == nil && strings.HasPrefix(strings.TrimSpace(keyProbe.Key), "sagittarius.chat.googleChat.") {
+			// Google Chat bridge runs on the local daemon, so its global settings
+			// must always be stored locally rather than on the remote SSH host.
+			return nil, false, nil
+		}
 	}
 	ws, err := s.resolveWorkspaceArg(rawHostID, rawRoot, "root")
 	if err != nil {

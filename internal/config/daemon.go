@@ -48,6 +48,12 @@ func IsGlobalOnlySettingKey(key string) bool {
 		key == FilesHotExitKey ||
 		key == EditorMinimapKey ||
 		key == GlobalDirSettingKey ||
+		key == "sagittarius.chat.googleChat.enabled" ||
+		key == "sagittarius.chat.googleChat.spaceId" ||
+		key == "sagittarius.chat.googleChat.authorizedUsers" ||
+		key == "sagittarius.chat.googleChat.projectId" ||
+		key == "sagittarius.chat.googleChat.subscriptionId" ||
+		key == "sagittarius.chat.googleChat.credentialsFile" ||
 		strings.HasPrefix(key, "paths.projectDirOverrides") ||
 		strings.HasPrefix(key, "paths.runAsUserByWorkspace") ||
 		strings.HasPrefix(key, "daemon.")

@@ -42,7 +42,11 @@ func (h *appHooks) TeamStatusText(ctx context.Context) (string, error) {
 	if !st.RequirePlanBeforeEdits {
 		planGate = "off"
 	}
-	fmt.Fprintf(&b, "Team ID: %s  (plan-gate: %s · member turns: %d/%d)\n", st.TeamID, planGate, st.MemberTurnsUsed, st.MaxMemberTurns)
+	createGate := "on"
+	if !st.AllowCreateMembers {
+		createGate = "off"
+	}
+	fmt.Fprintf(&b, "Team ID: %s  (plan-gate: %s · create-members: %s · member turns: %d/%d)\n", st.TeamID, planGate, createGate, st.MemberTurnsUsed, st.MaxMemberTurns)
 	if len(st.Grants) == 0 {
 		b.WriteString("Granted projects: (none — run /team grant <path>)\n")
 	} else {
@@ -68,7 +72,11 @@ func (h *appHooks) TeamStatusText(ctx context.Context) (string, error) {
 			if m.PlanApproved {
 				planTag = " · plan approved"
 			}
-			fmt.Fprintf(&b, "  - %s (%s) · mode=%s · state=%s%s\n", m.Name, m.MemberID, m.Mode, m.State, planTag)
+			descTag := ""
+			if m.Description != "" {
+				descTag = " — " + m.Description
+			}
+			fmt.Fprintf(&b, "  - %s (%s) · mode=%s · state=%s%s%s\n", m.Name, m.MemberID, m.Mode, m.State, planTag, descTag)
 		}
 	}
 	return strings.TrimRight(b.String(), "\n"), nil
@@ -100,11 +108,11 @@ func (h *appHooks) TeamRevokeProject(ctx context.Context, hostID, root string) (
 	return fmt.Sprintf("Revoked project access: %s", root), nil
 }
 
-func (h *appHooks) TeamAttachSession(ctx context.Context, sessionID, roleName string) (string, error) {
+func (h *appHooks) TeamAttachSession(ctx context.Context, sessionID, roleName, description string) (string, error) {
 	if !h.HasTeamController() {
 		return "", ErrNoTeamController
 	}
-	info, err := h.app.runner.TeamController().AttachExistingSession(ctx, sessionID, roleName)
+	info, err := h.app.runner.TeamController().AttachExistingSession(ctx, sessionID, roleName, description)
 	if err != nil {
 		return "", err
 	}
@@ -132,6 +140,19 @@ func (h *appHooks) TeamSetPlanGate(ctx context.Context, require bool) (string, e
 		return "Plan-before-edits gate enabled for Team Members.", nil
 	}
 	return "Plan-before-edits gate disabled for Team Members.", nil
+}
+
+func (h *appHooks) TeamSetCreateMembers(ctx context.Context, allow bool) (string, error) {
+	if !h.HasTeamController() {
+		return "", ErrNoTeamController
+	}
+	if err := h.app.runner.TeamController().SetAllowCreateMembers(ctx, allow); err != nil {
+		return "", err
+	}
+	if allow {
+		return "Team Lead member creation enabled.", nil
+	}
+	return "Team Lead member creation disabled (only user-attached chats may be used).", nil
 }
 
 func (h *appHooks) TeamTakeOver(ctx context.Context) (string, error) {

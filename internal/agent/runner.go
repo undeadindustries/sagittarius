@@ -1077,8 +1077,14 @@ func (r *Runner) InteractionMode() modes.Mode {
 // SetInteractionMode switches mode and refreshes the resolved model.
 func (r *Runner) SetInteractionMode(mode modes.Mode) string {
 	r.prefixDet.noteExpectedBreak("mode-change")
+	prevMode := r.InteractionMode()
 	if r.modeState != nil {
 		r.modeState.SetMode(mode)
+	}
+	if prevMode == modes.ModeTeamLead || mode == modes.ModeTeamLead {
+		r.modelMu.Lock()
+		r.systemDirty = true
+		r.modelMu.Unlock()
 	}
 	if !r.pinned() {
 		r.refreshModelFromMode()
@@ -1086,6 +1092,17 @@ func (r *Runner) SetInteractionMode(mode modes.Mode) string {
 		r.rebuildSystem()
 	}
 	return r.Model()
+}
+
+// RefreshTeamSystemPrompt recomposes the mode suffix (including the stable
+// Active Team Roster block) when Team Lead members or member-creation settings
+// change.
+func (r *Runner) RefreshTeamSystemPrompt() {
+	if r == nil {
+		return
+	}
+	r.prefixDet.noteExpectedBreak("team-roster")
+	r.applyModeSystemSuffix()
 }
 
 // ResetModelScopedTelemetry clears the previous model's last-turn token and

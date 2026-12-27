@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/undeadindustries/sagittarius/internal/agent"
 	"github.com/undeadindustries/sagittarius/internal/bgproc"
 	"github.com/undeadindustries/sagittarius/internal/config"
 	"github.com/undeadindustries/sagittarius/internal/session"
@@ -205,6 +206,13 @@ func (ms *managedSession) statusSnapshot() protocol.StatusSnapshot {
 	if ms.team != nil {
 		ms.team.EnrichStatus(ms, &snap)
 	}
+	if ms.gchat != nil {
+		bridged, configured, st, errText := ms.gchat.SessionStatus(ms.id)
+		snap.GoogleChatBridged = bridged
+		snap.GoogleChatConfigured = configured
+		snap.GoogleChatState = st
+		snap.GoogleChatError = errText
+	}
 	return snap
 }
 
@@ -316,7 +324,7 @@ func resolveChatAwareScope(raw string, projectAvailable bool) (config.SettingSco
 	return scope, nil
 }
 
-func (s *Server) handleSessionYolo(_ context.Context, raw json.RawMessage) (any, error) {
+func (s *Server) handleSessionYolo(ctx context.Context, raw json.RawMessage) (any, error) {
 	var in protocol.SessionIDParams
 	if err := json.Unmarshal(raw, &in); err != nil {
 		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
@@ -327,6 +335,12 @@ func (s *Server) handleSessionYolo(_ context.Context, raw json.RawMessage) (any,
 	}
 	if err := s.team.CheckHumanMutationAllowed(ms); err != nil {
 		return nil, err
+	}
+	if principalFrom(ctx).isGoogleChat() && ms.eng != nil && ms.eng.Runner != nil && ms.eng.Runner.ApprovalMode() != agent.ApprovalYolo {
+		return nil, &jsonrpc.RPCError{
+			Code:    protocol.ErrCodePermissionDenied,
+			Message: "enabling YOLO mode from Google Chat is blocked for security; enable YOLO in Desktop or a local terminal",
+		}
 	}
 	ms.opMu.Lock()
 	mode, yolo, err := ms.app.ToggleYolo()

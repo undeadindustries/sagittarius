@@ -20,9 +20,10 @@ import (
 type transportKind string
 
 const (
-	transportUnix   transportKind = "unix"
-	transportTCP    transportKind = "tcp"
-	transportStream transportKind = "stream"
+	transportUnix       transportKind = "unix"
+	transportTCP        transportKind = "tcp"
+	transportStream     transportKind = "stream"
+	transportGoogleChat transportKind = "google_chat"
 )
 
 // principal identifies the authenticated caller attached to a JSON-RPC
@@ -49,8 +50,20 @@ func localPrincipal(kind transportKind) principal {
 	}
 }
 
+func googleChatPrincipal() principal {
+	return principal{
+		transport: transportGoogleChat,
+		certName:  "google_chat",
+		caps:      tlsca.AllCaps(),
+	}
+}
+
 func (p principal) isLocal() bool {
-	return p.transport == transportUnix || p.transport == transportStream
+	return p.transport == transportUnix || p.transport == transportStream || p.transport == transportGoogleChat
+}
+
+func (p principal) isGoogleChat() bool {
+	return p.transport == transportGoogleChat
 }
 
 func (p principal) hasCap(need tlsca.Cap) bool {
@@ -181,6 +194,9 @@ var daemonMethodPolicies = map[string]methodPolicy{
 
 	protocol.MethodTeamConfigure: {kind: policyCap, cap: tlsca.CapApprove},
 	protocol.MethodTeamTakeOver:  {kind: policyCap, cap: tlsca.CapPrompt},
+
+	protocol.MethodGoogleChatStatus: {kind: policyCap, cap: tlsca.CapRead},
+	protocol.MethodGoogleChatSet:    {kind: policyCap, cap: tlsca.CapApprove},
 
 	protocol.MethodMCPList:          {kind: policyCap, cap: tlsca.CapRead},
 	protocol.MethodMCPSave:          {kind: policyCap, cap: tlsca.CapAdmin},
@@ -625,7 +641,7 @@ func (s *Server) requiredCapsForCall(method string, base tlsca.Cap, raw json.Raw
 		if slash.IsBangInput(prompt.Text) {
 			require(tlsca.CapAdmin)
 		} else if slash.IsSlashInput(prompt.Text) {
-			if isApproveOp(nil, prompt.Text) {
+			if isApproveOp(nil, prompt.Text, "") {
 				require(tlsca.CapApprove)
 			} else if !isPromptSafeOp(nil, prompt.Text) {
 				require(tlsca.CapAdmin)
@@ -655,7 +671,7 @@ func (s *Server) requiredCapsForCall(method string, base tlsca.Cap, raw json.Raw
 				return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
 			}
 		}
-		if isApproveOp(in.Path, in.Op) {
+		if isApproveOp(in.Path, in.Op, in.Args) {
 			needed = []tlsca.Cap{tlsca.CapApprove}
 		} else if isPromptSafeOp(in.Path, in.Op) {
 			needed = []tlsca.Cap{tlsca.CapPrompt}
@@ -714,10 +730,16 @@ func isPromptSafeOp(path []string, rawOp string) bool {
 }
 
 // isApproveOp reports whether the invoked slash operation mutates workspace
-// files on disk (/undo) or Team Lead project grants/members (/team grant|revoke|attach|release|plan-gate),
+// files on disk (/undo) or Team Lead project grants/members (/team grant|revoke|attach|release|plan-gate|create-members),
 // requiring CapApprove rather than CapPrompt or CapAdmin-only.
-func isApproveOp(path []string, rawOp string) bool {
+func isApproveOp(path []string, rawOp, rawArgs string) bool {
 	parts := parseOpParts(path, rawOp)
+	if extra := strings.Fields(strings.TrimSpace(rawArgs)); len(extra) > 0 && len(parts) > 0 {
+		combined := make([]string, 0, len(parts)+len(extra))
+		combined = append(combined, parts...)
+		combined = append(combined, extra...)
+		parts = combined
+	}
 	if len(parts) == 0 {
 		return false
 	}
@@ -727,7 +749,7 @@ func isApproveOp(path []string, rawOp string) bool {
 	}
 	if head == "team" && len(parts) >= 2 {
 		switch strings.ToLower(strings.TrimSpace(parts[1])) {
-		case "grant", "revoke", "attach", "release", "plan-gate":
+		case "grant", "revoke", "attach", "release", "plan-gate", "create-members":
 			return true
 		}
 	}

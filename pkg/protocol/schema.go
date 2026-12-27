@@ -105,6 +105,8 @@ func GenerateSchema() ([]byte, error) {
 		reflect.TypeFor[TeamConfigureResult](),
 		reflect.TypeFor[TeamTakeOverParams](),
 		reflect.TypeFor[TeamTakeOverResult](),
+		reflect.TypeFor[GoogleChatSetParams](),
+		reflect.TypeFor[GoogleChatStatusResult](),
 		reflect.TypeFor[MCPListResult](),
 		reflect.TypeFor[MCPSaveParams](),
 		reflect.TypeFor[MCPNameParams](),

@@ -167,7 +167,16 @@ export function iconKindForCommand(opPath: string): SlashIconKind {
   if (root === "btw") return "btw";
   if (root === "run") return "shell";
   if (root === "skills" || root === "agents") return "skill";
-  if (root === "chat" || root === "resume" || root === "clear" || root === "compress") return "chat";
+  if (
+    root === "chat" ||
+    root === "resume" ||
+    root === "clear" ||
+    root === "compress" ||
+    root === "google-chat" ||
+    root === "gchat"
+  ) {
+    return "chat";
+  }
   if (
     root === "settings" ||
     root === "providers" ||

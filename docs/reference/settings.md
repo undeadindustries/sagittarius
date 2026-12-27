@@ -238,16 +238,16 @@ The judge is a read-only sub-runner (`ask` mode: `read_file` including `.png`/`.
 
 ### Google Chat Bridge (`sagittarius.chat.googleChat.*`)
 
-| Key | Type | Default | Purpose |
-|-----|------|---------|---------|
-| `enabled` | bool | `false` | Enable the Google Chat bridge for remote access via 1:1 direct messages. |
-| `spaceId` | string | empty | Target 1:1 DM space resource name (e.g. `spaces/AAAA...`). |
-| `authorizedUsers` | string[] | `[]` | List of authorized user resource names (`users/<id>`) and/or emails. Messages and button clicks from unlisted users are dropped silently. |
-| `projectId` | string | empty | GCP project ID hosting the Cloud Pub/Sub topic and subscription. |
-| `subscriptionId` | string | empty | Pub/Sub pull subscription ID. |
-| `credentialsFile` | string | empty | Path to GCP service account JSON key file (falls back to ADC if empty). |
-| `maxResultRunes` | int | `2000` | Character limit for tool execution output before posting to chat. |
-| `confirmTimeout` | int (seconds) | `300` | Timeout before an interactive tool approval card automatically fails closed and sends a deny. |
+| Key | Type | Default | Scope | Purpose |
+|-----|------|---------|-------|---------|
+| `enabled` | bool | `false` | Global only | Auto-enable the Google Chat bridge in standalone runs (`~/.sagittarius/settings.json`; project overrides are ignored). |
+| `spaceId` | string | empty | Global only | Target 1:1 DM space resource name (e.g. `spaces/AAAA...`). |
+| `authorizedUsers` | string[] | `[]` | Global only | List of authorized user resource names (`users/<id>`) and/or emails. Messages and button clicks from unlisted users are dropped silently. |
+| `projectId` | string | empty | Global only | GCP project ID hosting the Cloud Pub/Sub topic and subscription. |
+| `subscriptionId` | string | empty | Global only | Pub/Sub pull subscription ID. |
+| `credentialsFile` | string | empty | Global only | Path to GCP service account JSON key file (accepts `~` paths; falls back to ADC if empty). |
+| `maxResultRunes` | int | `2000` | Global or project | Character limit for tool execution output posted in standalone Google Chat mode. |
+| `confirmTimeout` | int (seconds) | `300` | Global or project | Timeout before a standalone `--google-chat` approval card fails closed and sends a deny (daemon-bridged sessions wait until answered or canceled, matching the Desktop app). |
 
 See [google-chat.md](../google-chat.md) for Google Cloud Console setup and architecture details.
 

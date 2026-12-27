@@ -296,7 +296,7 @@ func PruneModelOverridesAgainst(target, catalog *config.Settings) bool {
 	changed := false
 	if target.Sagittarius.Modes != nil {
 		modes := target.Sagittarius.Modes
-		for _, mc := range []*config.SagittariusModeConfig{modes.Agent, modes.Plan, modes.Ask, modes.Debug} {
+		for _, mc := range []*config.SagittariusModeConfig{modes.Agent, modes.Plan, modes.Ask, modes.Debug, modes.TeamLead} {
 			if pruneModeSlot(catalog, mc) {
 				changed = true
 			}

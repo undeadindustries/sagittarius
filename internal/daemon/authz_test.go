@@ -216,6 +216,11 @@ func TestAuthorizeMatrix(t *testing.T) {
 		{name: "admin without approve denied /undo in session/prompt", ctx: tcpCtx(tlsca.CapAdmin), method: protocol.MethodSessionPrompt, params: protocol.PromptParams{SessionID: "sess-1", Content: []protocol.ContentBlock{{Type: protocol.ContentText, Text: "/undo"}}}, wantCode: protocol.ErrCodeCapabilityRequired},
 		{name: "approve allows /undo in session/prompt", ctx: tcpCtx(tlsca.CapApprove), method: protocol.MethodSessionPrompt, params: protocol.PromptParams{SessionID: "sess-1", Content: []protocol.ContentBlock{{Type: protocol.ContentText, Text: "/undo"}}}, wantCode: 0},
 
+		// AD-305: /team mutating subcommands via ops/invoke path+args require CapApprove (orthogonal to CapAdmin).
+		{name: "admin without approve denied ops/invoke team create-members via args", ctx: tcpCtx(tlsca.CapAdmin), method: protocol.MethodOpsInvoke, params: protocol.OpsInvokeParams{Path: []string{"team"}, Args: "create-members on"}, wantCode: protocol.ErrCodeCapabilityRequired},
+		{name: "admin without approve denied ops/invoke /team op with create-members args", ctx: tcpCtx(tlsca.CapAdmin), method: protocol.MethodOpsInvoke, params: protocol.OpsInvokeParams{Op: "/team", Args: "create-members on"}, wantCode: protocol.ErrCodeCapabilityRequired},
+		{name: "approve allows ops/invoke team create-members via args", ctx: tcpCtx(tlsca.CapApprove), method: protocol.MethodOpsInvoke, params: protocol.OpsInvokeParams{Path: []string{"team"}, Args: "create-members on"}, wantCode: 0},
+
 		// P1-10: remote workspace refs on settings/set, settings/clear, project/forget, session/delete, session/archive require CapApprove in addition to CapAdmin.
 		{name: "admin without approve denied remote hostId settings/set", ctx: tcpCtx(tlsca.CapAdmin), method: protocol.MethodSettingsSet, params: protocol.SettingsSetParams{Scope: "project", HostID: "devbox", Root: "/srv/app", Key: "ui.theme", Value: "dark"}, wantCode: protocol.ErrCodeCapabilityRequired},
 		{name: "admin without approve denied ssh:// URI settings/set", ctx: tcpCtx(tlsca.CapAdmin), method: protocol.MethodSettingsSet, params: protocol.SettingsSetParams{Scope: "project", Root: "ssh://devbox/srv/app", Key: "ui.theme", Value: "dark"}, wantCode: protocol.ErrCodeCapabilityRequired},

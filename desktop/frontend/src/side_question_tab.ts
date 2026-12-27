@@ -1088,17 +1088,25 @@ export class SideQuestionTab implements PanelBodyTab {
       void this.opts.onCopyText(code);
     });
 
-    const copyBtn = btn("Copy", "btn btn-sm btn-link sag-btw-copy-btn", () => {
-      const currentText = this.latestAssistantText.get(groupId) ?? answerMarkdown;
-      void this.opts.onCopyText(currentText).then(() => {
-        setTextIfChanged(copyBtn, "Copied");
-        window.setTimeout(() => {
-          if (copyBtn.isConnected) {
-            setTextIfChanged(copyBtn, "Copy");
-          }
-        }, 1400);
-      });
-    });
+    const copyBtn = btn(
+      "Copy all",
+      "btn btn-sm btn-link sag-btw-copy-btn",
+      () => {
+        const currentText = this.latestAssistantText.get(groupId) ?? answerMarkdown;
+        void this.opts.onCopyText(currentText).then(() => {
+          setTextIfChanged(copyBtn, "Copied");
+          window.setTimeout(() => {
+            if (copyBtn.isConnected) {
+              setTextIfChanged(copyBtn, "Copy all");
+            }
+          }, 1400);
+        });
+      },
+      {
+        "aria-label": "Copy full response",
+        title: "Copy entire response as Markdown",
+      },
+    );
 
     return el("div", { className: "sag-btw-assistant-msg" }, [
       mdContainer,

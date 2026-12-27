@@ -263,6 +263,8 @@ type model struct {
 	// card renders the numbered menu in scrollback until the user picks a
 	// choice. The decision is once / session / deny.
 	confirmReply chan ui.ConfirmDecision
+	// confirmInteractionID identifies the active confirmation prompt on screen.
+	confirmInteractionID string
 	// confirmCard is the specific tool card currently awaiting confirmation
 	// (distinct from activeCard when a mirrored Team Member confirm arrives).
 	confirmCard *toolCard
@@ -280,6 +282,8 @@ type model struct {
 	// active tool card renders the structured picker (options + an automatic
 	// "Other" entry) until the user answers.
 	askReply chan ui.AskAnswer
+	// askInteractionID identifies the active ask_user prompt on screen.
+	askInteractionID string
 	// askChoice is the highlighted row in the asking card's menu (0-based;
 	// len(options) is the automatic "Other" entry).
 	askChoice int

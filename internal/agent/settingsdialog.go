@@ -296,6 +296,11 @@ func readSettingScopeValue(s *config.Settings, activeProviderID, key string) str
 			return fmtPtrBool(sag.Team.RequirePlanBeforeEdits)
 		}
 		return ""
+	case "sagittarius.team.allowCreateMembers":
+		if sag := sagOf(s); sag != nil && sag.Team != nil {
+			return fmtPtrBool(sag.Team.AllowCreateMembers)
+		}
+		return ""
 	case "sagittarius.team.maxMemberTurns":
 		if sag := sagOf(s); sag != nil && sag.Team != nil {
 			return fmtPtrInt(sag.Team.MaxMemberTurns)
@@ -1070,6 +1075,18 @@ func applySettingValue(s *config.Settings, key, value string) error {
 			s.Sagittarius.Team = &config.SagittariusTeamConfig{}
 		}
 		s.Sagittarius.Team.RequirePlanBeforeEdits = &b
+	case "sagittarius.team.allowCreateMembers":
+		b, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("allowCreateMembers must be true/false: %w", err)
+		}
+		if s.Sagittarius == nil {
+			s.Sagittarius = &config.SagittariusSettings{}
+		}
+		if s.Sagittarius.Team == nil {
+			s.Sagittarius.Team = &config.SagittariusTeamConfig{}
+		}
+		s.Sagittarius.Team.AllowCreateMembers = &b
 	case "sagittarius.team.maxMemberTurns":
 		n, err := strconv.Atoi(value)
 		if err != nil {
@@ -1467,6 +1484,10 @@ func clearSettingValue(s *config.Settings, key string) error {
 	case "sagittarius.team.requirePlanBeforeEdits":
 		if s.Sagittarius != nil && s.Sagittarius.Team != nil {
 			s.Sagittarius.Team.RequirePlanBeforeEdits = nil
+		}
+	case "sagittarius.team.allowCreateMembers":
+		if s.Sagittarius != nil && s.Sagittarius.Team != nil {
+			s.Sagittarius.Team.AllowCreateMembers = nil
 		}
 	case "sagittarius.team.maxMemberTurns":
 		if s.Sagittarius != nil && s.Sagittarius.Team != nil {

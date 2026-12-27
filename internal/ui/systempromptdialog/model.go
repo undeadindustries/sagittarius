@@ -151,7 +151,7 @@ func New(ctx context.Context, deps Deps) (Model, tea.Cmd) {
 		deps:      deps,
 		ctx:       ctx,
 		th:        theme.Default(),
-		scopeSel:  scopedialog.NewScopeSelectorFor(config.ScopeProject, deps.ProjectAvailable()),
+		scopeSel:  scopedialog.NewChatScopeSelectorFor(deps.ProjectAvailable()),
 		presets:   opts,
 		currentID: deps.CurrentPresetID(),
 		spin:      spinner.New(spinner.WithSpinner(spinner.MiniDot)),

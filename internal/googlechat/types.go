@@ -24,15 +24,31 @@ type Thread struct {
 	ThreadKey string `json:"threadKey,omitempty"`
 }
 
+// AttachmentDataRef references uploaded binary attachment data for chat/v1 Media.Download.
+type AttachmentDataRef struct {
+	ResourceName          string `json:"resourceName,omitempty"`
+	AttachmentUploadToken string `json:"attachmentUploadToken,omitempty"`
+}
+
+// Attachment represents a file or image attached to a Google Chat message.
+type Attachment struct {
+	Name              string             `json:"name,omitempty"`
+	ContentName       string             `json:"contentName,omitempty"`
+	ContentType       string             `json:"contentType,omitempty"`
+	Source            string             `json:"source,omitempty"` // "UPLOADED_CONTENT" or "DRIVE_FILE"
+	AttachmentDataRef *AttachmentDataRef `json:"attachmentDataRef,omitempty"`
+}
+
 // Message represents a Google Chat message.
 type Message struct {
-	Name         string   `json:"name,omitempty"` // e.g. "spaces/SPACE_ID/messages/MESSAGE_ID"
-	Text         string   `json:"text,omitempty"`
-	Sender       *User    `json:"sender,omitempty"`
-	Thread       *Thread  `json:"thread,omitempty"`
-	Space        *Space   `json:"space,omitempty"`
-	CardsV2      []CardV2 `json:"cardsV2,omitempty"`
-	ArgumentText string   `json:"argumentText,omitempty"`
+	Name         string       `json:"name,omitempty"` // e.g. "spaces/SPACE_ID/messages/MESSAGE_ID"
+	Text         string       `json:"text,omitempty"`
+	Sender       *User        `json:"sender,omitempty"`
+	Thread       *Thread      `json:"thread,omitempty"`
+	Space        *Space       `json:"space,omitempty"`
+	CardsV2      []CardV2     `json:"cardsV2,omitempty"`
+	Attachments  []Attachment `json:"attachment,omitempty"`
+	ArgumentText string       `json:"argumentText,omitempty"`
 }
 
 // CardV2 wraps a Card with a cardId.
@@ -97,6 +113,7 @@ type Button struct {
 	Icon     *Icon    `json:"icon,omitempty"`
 	OnClick  *OnClick `json:"onClick,omitempty"`
 	Disabled bool     `json:"disabled,omitempty"`
+	Type     string   `json:"type,omitempty"` // e.g. "OUTLINED", "FILLED", "FILLED_TONAL", "BORDERLESS"
 }
 
 // Icon specifies a known material icon or image URL.

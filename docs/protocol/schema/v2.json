@@ -973,6 +973,9 @@
         "changesRev": {
           "type": "integer"
         },
+        "clientId": {
+          "type": "string"
+        },
         "decision": {
           "type": "string"
         },
@@ -993,6 +996,9 @@
         },
         "hostState": {
           "type": "string"
+        },
+        "imageCount": {
+          "type": "integer"
         },
         "images": {
           "items": {
@@ -2314,6 +2320,56 @@
       "required": [
         "instance",
         "project"
+      ],
+      "type": "object"
+    },
+    "GoogleChatSetParams": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "enabled",
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "GoogleChatStatusResult": {
+      "additionalProperties": false,
+      "properties": {
+        "bridgedSessionId": {
+          "type": "string"
+        },
+        "bridgedTitle": {
+          "type": "string"
+        },
+        "configured": {
+          "type": "boolean"
+        },
+        "lastError": {
+          "type": "string"
+        },
+        "missingFields": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "spaceId": {
+          "type": "string"
+        },
+        "state": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "configured",
+        "state"
       ],
       "type": "object"
     },
@@ -4769,11 +4825,17 @@
     "PromptParams": {
       "additionalProperties": false,
       "properties": {
+        "clientId": {
+          "type": "string"
+        },
         "content": {
           "items": {
             "$ref": "#/$defs/ContentBlock"
           },
           "type": "array"
+        },
+        "origin": {
+          "type": "string"
         },
         "sessionId": {
           "type": "string"
@@ -4848,6 +4910,9 @@
     "PromptsListResult": {
       "additionalProperties": false,
       "properties": {
+        "chatId": {
+          "type": "string"
+        },
         "currentId": {
           "type": "string"
         },
@@ -5945,6 +6010,9 @@
         "general": {
           "type": "boolean"
         },
+        "googleChatBridged": {
+          "type": "boolean"
+        },
         "hostId": {
           "type": "string"
         },
@@ -6394,6 +6462,9 @@
         "general": {
           "type": "boolean"
         },
+        "googleChatBridged": {
+          "type": "boolean"
+        },
         "hostId": {
           "type": "string"
         },
@@ -6784,6 +6855,18 @@
         "goalStatus": {
           "type": "string"
         },
+        "googleChatBridged": {
+          "type": "boolean"
+        },
+        "googleChatConfigured": {
+          "type": "boolean"
+        },
+        "googleChatError": {
+          "type": "string"
+        },
+        "googleChatState": {
+          "type": "string"
+        },
         "grillStatus": {
           "type": "string"
         },
@@ -6947,6 +7030,12 @@
     "TeamConfigureParams": {
       "additionalProperties": false,
       "properties": {
+        "allowCreateMembers": {
+          "type": "boolean"
+        },
+        "attachRoleDescription": {
+          "type": "string"
+        },
         "attachRoleName": {
           "type": "string"
         },
@@ -6973,6 +7062,15 @@
         },
         "sessionId": {
           "type": "string"
+        },
+        "updateMemberDescription": {
+          "type": "string"
+        },
+        "updateMemberId": {
+          "type": "string"
+        },
+        "updateMemberName": {
+          "type": "string"
         }
       },
       "required": [
@@ -6995,6 +7093,9 @@
     "TeamLeadStatus": {
       "additionalProperties": false,
       "properties": {
+        "allowCreateMembers": {
+          "type": "boolean"
+        },
         "grants": {
           "items": {
             "$ref": "#/$defs/TeamWorkspaceGrant"
@@ -7027,6 +7128,7 @@
         }
       },
       "required": [
+        "allowCreateMembers",
         "maxMemberTurns",
         "memberTurnsUsed",
         "requirePlanBeforeEdits",
@@ -7069,6 +7171,9 @@
         "approvedPlanPath": {
           "type": "string"
         },
+        "description": {
+          "type": "string"
+        },
         "hostId": {
           "type": "string"
         },
@@ -7100,6 +7205,9 @@
           "type": "string"
         },
         "state": {
+          "type": "string"
+        },
+        "systemPrompt": {
           "type": "string"
         },
         "title": {

@@ -127,7 +127,10 @@ func modelCommand() Command {
 
 // modelProjectFlag saves a direct /model pick to the project settings file
 // instead of the global one.
-const modelProjectFlag = "--project"
+const (
+	modelProjectFlag = "--project"
+	modelChatFlag    = "--chat"
+)
 
 // parseModelArgs splits /model's arguments into the {provider}/{model} pick
 // and the save scope. The flag may come before or after the pick.
@@ -135,8 +138,15 @@ func parseModelArgs(args string) (pick string, scope config.SettingScope, err er
 	scope = config.ScopeGlobal
 	var rest []string
 	for field := range strings.FieldsSeq(args) {
-		if field == modelProjectFlag {
+		switch strings.ToLower(field) {
+		case modelProjectFlag, "-p":
 			scope = config.ScopeProject
+			continue
+		case modelChatFlag, "-c":
+			scope = config.ScopeChat
+			continue
+		case "--global", "-g":
+			scope = config.ScopeGlobal
 			continue
 		}
 		rest = append(rest, field)
@@ -188,7 +198,10 @@ func handleModelPick(ctx *Context) Result {
 		return ErrorResult(err)
 	}
 	msg := fmt.Sprintf("Model → %s/%s", displayOrID, model)
-	if scope == config.ScopeProject {
+	switch scope {
+	case config.ScopeChat:
+		msg += " (saved for this chat)"
+	case config.ScopeProject:
 		msg += " (saved for this project)"
 	}
 	if resolved != "" && resolved != model {
@@ -212,8 +225,8 @@ func modelsCommand() Command {
 func systemPromptCommand() Command {
 	return Command{
 		Name:        "system-prompt",
-		Description: "Set or clear the system prompt (project or global). Opens a picker, or accepts a preset id, custom prompt name, or 'clear' with optional --global/--project",
-		Args:        "[<preset|custom|clear>] [--global|--project]",
+		Description: "Set or clear the system prompt (chat, project, or global). Opens a picker, or accepts a preset id, custom prompt name, or 'clear' with optional --chat/--project/--global",
+		Args:        "[<preset|custom|clear>] [--chat|--project|--global]",
 		Interactive: true,
 		Handler:     handleSystemPrompt,
 		ArgComplete: systemPromptArgComplete,
@@ -255,6 +268,9 @@ func parseSystemPromptArgs(raw string) (presetID string, clearSelection bool, sc
 	var positional []string
 	for _, tok := range fields {
 		switch strings.ToLower(tok) {
+		case "--chat", "-c":
+			scope = config.ScopeChat
+			scopeSet = true
 		case "--global", "-g":
 			scope = config.ScopeGlobal
 			scopeSet = true
@@ -266,15 +282,21 @@ func parseSystemPromptArgs(raw string) (presetID string, clearSelection bool, sc
 		}
 	}
 	if len(positional) == 2 && !scopeSet {
-		parsed, sErr := parseScope(positional[1])
-		if sErr != nil {
-			return "", false, scope, false, sErr
+		if strings.EqualFold(positional[1], "chat") {
+			scope = config.ScopeChat
+			scopeSet = true
+			positional = positional[:1]
+		} else {
+			parsed, sErr := parseScope(positional[1])
+			if sErr != nil {
+				return "", false, scope, false, sErr
+			}
+			scope = parsed
+			scopeSet = true
+			positional = positional[:1]
 		}
-		scope = parsed
-		scopeSet = true
-		positional = positional[:1]
 	} else if len(positional) > 1 {
-		return "", false, scope, scopeSet, fmt.Errorf("/system-prompt: unexpected arguments %q (usage: /system-prompt [<preset|custom|clear>] [--global|--project])", strings.Join(positional, " "))
+		return "", false, scope, scopeSet, fmt.Errorf("/system-prompt: unexpected arguments %q (usage: /system-prompt [<preset|custom|clear>] [--chat|--project|--global])", strings.Join(positional, " "))
 	}
 	if len(positional) == 0 {
 		return "", false, scope, scopeSet, nil
@@ -319,8 +341,8 @@ func modesCommand() Command {
 			{
 				Name:        "override",
 				Hidden:      true, // headless/scripting; bare /modes opens the interactive editor
-				Description: "Set a mode routing override headlessly (scope: global|project; default project)",
-				Args:        "<agent|plan|ask|debug> <Provider/Model> [global|project]",
+				Description: "Set a mode routing override headlessly (scope: chat|project|global; default project)",
+				Args:        "<agent|plan|ask|debug|team-lead> <Provider/Model> [chat|project|global]",
 				Interactive: true,
 				Handler:     handleModesOverride,
 			},
@@ -328,7 +350,7 @@ func modesCommand() Command {
 				Name:        "clear",
 				Hidden:      true,
 				Description: "Clear a mode routing override headlessly",
-				Args:        "<agent|plan|ask|debug> [global|project]",
+				Args:        "<agent|plan|ask|debug|team-lead> [chat|project|global]",
 				Interactive: true,
 				Handler:     handleModesClear,
 			},
@@ -394,13 +416,15 @@ func handleModesClear(ctx *Context) Result {
 }
 
 func parseScope(s string) (config.SettingScope, error) {
-	switch strings.ToLower(s) {
-	case "global", "user":
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "chat", "--chat", "-c":
+		return config.ScopeChat, nil
+	case "global", "user", "--global", "-g":
 		return config.ScopeGlobal, nil
-	case "project", "workspace":
+	case "project", "workspace", "--project", "-p":
 		return config.ScopeProject, nil
 	default:
-		return config.ScopeProject, fmt.Errorf("unknown scope %q (expected global or project)", s)
+		return config.ScopeProject, fmt.Errorf("unknown scope %q (expected chat, project, or global)", s)
 	}
 }
 
@@ -422,7 +446,7 @@ func trailingScope(parts []string, docs *config.Documents) (config.SettingScope,
 		return defaultProjectScope(docs), nil
 	}
 	if len(parts) > 1 {
-		return config.ScopeProject, fmt.Errorf("unexpected arguments %q (expected [global|project])", strings.Join(parts, " "))
+		return config.ScopeProject, fmt.Errorf("unexpected arguments %q (expected [chat|project|global])", strings.Join(parts, " "))
 	}
 	return parseScope(parts[0])
 }

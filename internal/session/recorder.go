@@ -702,6 +702,18 @@ func (r *Recorder) SetTeamState(snap *TeamSnapshot) error {
 		cp.MemberSessionIDs = make([]string, len(snap.MemberSessionIDs))
 		copy(cp.MemberSessionIDs, snap.MemberSessionIDs)
 	}
+	if len(snap.Members) > 0 {
+		cp.Members = make([]TeamMemberSnapshot, len(snap.Members))
+		copy(cp.Members, snap.Members)
+	}
+	if snap.Active != nil {
+		v := *snap.Active
+		cp.Active = &v
+	}
+	if snap.AllowCreateMembers != nil {
+		v := *snap.AllowCreateMembers
+		cp.AllowCreateMembers = &v
+	}
 	set := SetRecord{
 		Set: &MetadataRecord{
 			TeamState: &cp,

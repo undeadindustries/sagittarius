@@ -68,3 +68,34 @@ func ResolveGoogleChat(global, project *Settings) GoogleChatResolved {
 
 	return res
 }
+
+// ResolveDaemonGoogleChat resolves Google Chat configuration for the multi-session
+// daemon strictly from global settings (~/.sagittarius/settings.json) so an
+// untrusted project's .sagittarius/settings.json can never override credentials,
+// authorizedUsers, spaceId, or Pub/Sub subscriptions.
+func ResolveDaemonGoogleChat(global *Settings) GoogleChatResolved {
+	return ResolveGoogleChat(global, nil)
+}
+
+// MissingFields lists any required Google Chat settings keys that are unset.
+func (c GoogleChatResolved) MissingFields() []string {
+	var missing []string
+	if c.SpaceID == "" {
+		missing = append(missing, "spaceId")
+	}
+	if c.ProjectID == "" {
+		missing = append(missing, "projectId")
+	}
+	if c.SubscriptionID == "" {
+		missing = append(missing, "subscriptionId")
+	}
+	if len(c.AuthorizedUsers) == 0 {
+		missing = append(missing, "authorizedUsers")
+	}
+	return missing
+}
+
+// IsConfigured reports whether all required Google Chat bridge fields are set.
+func (c GoogleChatResolved) IsConfigured() bool {
+	return len(c.MissingFields()) == 0
+}

@@ -446,6 +446,9 @@ func (s *Server) handleToolsToggle(ctx context.Context, raw json.RawMessage) (an
 	if err != nil {
 		return nil, err
 	}
+	if err := s.team.CheckHumanMutationAllowed(ms); err != nil {
+		return nil, err
+	}
 	deps := ms.app.ToolsDialogDeps()
 	scope := config.ScopeGlobal
 	if err := ms.withIdleOp(func() error {

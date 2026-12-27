@@ -115,6 +115,9 @@ type ServerOptions struct {
 	// DiscoverGCPFunc optionally overrides GCEResolver.ListInstances in
 	// remote/discoverGCP (used by deterministic unit tests).
 	DiscoverGCPFunc func(ctx context.Context, project string, cfg *config.GCPIAPConfig) ([]remote.DiscoveredGCEInstance, error)
+	// GoogleChatFactory optionally overrides Google Chat REST client and Pub/Sub
+	// subscriber construction (used by deterministic integration tests).
+	GoogleChatFactory GoogleChatFactory
 }
 
 const (
@@ -173,6 +176,7 @@ type Server struct {
 	fsWatchMgr      *fsWatchManager
 	editorLSP       *editorLSPManager
 	team            *teamCoordinator
+	gchat           *googleChatSupervisor
 	brainLSP        brainLSPRelay
 	remoteTermSubs  map[brainTermKey]map[*jsonrpc.Conn]*brainTermSub
 	connBrainTerms  map[string]map[brainTermKey]brainTermOwned
@@ -253,6 +257,7 @@ func NewServer(opts ServerOptions) (*Server, error) {
 	s.fsWatchMgr = newFSWatchManager(s)
 	s.editorLSP = newEditorLSPManager(logger)
 	s.team = newTeamCoordinator(s)
+	s.gchat = newGoogleChatSupervisor(s)
 
 	if exe, exeErr := os.Executable(); exeErr == nil {
 		if sum, hErr := hashFile(exe); hErr == nil {
@@ -395,6 +400,26 @@ func (s *Server) ServeStream(ctx context.Context, rw io.ReadWriteCloser) {
 	_ = conn.Serve(ctx)
 }
 
+// serveInternalBridgeStream serves Protocol v2 on an in-daemon loopback pipe
+// for the Google Chat bridge without counting toward external human connections
+// in s.conns, and tags the caller with googleChatPrincipal() so remote YOLO
+// escalation is blocked at the server boundary.
+func (s *Server) serveInternalBridgeStream(ctx context.Context, rw io.ReadWriteCloser) {
+	conn := jsonrpc.New(rw, jsonrpc.WithMaxFrameBytes(protocol.MaxFrameBytes))
+	connID := fmt.Sprintf("gchat_%d", s.connSeq.Add(1))
+	s.registerHandlers(conn, connID)
+
+	if s.closed.Load() {
+		_ = conn.Close()
+		return
+	}
+	defer func() {
+		s.detachConnFromAllSessions(conn)
+		_ = conn.Close()
+	}()
+	_ = conn.Serve(withPrincipal(ctx, googleChatPrincipal()))
+}
+
 // Close tears down the listener, active connections, managed sessions,
 // background env pre-warmers, and refcounted LSP pools idempotently.
 func (s *Server) Close() error {
@@ -474,6 +499,9 @@ func (s *Server) Close() error {
 	}
 	if s.fsWatchMgr != nil {
 		s.fsWatchMgr.Close()
+	}
+	if s.gchat != nil {
+		s.gchat.Close()
 	}
 	// After connections close (so no lsp_exit is attempted) and before the
 	// remote pool closes (so remote servers release their leases first).
@@ -659,6 +687,9 @@ func (s *Server) onSettingsChanged(ev config.ChangeEvent) {
 	}
 	s.mu.Unlock()
 
+	if ev.Scope == config.ScopeGlobal && s.gchat != nil {
+		s.gchat.OnGlobalSettingsChanged()
+	}
 	target := rebuildTarget{scope: ev.Scope, version: ev.Version}
 	for _, ms := range sessions {
 		ms.emit(protocol.Event{
@@ -862,6 +893,8 @@ func (s *Server) registerHandlers(conn *jsonrpc.Conn, connID string) {
 	s.registerSessionAware(conn, protocol.MethodPlanRespond, s.handlePlanRespond)
 	s.registerSessionAware(conn, protocol.MethodTeamConfigure, s.handleTeamConfigure)
 	s.registerSessionAware(conn, protocol.MethodTeamTakeOver, s.handleTeamTakeOver)
+	s.registerGuarded(conn, protocol.MethodGoogleChatStatus, s.handleGoogleChatStatus)
+	s.registerGuarded(conn, protocol.MethodGoogleChatSet, s.handleGoogleChatSet)
 	s.registerFSHandlers(conn)
 	s.registerChangesHandlers(conn)
 	s.registerTerminalHandlers(conn, connID)
@@ -1221,6 +1254,12 @@ func (s *Server) handleProjectCreate(ctx context.Context, raw json.RawMessage) (
 // and closes live idle sessions for that workspace so clients reconnect under
 // the new user identity.
 func (s *Server) handleProjectSetRunAs(ctx context.Context, raw json.RawMessage) (any, error) {
+	if principalFrom(ctx).isGoogleChat() {
+		return nil, &jsonrpc.RPCError{
+			Code:    protocol.ErrCodePermissionDenied,
+			Message: "changing workspace sudo user from Google Chat is blocked for security",
+		}
+	}
 	var in protocol.ProjectSetRunAsParams
 	if err := json.Unmarshal(raw, &in); err != nil {
 		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
@@ -1396,6 +1435,9 @@ func (s *Server) setRunAsForWorkspace(ctx context.Context, ws storage.Workspace,
 
 	if deferred != nil {
 		msToClose := deferred
+		if s.gchat != nil {
+			s.gchat.OnSessionClosed(msToClose.id)
+		}
 		if !s.spawnBackground(func(context.Context) {
 			msToClose.opMu.Lock()
 			msToClose.mu.Lock()
@@ -1638,6 +1680,9 @@ func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (an
 				continue
 			}
 			isLead, leasedByID, memberName := s.team.SummaryBadges(listID)
+			if !live && !isLead && info.IsTeamLead {
+				isLead = true
+			}
 			out = append(out, protocol.SessionSummary{
 				SessionID:           listID,
 				Slug:                slug,
@@ -1661,6 +1706,7 @@ func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (an
 				IsTeamLead:          isLead,
 				LeasedBySessionID:   leasedByID,
 				TeamMemberName:      memberName,
+				GoogleChatBridged:   s.gchat != nil && s.gchat.IsSessionBridged(listID),
 			})
 		}
 	}
@@ -1726,6 +1772,7 @@ func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (an
 			IsTeamLead:          isLead,
 			LeasedBySessionID:   leasedByID,
 			TeamMemberName:      memberName,
+			GoogleChatBridged:   s.gchat != nil && s.gchat.IsSessionBridged(id),
 		})
 	}
 	for id, ps := range proxiedLive {
@@ -1767,6 +1814,7 @@ func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (an
 			BranchedFromPreview: h.BranchedFromPreview,
 			BranchedDuringTurn:  h.BranchedDuringTurn,
 			RunAsUser:           firstNonEmpty(h.RunAsUser, h.Status.RunAsUser, s.resolveRunAsUser(psKey)),
+			GoogleChatBridged:   s.gchat != nil && s.gchat.IsSessionBridged(id),
 		})
 	}
 	var checkpoints []protocol.CheckpointSummary
@@ -2207,6 +2255,7 @@ func (s *Server) openManagedSession(ctx context.Context, p openManagedParams) (*
 		eng:             engSess,
 		app:             app,
 		team:            s.team,
+		gchat:           s.gchat,
 		leasedRoot:      leasedRoot,
 		hostState:       initialHostState,
 		remoteConn:      remoteConn,
@@ -2223,6 +2272,9 @@ func (s *Server) openManagedSession(ctx context.Context, p openManagedParams) (*
 		beforeTurnHook:  s.opts.BeforeTurnHook,
 		onSessionDead: func(deadID string) {
 			s.team.OnSessionClosing(deadID)
+			if s.gchat != nil {
+				s.gchat.OnSessionClosed(deadID)
+			}
 			s.mu.Lock()
 			delete(s.sessions, deadID)
 			s.mu.Unlock()
@@ -2237,7 +2289,15 @@ func (s *Server) openManagedSession(ctx context.Context, p openManagedParams) (*
 	if teamCtrl != nil {
 		teamCtrl.bind(ms)
 		if engSess.Runner.InteractionMode() == modes.ModeTeamLead {
-			_ = s.team.EnsureLeadInitialized(ctx, ms)
+			if initErr := s.team.EnsureLeadInitialized(ctx, ms); initErr != nil {
+				if strings.EqualFold(strings.TrimSpace(p.mode), modes.ModeTeamLead.String()) || strings.EqualFold(strings.TrimSpace(p.mode), "lead") {
+					_ = ms.Close("team_lead_init_failed")
+					return nil, false, initErr
+				}
+				// Resumed session whose workspace is now locked by another Lead:
+				// downgrade cleanly to ModeAsk rather than stranding it in LEAD.
+				_, _ = ms.app.SetInteractionModeByLead(ctx, modes.ModeAsk)
+			}
 		}
 	}
 
@@ -2340,6 +2400,9 @@ func (s *Server) handleSessionClose(ctx context.Context, raw json.RawMessage) (a
 	}
 	s.mu.Unlock()
 	if okProxied {
+		if s.gchat != nil {
+			s.gchat.OnSessionClosed(ps.id)
+		}
 		_ = ps.closeLocal()
 		if peer := ps.currentPeer(); peer != nil && peer.cli != nil {
 			_ = peer.cli.SessionClose(ctx, sid)
@@ -2350,6 +2413,9 @@ func (s *Server) handleSessionClose(ctx context.Context, raw json.RawMessage) (a
 		return nil, &jsonrpc.RPCError{Code: protocol.ErrCodeUnknownSession, Message: fmt.Sprintf("unknown session %q", in.SessionID)}
 	}
 	s.team.OnSessionClosing(ms.id)
+	if s.gchat != nil {
+		s.gchat.OnSessionClosed(ms.id)
+	}
 	_ = ms.Close("closed")
 	return map[string]bool{"ok": true}, nil
 }
@@ -2404,11 +2470,23 @@ func (s *Server) handleSessionPrompt(ctx context.Context, raw json.RawMessage) (
 	}
 	if prompt, decErr := decodePromptBlocksNoStage(in.Content); decErr == nil {
 		if slash.IsBangInput(prompt.Text) {
+			if principalFrom(ctx).isGoogleChat() {
+				return nil, &jsonrpc.RPCError{
+					Code:    protocol.ErrCodePermissionDenied,
+					Message: "direct shell execution (!cmd) from Google Chat is blocked for security",
+				}
+			}
 			if err := s.team.CheckProjectWriteAllowed(ms); err != nil {
 				return nil, err
 			}
 		} else if slash.IsSlashInput(prompt.Text) {
 			parts := parseOpParts(nil, prompt.Text)
+			if principalFrom(ctx).isGoogleChat() && len(parts) > 0 && isBlockedGoogleChatOp(parts[0]) {
+				return nil, &jsonrpc.RPCError{
+					Code:    protocol.ErrCodePermissionDenied,
+					Message: fmt.Sprintf("/%s is blocked from Google Chat for security", strings.ToLower(parts[0])),
+				}
+			}
 			if isProjectWriteSlashOp(parts) {
 				if err := s.team.CheckProjectWriteAllowed(ms); err != nil {
 					return nil, err
@@ -2416,7 +2494,7 @@ func (s *Server) handleSessionPrompt(ctx context.Context, raw json.RawMessage) (
 			}
 		}
 	}
-	turnID, err := ms.StartPrompt(ctx, in.Content)
+	turnID, err := ms.StartPromptWithMeta(ctx, in.Content, in.ClientID, in.Origin)
 	if err != nil {
 		return nil, err
 	}
@@ -2430,6 +2508,9 @@ func (s *Server) handleSessionCancel(_ context.Context, raw json.RawMessage) (an
 	}
 	ms, err := s.lookupSession(in.SessionID)
 	if err != nil {
+		return nil, err
+	}
+	if err := s.team.CheckHumanMutationAllowed(ms); err != nil {
 		return nil, err
 	}
 	ms.CancelTurn(in.TurnID)
@@ -2510,10 +2591,6 @@ func (s *Server) handleOpsInvoke(ctx context.Context, raw json.RawMessage) (any,
 	if err := json.Unmarshal(raw, &in); err != nil {
 		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
 	}
-	ms, err := s.lookupSession(in.SessionID)
-	if err != nil {
-		return nil, err
-	}
 	path := in.Path
 	if len(path) == 0 && strings.TrimSpace(in.Op) != "" {
 		trimmed := strings.TrimPrefix(strings.TrimSpace(in.Op), "/")
@@ -2521,6 +2598,44 @@ func (s *Server) handleOpsInvoke(ctx context.Context, raw json.RawMessage) (any,
 	}
 	if len(path) == 0 {
 		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: "op or path is required"}
+	}
+	if principalFrom(ctx).isGoogleChat() && isBlockedGoogleChatOp(path[0]) {
+		return nil, &jsonrpc.RPCError{
+			Code:    protocol.ErrCodePermissionDenied,
+			Message: fmt.Sprintf("/%s is blocked from Google Chat for security", strings.ToLower(path[0])),
+		}
+	}
+	if strings.EqualFold(path[0], "google-chat") || strings.EqualFold(path[0], "gchat") {
+		sid := strings.TrimSpace(in.SessionID)
+		ms, msErr := s.lookupSession(sid)
+		ps := s.lookupProxiedSession(sid)
+		if msErr != nil && ps == nil {
+			return nil, msErr
+		}
+		subArgs := strings.TrimSpace(strings.Join(path[1:], " "))
+		if trimmedArgs := strings.TrimSpace(in.Args); trimmedArgs != "" {
+			if subArgs != "" {
+				subArgs += " " + trimmedArgs
+			} else {
+				subArgs = trimmedArgs
+			}
+		}
+		res, opErr := s.handleGoogleChatSlashOp(ctx, sid, subArgs)
+		if opErr != nil {
+			return nil, opErr
+		}
+		if res.Messages != "" && !principalFrom(ctx).isGoogleChat() {
+			if ms != nil {
+				ms.emit(protocol.Event{Type: protocol.EventInfo, Text: res.Messages + "\n"})
+			} else if ps != nil {
+				ps.emitLocal(protocol.Event{Type: protocol.EventInfo, Text: res.Messages + "\n"})
+			}
+		}
+		return res, nil
+	}
+	ms, err := s.lookupSession(in.SessionID)
+	if err != nil {
+		return nil, err
 	}
 	res, err := ms.InvokeOperation(ctx, path, in.Args)
 	if err != nil {
@@ -2757,6 +2872,12 @@ func (s *Server) handleSettingsSet(ctx context.Context, raw json.RawMessage) (an
 	var in protocol.SettingsSetParams
 	if err := json.Unmarshal(raw, &in); err != nil {
 		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	if principalFrom(ctx).isGoogleChat() && strings.Contains(strings.ToLower(in.Key), "yolo") && !strings.EqualFold(strings.TrimSpace(in.Value), "false") {
+		return nil, &jsonrpc.RPCError{
+			Code:    protocol.ErrCodePermissionDenied,
+			Message: "enabling YOLO mode from Google Chat is blocked for security; enable YOLO in Desktop or a local terminal",
+		}
 	}
 	if res, handled, fwdErr := s.maybeForwardBrainRemoteSettings(ctx, protocol.MethodSettingsSet, in.Scope, in.HostID, in.Root, raw); handled {
 		return res, fwdErr

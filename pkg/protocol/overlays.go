@@ -541,6 +541,7 @@ type SystemPromptPresetItem struct {
 // the active selection.
 type PromptsListResult struct {
 	CurrentID        string                   `json:"currentId,omitempty"`
+	ChatID           string                   `json:"chatId,omitempty"`
 	GlobalID         string                   `json:"globalId,omitempty"`
 	ProjectID        string                   `json:"projectId,omitempty"`
 	ProjectAvailable bool                     `json:"projectAvailable"`

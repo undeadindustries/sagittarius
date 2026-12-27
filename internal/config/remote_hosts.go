@@ -438,5 +438,26 @@ func AuditDisallowedProjectSettings(proj *Settings) []string {
 			}
 		}
 	}
+	if proj.Sagittarius != nil && proj.Sagittarius.Chat != nil && proj.Sagittarius.Chat.GoogleChat != nil {
+		gc := proj.Sagittarius.Chat.GoogleChat
+		if gc.Enabled != nil {
+			findings = append(findings, "sagittarius.chat.googleChat.enabled")
+		}
+		if strings.TrimSpace(gc.SpaceID) != "" {
+			findings = append(findings, "sagittarius.chat.googleChat.spaceId")
+		}
+		if len(gc.AuthorizedUsers) > 0 {
+			findings = append(findings, "sagittarius.chat.googleChat.authorizedUsers")
+		}
+		if strings.TrimSpace(gc.ProjectID) != "" {
+			findings = append(findings, "sagittarius.chat.googleChat.projectId")
+		}
+		if strings.TrimSpace(gc.SubscriptionID) != "" {
+			findings = append(findings, "sagittarius.chat.googleChat.subscriptionId")
+		}
+		if strings.TrimSpace(gc.CredentialsFile) != "" {
+			findings = append(findings, "sagittarius.chat.googleChat.credentialsFile")
+		}
+	}
 	return findings
 }

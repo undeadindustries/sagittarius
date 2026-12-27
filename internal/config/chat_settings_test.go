@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -106,5 +107,67 @@ func TestSanitizeChatSettingsAndOverlayPrecedence(t *testing.T) {
 	}
 	if inst.BaseURL != "" {
 		t.Fatalf("SanitizeChatSettings leaked BaseURL=%q", inst.BaseURL)
+	}
+}
+
+func TestPerChatSystemPromptOverridesProviderPersonalityWithoutMutatingBase(t *testing.T) {
+	t.Parallel()
+
+	base := &Settings{
+		Providers: &ProvidersSettings{
+			Active: string(BuiltInOpenAI),
+			OpenAI: &ProviderInstanceConfig{
+				Model:       "gpt-4o",
+				Personality: PersonalitySysadmin,
+				PromptMode:  VariantLite,
+			},
+			Extra: map[string]json.RawMessage{
+				"anthropic": json.RawMessage(`{"model":"claude-opus-5-6","personality":"sysadmin","promptMode":"lite","customFlag":true,"models":{"claude-opus-5-6":{"personality":"sysadmin","promptMode":"lite","vendorHint":"keep"}}}`),
+			},
+		},
+	}
+	chat := SanitizeChatSettings(&Settings{
+		Sagittarius: &SagittariusSettings{
+			SystemPrompt: &SagittariusSystemPromptConfig{
+				Personality: PersonalityCreativeAssistant,
+				Variant:     VariantFull,
+			},
+		},
+	})
+	if chat == nil || chat.Sagittarius == nil || chat.Sagittarius.SystemPrompt == nil {
+		t.Fatalf("expected SanitizeChatSettings to retain SystemPrompt, got %+v", chat)
+	}
+
+	merged := OverlaySettings(base, chat)
+	if got := ResolvePersonality(merged, string(BuiltInOpenAI), "gpt-4o"); got != PersonalityCreativeAssistant {
+		t.Fatalf("ResolvePersonality(merged) = %q, want %q", got, PersonalityCreativeAssistant)
+	}
+	if got := ResolveVariant(merged, string(BuiltInOpenAI), "gpt-4o"); got != VariantFull {
+		t.Fatalf("ResolveVariant(merged) = %q, want %q (provider PromptMode=%q leaked)", got, VariantFull, merged.Providers.OpenAI.PromptMode)
+	}
+	if got := EffectiveSystemPromptID(merged, string(BuiltInOpenAI), "gpt-4o"); got != PersonalityCreativeAssistant {
+		t.Fatalf("EffectiveSystemPromptID(merged) = %q, want %q", got, PersonalityCreativeAssistant)
+	}
+	if base.Providers.OpenAI.Personality != PersonalitySysadmin || base.Providers.OpenAI.PromptMode != VariantLite {
+		t.Fatalf("base OpenAI personality/promptMode was mutated to %q/%q", base.Providers.OpenAI.Personality, base.Providers.OpenAI.PromptMode)
+	}
+	// Verify Providers.Extra preserves unknown jsonv2 embedded fields and does not emit literal "Extra":null.
+	rawAnth := string(merged.Providers.Extra["anthropic"])
+	if !strings.Contains(rawAnth, `"customFlag":true`) || !strings.Contains(rawAnth, `"vendorHint":"keep"`) {
+		t.Fatalf("OverlaySettings dropped jsonv2 embedded Extra fields on Providers.Extra: %s", rawAnth)
+	}
+	if strings.Contains(rawAnth, `"Extra"`) {
+		t.Fatalf("OverlaySettings emitted literal Extra key via json v1: %s", rawAnth)
+	}
+	if got := EffectiveSystemPromptID(merged, "anthropic", "claude-opus-5-6"); got != PersonalityCreativeAssistant {
+		t.Fatalf("EffectiveSystemPromptID(merged, anthropic) = %q, want %q", got, PersonalityCreativeAssistant)
+	}
+
+	if !ResolveTeamAllowCreateMembers(nil) {
+		t.Fatal("expected ResolveTeamAllowCreateMembers(nil) = true")
+	}
+	f := false
+	if ResolveTeamAllowCreateMembers(&SagittariusSettings{Team: &SagittariusTeamConfig{AllowCreateMembers: &f}}) {
+		t.Fatal("expected ResolveTeamAllowCreateMembers(false) = false")
 	}
 }

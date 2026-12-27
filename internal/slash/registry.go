@@ -214,6 +214,7 @@ func (r *Registry) registerBuiltins() {
 		teamLeadCommand(),
 		teamCommand(),
 		takeOverCommand(),
+		googleChatCommand(),
 		memoryCommand(),
 		constraintsCommand(),
 		scratchpadCommand(),

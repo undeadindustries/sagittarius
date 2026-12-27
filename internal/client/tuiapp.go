@@ -247,7 +247,7 @@ func (a *AttachedApp) runDelivery() {
 // deliver hands one event to the active turn stream, or to the target UI when
 // no turn from this client is streaming. It runs only on the delivery
 // goroutine.
-func (a *AttachedApp) deliver(out chan ui.StreamEvent, tUI ui.UI, ev ui.StreamEvent, terminal bool) {
+func (a *AttachedApp) deliver(out chan ui.StreamEvent, tUI ui.UI, ev ui.StreamEvent, terminal, forwardIdle bool) {
 	if out != nil {
 		select {
 		case out <- ev:
@@ -259,7 +259,7 @@ func (a *AttachedApp) deliver(out chan ui.StreamEvent, tUI ui.UI, ev ui.StreamEv
 		}
 		return
 	}
-	if tUI != nil && !terminal {
+	if tUI != nil && (!terminal || forwardIdle) {
 		_ = tUI.RenderStream(ev)
 	}
 }
@@ -461,7 +461,7 @@ func (a *AttachedApp) HandlePrompt(ctx context.Context, prompt ui.Prompt) (<-cha
 	a.openOuts[out] = struct{}{}
 	a.mu.Unlock()
 
-	turnID, err := cli.Prompt(ctx, sid, blocks)
+	turnID, err := cli.PromptWithMeta(ctx, sid, blocks, a.clientID, "")
 	if err != nil {
 		a.mu.Lock()
 		if a.turnOut == out {
@@ -898,7 +898,7 @@ func (a *AttachedApp) onEvent(ev protocol.Event) {
 		a.refreshOpsAsync()
 	case protocol.EventInteractionResolved:
 		if mapped, ok := a.promptResolved(ev); ok {
-			a.enqueue(func() { a.deliver(out, tUI, mapped, false) }, false)
+			a.enqueue(func() { a.deliver(out, tUI, mapped, false, false) }, false)
 		}
 		return
 	}
@@ -907,7 +907,8 @@ func (a *AttachedApp) onEvent(ev protocol.Event) {
 	if !ok {
 		return
 	}
-	a.enqueue(func() { a.deliver(out, tUI, mapped, terminal) }, terminal)
+	forwardIdle := ev.Type == protocol.EventTurnDone
+	a.enqueue(func() { a.deliver(out, tUI, mapped, terminal, forwardIdle) }, terminal)
 }
 
 // resync rebuilds this client's view after the daemon dropped its event
@@ -966,7 +967,7 @@ func (a *AttachedApp) resync() {
 	}
 
 	if turnEnded {
-		a.deliver(out, tUI, ui.StreamEvent{Type: ui.StreamDone}, true)
+		a.deliver(out, tUI, ui.StreamEvent{Type: ui.StreamDone}, true, false)
 		out = nil
 	}
 	a.enqueuePendingInteractions(out, tUI, snap)
@@ -982,7 +983,7 @@ func (a *AttachedApp) enqueuePendingInteractions(out chan ui.StreamEvent, tUI ui
 		seenPending[pending.InteractionID] = true
 		mapped, ok := a.toStreamEvent(protocol.Event{Type: protocol.EventInteractionRequest, Interaction: &pending})
 		if ok {
-			a.deliver(out, tUI, mapped, false)
+			a.deliver(out, tUI, mapped, false, false)
 		}
 	}
 	if snap.Session.Status.Team != nil {
@@ -1000,7 +1001,7 @@ func (a *AttachedApp) enqueuePendingInteractions(out chan ui.StreamEvent, tUI ui
 			}
 			mapped, ok := a.toStreamEvent(protocol.Event{Type: protocol.EventInteractionRequest, Interaction: &in})
 			if ok {
-				a.deliver(out, tUI, mapped, false)
+				a.deliver(out, tUI, mapped, false, false)
 			}
 		}
 	}
@@ -1075,18 +1076,28 @@ func (a *AttachedApp) toStreamEvent(ev protocol.Event) (ui.StreamEvent, bool) {
 			Plan:       &card,
 		}, true
 	case protocol.EventScrollback:
+		if ev.ScrollbackRole == "user" && ev.ClientID != "" && ev.ClientID == a.clientID {
+			return ui.StreamEvent{}, false
+		}
 		role := ui.ScrollbackUser
+		text := ev.Text
 		switch ev.ScrollbackRole {
 		case "assistant":
 			role = ui.ScrollbackAssistant
 		case "info":
 			role = ui.ScrollbackInfo
 		case "user":
-			if ev.Origin == "team_lead" {
+			if text == "" && ev.ImageCount > 0 {
+				text = "(attachment)"
+			}
+			switch ev.Origin {
+			case "team_lead":
 				role = ui.ScrollbackTeamLead
+			case "google_chat":
+				text = "(via Google Chat) " + text
 			}
 		}
-		return ui.StreamEvent{Type: ui.StreamScrollback, ScrollbackRole: role, Text: ev.Text}, true
+		return ui.StreamEvent{Type: ui.StreamScrollback, ScrollbackRole: role, Text: text}, true
 	case protocol.EventCopyToClipboard:
 		return ui.StreamEvent{Type: ui.StreamCopyToClipboard, Text: ev.Text}, true
 	case protocol.EventThemeChanged:
@@ -1140,6 +1151,7 @@ func (a *AttachedApp) toStreamEvent(ev protocol.Event) (ui.StreamEvent, bool) {
 			}(in.InteractionID, targetSessID)
 			return ui.StreamEvent{
 				Type:           ui.StreamAskUser,
+				InteractionID:  in.InteractionID,
 				AskQuestion:    in.Question,
 				AskOptions:     opts,
 				AskRecommended: in.Recommended,
@@ -1173,6 +1185,7 @@ func (a *AttachedApp) toStreamEvent(ev protocol.Event) (ui.StreamEvent, bool) {
 		}(in.InteractionID, targetSessID)
 		return ui.StreamEvent{
 			Type:            ui.StreamToolConfirm,
+			InteractionID:   in.InteractionID,
 			ToolName:        in.ToolName,
 			ToolCallID:      in.ToolCallID,
 			Text:            in.Text,
@@ -1254,8 +1267,9 @@ func (a *AttachedApp) promptResolved(ev protocol.Event) (ui.StreamEvent, bool) {
 		return ui.StreamEvent{}, false
 	}
 	out := ui.StreamEvent{
-		Type: ui.StreamPromptResolved,
-		Text: resolvedPromptNote(p.kind, ev.Decision, ev.AnsweredBy),
+		Type:          ui.StreamPromptResolved,
+		InteractionID: ev.InteractionID,
+		Text:          resolvedPromptNote(p.kind, ev.Decision, ev.AnsweredBy),
 	}
 	if p.kind != protocol.InteractionAsk {
 		out.ResolvedDecision = confirmDecisionFromWire(ev.Decision)

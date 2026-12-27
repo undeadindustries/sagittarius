@@ -2,12 +2,23 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 
 import { applyDaemonEvent, createSessionState } from "../src/state.ts";
+import { describeSystemPrompt } from "../src/format.ts";
+import { promptResetLabelForScope } from "../src/workspace_helpers.ts";
 import {
   decodeComposerDraftText,
   encodeComposerDraftText,
 } from "../src/slash_chips_model.ts";
 
 describe("Team Lead frontend bug-review regressions", () => {
+  it("describeSystemPrompt recognizes locked team-lead persona and 3-way prompt scope labels", () => {
+    assert.deepEqual(describeSystemPrompt("team-lead", ""), {
+      label: "Team Lead",
+      variant: "normal",
+    });
+    assert.equal(promptResetLabelForScope("chat"), "Clear Chat Override (Inherit Default)");
+    assert.equal(promptResetLabelForScope("project"), "Clear Project Override (Use Global)");
+    assert.equal(promptResetLabelForScope("global"), "Reset Global to Default");
+  });
   it("mirrored member interaction_request does not latch Lead activeTurnId", () => {
     const state = createSessionState({
       sessionId: "lead-1",

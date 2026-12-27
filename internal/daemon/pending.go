@@ -710,8 +710,8 @@ func (ms *managedSession) computePendingConfig(liveProvID, liveModel, liveDetail
 		pc.ReasoningEffort = nextEffort
 	}
 
-	nextPromptID, nextPromptDetail := agent.ResolveSystemPromptPreview(sim.effective, sim.providerID, sim.model)
-	if sim.hasPrompt || (nextPromptDetail != "" && nextPromptDetail != liveDetail) {
+	nextPromptID, nextPromptDetail := agent.ResolveSystemPromptPreviewForMode(sim.effective, sim.mode, sim.providerID, sim.model)
+	if (sim.hasPrompt && sim.mode != modes.ModeTeamLead) || (nextPromptDetail != "" && nextPromptDetail != liveDetail) {
 		pc.SystemPromptID = nextPromptID
 		pc.SystemPromptDetail = nextPromptDetail
 	}

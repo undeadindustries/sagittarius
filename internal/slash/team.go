@@ -17,9 +17,10 @@ type TeamHooks interface {
 	TeamStatusText(ctx context.Context) (string, error)
 	TeamGrantProject(ctx context.Context, hostID, root string) (string, error)
 	TeamRevokeProject(ctx context.Context, hostID, root string) (string, error)
-	TeamAttachSession(ctx context.Context, sessionID, roleName string) (string, error)
+	TeamAttachSession(ctx context.Context, sessionID, roleName, description string) (string, error)
 	TeamReleaseMember(ctx context.Context, ref string) (string, error)
 	TeamSetPlanGate(ctx context.Context, require bool) (string, error)
+	TeamSetCreateMembers(ctx context.Context, allow bool) (string, error)
 	TeamTakeOver(ctx context.Context) (string, error)
 }
 
@@ -105,7 +106,7 @@ func teamCommand() Command {
 			{
 				Name:        "attach",
 				Description: "Attach an existing idle chat session in a granted project as a Team Member",
-				Args:        "<session-id> [role-name]",
+				Args:        "<session-id> [role-name] [--desc <description>]",
 				MidTurn:     true,
 				Handler:     handleTeamAttach,
 			},
@@ -123,8 +124,15 @@ func teamCommand() Command {
 				MidTurn:     true,
 				Handler:     handleTeamPlanGate,
 			},
+			{
+				Name:        "create-members",
+				Description: "Allow Team Lead to create new Team Member chats itself (on|off)",
+				Args:        "<on|off>",
+				MidTurn:     true,
+				Handler:     handleTeamCreateMembers,
+			},
 		},
-		Args:    "[status|grant <path>|revoke <path>|attach <id> [role]|release <ref>|plan-gate <on|off>]",
+		Args:    "[status|grant <path>|revoke <path>|attach <id> [role] [--desc <text>]|release <ref>|plan-gate <on|off>|create-members <on|off>]",
 		MidTurn: true,
 		Handler: handleTeamRoot,
 	}
@@ -151,8 +159,10 @@ func handleTeamRoot(ctx *Context) Result {
 		return handleTeamRelease(&subCtx)
 	case "plan-gate":
 		return handleTeamPlanGate(&subCtx)
+	case "create-members":
+		return handleTeamCreateMembers(&subCtx)
 	default:
-		return InfoResult("Usage: /team [status | grant <path> | revoke <path> | attach <session-id> [role] | release <member|all> | plan-gate <on|off>]")
+		return InfoResult("Usage: /team [status | grant <path> | revoke <path> | attach <session-id> [role] [--desc <text>] | release <member|all> | plan-gate <on|off> | create-members <on|off>]")
 	}
 }
 
@@ -243,6 +253,32 @@ func handleTeamRevoke(ctx *Context) Result {
 	return InfoResult(msg)
 }
 
+func parseTeamAttachArgs(raw string) (sessionID, roleName, description string) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", "", ""
+	}
+	if idx := strings.Index(s, "--desc"); idx >= 0 {
+		descPart := strings.TrimSpace(s[idx+len("--desc"):])
+		descPart = strings.TrimPrefix(descPart, "=")
+		descPart = strings.TrimSpace(descPart)
+		if len(descPart) >= 2 && ((descPart[0] == '"' && descPart[len(descPart)-1] == '"') || (descPart[0] == '\'' && descPart[len(descPart)-1] == '\'')) {
+			descPart = strings.TrimSpace(descPart[1 : len(descPart)-1])
+		}
+		description = descPart
+		s = strings.TrimSpace(s[:idx])
+	}
+	fields := strings.Fields(s)
+	if len(fields) == 0 {
+		return "", "", description
+	}
+	sessionID = fields[0]
+	if len(fields) > 1 {
+		roleName = strings.Join(fields[1:], "-")
+	}
+	return sessionID, roleName, description
+}
+
 func handleTeamAttach(ctx *Context) Result {
 	th, ok := teamHooksOf(ctx)
 	if !ok {
@@ -251,15 +287,11 @@ func handleTeamAttach(ctx *Context) Result {
 	if res, allowed := requireTeamLeadMode(ctx); !allowed {
 		return res
 	}
-	fields := strings.Fields(ctx.Args)
-	if len(fields) == 0 {
-		return InfoResult("Usage: /team attach <session-id> [role-name]")
+	sessionID, role, desc := parseTeamAttachArgs(ctx.Args)
+	if sessionID == "" {
+		return InfoResult("Usage: /team attach <session-id> [role-name] [--desc <description>]")
 	}
-	role := ""
-	if len(fields) > 1 {
-		role = strings.Join(fields[1:], "-")
-	}
-	msg, err := th.TeamAttachSession(ctx.Ctx, fields[0], role)
+	msg, err := th.TeamAttachSession(ctx.Ctx, sessionID, role, desc)
 	if err != nil {
 		return ErrorResult(err)
 	}
@@ -312,5 +344,35 @@ func handleTeamPlanGate(ctx *Context) Result {
 		return InfoResult(msg)
 	default:
 		return InfoResult("Usage: /team plan-gate <on|off>")
+	}
+}
+
+func handleTeamCreateMembers(ctx *Context) Result {
+	th, ok := teamHooksOf(ctx)
+	if !ok {
+		return InfoResult("Team commands require the multi-session daemon.")
+	}
+	if res, allowed := requireTeamLeadMode(ctx); !allowed {
+		return res
+	}
+	arg := strings.ToLower(strings.TrimSpace(ctx.Args))
+	if arg == "" {
+		return handleTeamStatus(ctx)
+	}
+	switch arg {
+	case "on", "true", "1":
+		msg, err := th.TeamSetCreateMembers(ctx.Ctx, true)
+		if err != nil {
+			return ErrorResult(err)
+		}
+		return InfoResult(msg)
+	case "off", "false", "0":
+		msg, err := th.TeamSetCreateMembers(ctx.Ctx, false)
+		if err != nil {
+			return ErrorResult(err)
+		}
+		return InfoResult(msg)
+	default:
+		return InfoResult("Usage: /team create-members <on|off>")
 	}
 }

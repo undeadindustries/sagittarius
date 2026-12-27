@@ -314,8 +314,9 @@ func buildSnapshotTranscript(hist []provider.Message) []protocol.TranscriptEntry
 				continue
 			}
 			origin := ""
-			if msg.Origin == session.OriginTeamLead {
-				origin = session.OriginTeamLead
+			switch msg.Origin {
+			case session.OriginTeamLead, session.OriginGoogleChat:
+				origin = msg.Origin
 			}
 			transcript = append(transcript, protocol.TranscriptEntry{Role: "user", Origin: origin, Text: joined})
 			continue

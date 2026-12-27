@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
@@ -14,6 +15,8 @@ import (
 
 // ChatBotScope is the OAuth2 scope needed for Google Chat bot operations.
 const ChatBotScope = "https://www.googleapis.com/auth/chat.bot"
+
+const oauthHTTPTimeout = 30 * time.Second
 
 // ExpandPath expands a leading "~/" or bare "~" to the user's home directory.
 // Other paths are returned unchanged.
@@ -33,9 +36,16 @@ func ExpandPath(p string) string {
 }
 
 // NewOAuthHTTPClient returns an *http.Client authenticated as a Google Chat service account.
-// If credentialsFile is provided and non-empty, it reads service-account JSON from that path.
-// Otherwise, it falls back to Application Default Credentials (ADC) or GOOGLE_APPLICATION_CREDENTIALS.
+// It detaches from caller cancellation (using context.WithoutCancel) with a bounded
+// HTTP transport timeout so long-lived clients continue refreshing 60-minute OAuth
+// tokens even when constructed inside a short-lived RPC handler.
 func NewOAuthHTTPClient(ctx context.Context, credentialsFile string) (*http.Client, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	baseHTTP := &http.Client{Timeout: oauthHTTPTimeout}
+	tokenCtx := context.WithValue(context.WithoutCancel(ctx), oauth2.HTTPClient, baseHTTP)
+
 	if credentialsFile != "" {
 		filePath := ExpandPath(credentialsFile)
 		data, err := os.ReadFile(filePath)
@@ -45,16 +55,20 @@ func NewOAuthHTTPClient(ctx context.Context, credentialsFile string) (*http.Clie
 		// CredentialsFromJSONWithType validates the file is actually a service
 		// account key before loading it; plain CredentialsFromJSON is
 		// deprecated because it accepts any credential type unvalidated.
-		creds, err := google.CredentialsFromJSONWithType(ctx, data, google.ServiceAccount, ChatBotScope)
+		creds, err := google.CredentialsFromJSONWithType(tokenCtx, data, google.ServiceAccount, ChatBotScope)
 		if err != nil {
 			return nil, fmt.Errorf("parse google credentials from file: %w", err)
 		}
-		return oauth2.NewClient(ctx, creds.TokenSource), nil
+		cli := oauth2.NewClient(tokenCtx, creds.TokenSource)
+		cli.Timeout = oauthHTTPTimeout
+		return cli, nil
 	}
 
-	creds, err := google.FindDefaultCredentials(ctx, ChatBotScope)
+	creds, err := google.FindDefaultCredentials(tokenCtx, ChatBotScope)
 	if err != nil {
 		return nil, fmt.Errorf("find google default credentials: %w", err)
 	}
-	return oauth2.NewClient(ctx, creds.TokenSource), nil
+	cli := oauth2.NewClient(tokenCtx, creds.TokenSource)
+	cli.Timeout = oauthHTTPTimeout
+	return cli, nil
 }

@@ -6,10 +6,101 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"time"
 
 	"cloud.google.com/go/pubsub/v2"
 	"google.golang.org/api/option"
 )
+
+// ConnState represents the live connection health of a Google Chat subscriber.
+type ConnState string
+
+const (
+	ConnStateOff          ConnState = "off"
+	ConnStateConnecting   ConnState = "connecting"
+	ConnStateConnected    ConnState = "connected"
+	ConnStateReconnecting ConnState = "reconnecting"
+	ConnStateError        ConnState = "error"
+)
+
+// RunWithReconnect supervises sub.Receive with exponential backoff until ctx
+// is canceled, reporting state transitions via onState.
+func RunWithReconnect(
+	ctx context.Context,
+	sub Subscriber,
+	handler func(ctx context.Context, ev *Event) error,
+	onState func(ConnState, error),
+	initialBackoff, maxBackoff time.Duration,
+) error {
+	if sub == nil {
+		return fmt.Errorf("googlechat: subscriber is required")
+	}
+	if initialBackoff <= 0 {
+		initialBackoff = 1 * time.Second
+	}
+	if maxBackoff < initialBackoff {
+		maxBackoff = 30 * time.Second
+	}
+	notify := func(st ConnState, err error) {
+		if onState != nil {
+			onState(st, err)
+		}
+	}
+
+	backoff := initialBackoff
+	stableDelay := min(250*time.Millisecond, maxBackoff)
+	notify(ConnStateConnecting, nil)
+	for {
+		started := time.Now()
+		var stateMu sync.Mutex
+		promoted := false
+		promote := func() {
+			stateMu.Lock()
+			if promoted || ctx.Err() != nil {
+				stateMu.Unlock()
+				return
+			}
+			promoted = true
+			stateMu.Unlock()
+			notify(ConnStateConnected, nil)
+		}
+		stableTimer := time.AfterFunc(stableDelay, promote)
+
+		err := sub.Receive(ctx, func(evCtx context.Context, ev *Event) error {
+			promote()
+			return handler(evCtx, ev)
+		})
+		stableTimer.Stop()
+		stateMu.Lock()
+		promoted = true // block late timer callback after Receive returned
+		stateMu.Unlock()
+
+		if ctx.Err() != nil {
+			notify(ConnStateOff, nil)
+			return ctx.Err()
+		}
+		if err == nil {
+			notify(ConnStateOff, nil)
+			return nil
+		}
+		if time.Since(started) >= 30*time.Second {
+			backoff = initialBackoff
+		}
+		notify(ConnStateReconnecting, err)
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			notify(ConnStateOff, nil)
+			return ctx.Err()
+		case <-timer.C:
+		}
+		backoff *= 2
+		if backoff > maxBackoff {
+			backoff = maxBackoff
+		}
+	}
+}
 
 // Subscriber defines the interface for receiving inbound Google Chat events.
 type Subscriber interface {

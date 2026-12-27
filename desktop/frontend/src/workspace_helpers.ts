@@ -687,6 +687,7 @@ const REVERSE_BUILTIN_PROMPT_IDS: Readonly<Record<string, string>> = {
   "system administrator": "sysadmin",
   "personal assistant": "personal-assistant",
   "creative assistant": "creative-assistant",
+  "team lead": "team-lead",
 };
 
 /**
@@ -719,7 +720,10 @@ export function resolveEffectivePromptPopoverId(
 }
 
 /** Returns the scope-aware reset action label for the System Prompt popover. */
-export function promptResetLabelForScope(scope: "global" | "project"): string {
+export function promptResetLabelForScope(scope: "chat" | "project" | "global"): string {
+  if (scope === "chat") {
+    return "Clear Chat Override (Inherit Default)";
+  }
   return scope === "project"
     ? "Clear Project Override (Use Global)"
     : "Reset Global to Default";

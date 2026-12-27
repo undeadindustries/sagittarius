@@ -103,10 +103,21 @@ to later phases — see [Deferred commands](#deferred-commands).
   - `/team` or `/team status`: Show granted projects, attached Team Members, plan-gate state, and member turn usage (`sagittarius.team.maxMemberTurns`, default `60`).
   - `/team grant [<host>:]<path>`: Grant a local or SSH workspace root to this Team Lead.
   - `/team revoke [<host>:]<path>`: Revoke an idle workspace grant.
-  - `/team attach <session-id> [<role-name>]`: Hand over an existing idle chat in a granted project to this Team Lead.
+  - `/team attach <session-id> [<role-name>] [--desc "<description>"]`: Hand over an existing idle chat in a granted project to this Team Lead with an optional 1-2 sentence role description.
   - `/team release <member-id|all>`: Release one or all leased Team Members back to manual user control.
   - `/team plan-gate [on|off]`: Require Team Members to write and receive approval on a plan file before entering `agent` or `debug` mode (`sagittarius.team.requirePlanBeforeEdits`, default `true`).
+  - `/team create-members [on|off]`: Allow or forbid Team Lead from creating or adopting Team Member chats itself (`sagittarius.team.allowCreateMembers`, default `true`).
   - `/takeover`: Run inside a leased Team Member chat to cancel any active Team Lead turn and immediately restore manual user control.
+
+### `/google-chat` (alias `/gchat`)
+
+- **Description:** Connect, disconnect, or inspect the daemon's 1:1 Google Chat DM bridge for a live Desktop or `sagittarius --attach` session (including `team-lead` sessions).
+- **Usage:**
+  - `/google-chat` or `/google-chat status`: Show configuration state, Pub/Sub connection status, and which session currently owns the 1:1 DM bridge.
+  - `/google-chat on`: Connect the current session to your Google Chat 1:1 DM (handing over cleanly if another session was bridged).
+  - `/google-chat off`: Disconnect the Google Chat DM bridge from the current session.
+  - `/google-chat list`: List live sessions and highlight which session is bridged.
+- **Mobile `//` shorthand:** Inside Google Chat, prefix slash commands with `//` so Google Chat's composer menu does not intercept `/`: `//stop` (cancels the active turn, cascaded Team Member turns, and queued prompts), `//btw <question>` (answers an ephemeral side question mid-turn), `//sessions`, `//switch <index|id>`, `//yolo off`, `//goal status`, and `//google-chat off`. Enabling YOLO, `!` shell escapes, `/run`, `/sudo`, and `/hooks` mutations from Google Chat are blocked. See [google-chat.md](../google-chat.md).
 
 ### `/sudo`
 
@@ -578,18 +589,21 @@ again.
 
 ### `/system-prompt`
 
-- **Description:** Set or clear the project or global system prompt: a built-in
-  personality (programmer, sysadmin, personal assistant, creative assistant x
-  full/lite variants) or one of your custom prompts.
-- **Menu-first:** `/system-prompt` opens a picker. Press Tab to toggle between
-  Project (`<repo>/.sagittarius/settings.json`) and Global
-  (`~/.sagittarius/settings.json`), Enter to apply, and `r` to clear the
-  selected scope so inherited defaults apply. Pass a preset id, custom prompt
-  name, or `clear` directly for headless use with optional `--global` or
-  `--project` (for example `--slash "/system-prompt programmer --global"`,
+- **Description:** Set or clear the per-chat, project, or global system prompt:
+  a built-in personality (programmer, sysadmin, personal assistant, creative
+  assistant x full/lite variants) or one of your custom prompts.
+- **Menu-first:** `/system-prompt` opens a picker defaulting to `Chat` scope
+  (persisted in the session JSONL). Press Tab to cycle between Chat, Project
+  (`<repo>/.sagittarius/settings.json`), and Global
+  (`~/.sagittarius/settings.json`) (or Chat and Global when in the home
+  directory), Enter to apply, and `r` to clear the selected scope so inherited
+  defaults apply. Pass a preset id, custom prompt name, or `clear` directly for
+  headless use with optional `--chat`, `--project`, or `--global` (for example
+  `--slash "/system-prompt creative-assistant --chat"`,
+  `--slash "/system-prompt programmer --global"`,
   `--slash "/system-prompt code-reviewer"`, or
-  `--slash "/system-prompt clear"`). Tab completion lists built-in presets,
-  `clear`, and saved custom prompts.
+  `--slash "/system-prompt clear --chat"`). Tab completion lists built-in
+  presets, `clear`, and saved custom prompts.
 - **Custom prompts:** choose **Custom prompts…** at the end of the picker to
   manage them. Keys: Enter edit, `n` new, `r` rename, `d` delete (asks `y`),
   Esc back. In the editor, paste or type the text, or press Tab to import a
@@ -597,10 +611,17 @@ again.
   `~/.sagittarius/prompts/`. See
   [Custom prompts](../system-prompts.md#custom-prompts).
 - **Persistence & precedence:** Saved under `sagittarius.systemPrompt` in the
-  selected scope (project overrides global; in the home directory saves go to
-  the global file). Per-provider (`providers.<id>.personality`) and per-model
-  overrides still take precedence over `sagittarius.systemPrompt`; when one
-  shadows your choice, `/system-prompt` prints a note naming where to clear it.
+  selected scope (`Chat > Project > Global`; in the home directory non-chat
+  saves go to the global file). A per-chat override takes precedence over
+  Project/Global settings and provider/model personality pins for that chat.
+  For Project/Global writes, per-chat overrides or per-provider
+  (`providers.<id>.personality`) / per-model overrides still take precedence;
+  when one shadows your choice, `/system-prompt` prints a note naming where to
+  clear it.
+- **Team Lead lock:** Sessions in `team-lead` mode always use the concise
+  built-in `Team Lead` persona while in `team-lead` mode; per-chat prompt
+  changes are blocked until you switch back to `agent`, `plan`, `ask`, or
+  `debug`, which restores the chat's normal prompt automatically.
 
 ### `/mode`
 

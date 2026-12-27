@@ -80,6 +80,8 @@ func TestGoldenSystemPrompts(t *testing.T) {
 		{name: "sysadmin_lite", opts: goldenBaseOptions(PersonalitySysadmin, VariantLite)},
 		{name: "personal_assistant_full", opts: goldenBaseOptions(PersonalityPersonalAssistant, VariantFull)},
 		{name: "creative_assistant_full", opts: goldenBaseOptions(PersonalityCreativeAssistant, VariantFull)},
+		{name: "team_lead_full", opts: goldenBaseOptions(PersonalityTeamLead, VariantFull)},
+		{name: "team_lead_lite", opts: goldenBaseOptions(PersonalityTeamLead, VariantLite)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

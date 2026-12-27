@@ -114,6 +114,9 @@ func (s *Server) handleProvidersSwitch(ctx context.Context, raw json.RawMessage)
 	if err != nil {
 		return nil, err
 	}
+	if err := s.team.CheckHumanMutationAllowed(ms); err != nil {
+		return nil, err
+	}
 	deps := ms.app.ProviderDialogDeps()
 	scope, err := resolveEffectiveScope(in.Scope, deps.ProjectAvailable())
 	if err != nil {
@@ -134,6 +137,9 @@ func (s *Server) handleProvidersSaveCustom(ctx context.Context, raw json.RawMess
 	}
 	ms, err := s.lookupSession(in.SessionID)
 	if err != nil {
+		return nil, err
+	}
+	if err := s.team.CheckHumanMutationAllowed(ms); err != nil {
 		return nil, err
 	}
 	deps := ms.app.ProviderDialogDeps()
@@ -397,6 +403,9 @@ func (s *Server) handleProvidersSecret(ctx context.Context, raw json.RawMessage)
 	if err != nil {
 		return nil, err
 	}
+	if err := s.team.CheckHumanMutationAllowed(ms); err != nil {
+		return nil, err
+	}
 	deps := ms.app.ProviderDialogDeps()
 	var info string
 	if err := ms.withIdleOp(func() error {
@@ -435,6 +444,9 @@ func (s *Server) handleProvidersSetting(ctx context.Context, raw json.RawMessage
 	}
 	ms, err := s.lookupSession(in.SessionID)
 	if err != nil {
+		return nil, err
+	}
+	if err := s.team.CheckHumanMutationAllowed(ms); err != nil {
 		return nil, err
 	}
 	deps := ms.app.ProviderDialogDeps()
@@ -500,6 +512,9 @@ func (s *Server) handleProvidersCurate(ctx context.Context, raw json.RawMessage)
 	}
 	ms, err := s.lookupSession(in.SessionID)
 	if err != nil {
+		return nil, err
+	}
+	if err := s.team.CheckHumanMutationAllowed(ms); err != nil {
 		return nil, err
 	}
 	deps := ms.app.ProviderDialogDeps()
@@ -647,6 +662,9 @@ func (s *Server) handleOnboardingComplete(ctx context.Context, raw json.RawMessa
 	}
 	ms, err := s.lookupSession(in.SessionID)
 	if err != nil {
+		return nil, err
+	}
+	if err := s.team.CheckHumanMutationAllowed(ms); err != nil {
 		return nil, err
 	}
 	if err := ms.withIdleOp(func() error {
