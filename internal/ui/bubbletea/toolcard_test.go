@@ -33,12 +33,18 @@ func TestToolCardBorderColorFollowsState(t *testing.T) {
 func TestToolDisplayName(t *testing.T) {
 	t.Parallel()
 	cases := map[string]string{
-		"run_shell_command":  "Shell",
-		"write_file":         "Write file",
-		"read_file":          "Read file",
-		"grep_search":        "Search",
-		"mcp_context7_query": "query",
-		"unknown_tool":       "unknown_tool",
+		"run_shell_command":     "Shell",
+		"write_file":            "Write file",
+		"read_file":             "Read file",
+		"grep_search":           "Search",
+		"team_status":           "Check team status",
+		"team_create_member":    "Add team member",
+		"team_configure_member": "Configure team member",
+		"team_send":             "Direct team member",
+		"team_wait":             "Wait on team",
+		"team_release_member":   "Release team member",
+		"mcp_context7_query":    "query",
+		"unknown_tool":          "unknown_tool",
 	}
 	for in, want := range cases {
 		if got := toolDisplayName(in); got != want {

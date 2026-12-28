@@ -133,13 +133,24 @@ func TestFormatToolSummary(t *testing.T) {
 		{"shell multiline truncated to first line", ShellToolName, map[string]any{ShellParamCommand: "echo a\necho b"}, "echo a"},
 		{"research subagent shows its description", TaskToolName, map[string]any{TaskParamDescription: "Research the schema"}, "Research the schema"},
 		{"coding subagent shows its description", CodeTaskToolName, map[string]any{TaskParamDescription: "Add retry"}, "Add retry"},
+		{"team send with member and prompt", TeamSendToolName, map[string]any{"member_id": "lead-coder", "prompt": "Execute Wave 1\nwith details"}, "lead-coder — Execute Wave 1"},
+		{"team send answer", TeamSendToolName, map[string]any{"member_id": "lead-coder", "interaction_id": "q-1", "answer": "Use Option A"}, "answer lead-coder — Use Option A"},
+		{"team configure mode and plan approval", TeamConfigureMemberToolName, map[string]any{"member_id": "lead-coder", "mode": "agent", "approve_plan_path": "docs/plans/w1.md"}, "lead-coder → agent (plan approved)"},
+		{"team configure model and orchestrator", TeamConfigureMemberToolName, map[string]any{"member_id": "qa", "provider": "anthropic", "model": "claude-opus-4-6", "orchestrator": true}, "qa (anthropic/claude-opus-4-6, orchestrator on)"},
+		{"team create member", TeamCreateMemberToolName, map[string]any{"name": "3d-designer", "mode": "plan"}, "3d-designer (plan)"},
+		{"team adopt member", TeamCreateMemberToolName, map[string]any{"name": "lead-coder", "adopt_session_id": "sess-1", "mode": "agent"}, "adopt lead-coder (agent)"},
+		{"team wait named members", TeamWaitToolName, map[string]any{"member_ids": []any{"lead-coder", "qa"}, "wait_for": "all"}, "lead-coder, qa (all)"},
+		{"team wait default", TeamWaitToolName, map[string]any{}, "all active members"},
+		{"team release stop only", TeamReleaseMemberToolName, map[string]any{"member_id": "lead-coder", "stop_only": true}, "stop lead-coder"},
+		{"team release", TeamReleaseMemberToolName, map[string]any{"member_id": "lead-coder"}, "lead-coder"},
+		{"team status", TeamStatusToolName, map[string]any{}, ""},
 		{"unknown tool", "grep_search", map[string]any{}, ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			if got := formatToolSummary(tc.tool, tc.args); got != tc.want {
-				t.Fatalf("formatToolSummary = %q, want %q", got, tc.want)
+			if got := FormatToolSummary(tc.tool, tc.args); got != tc.want {
+				t.Fatalf("FormatToolSummary = %q, want %q", got, tc.want)
 			}
 		})
 	}
@@ -193,6 +204,92 @@ func TestFormatToolResult(t *testing.T) {
 		text, _, isErr := formatToolResult("mcp_srv_do", map[string]any{"result": "hi there"}, "")
 		if text != "hi there" || isErr {
 			t.Fatalf("got (%q, isErr=%v)", text, isErr)
+		}
+	})
+
+	t.Run("team configure summarizes member and plan approval", func(t *testing.T) {
+		t.Parallel()
+		text, _, isErr := formatToolResult(TeamConfigureMemberToolName, map[string]any{
+			"name":               "lead-coder",
+			"mode":               "agent",
+			"plan_approved":      true,
+			"approved_plan_path": "docs/plans/wave-1.md",
+		}, "")
+		want := "lead-coder · agent · plan approved (docs/plans/wave-1.md)"
+		if text != want || isErr {
+			t.Fatalf("got (%q, isErr=%v), want %q", text, isErr, want)
+		}
+	})
+
+	t.Run("team send summarizes status, changed files, and reply", func(t *testing.T) {
+		t.Parallel()
+		text, _, isErr := formatToolResult(TeamSendToolName, map[string]any{
+			"status":   "completed",
+			"response": "Implemented Wave 1 combat stances.",
+			"daemon_verified": map[string]any{
+				"member_name":   "lead-coder",
+				"changed_files": []any{"a.luau", "b.luau"},
+			},
+		}, "")
+		want := "lead-coder: completed (2 files changed)\nImplemented Wave 1 combat stances."
+		if text != want || isErr {
+			t.Fatalf("got (%q, isErr=%v), want %q", text, isErr, want)
+		}
+	})
+
+	t.Run("team status summarizes budget and members", func(t *testing.T) {
+		t.Parallel()
+		text, _, isErr := formatToolResult(TeamStatusToolName, map[string]any{
+			"member_turns_used": 17,
+			"max_member_turns":  60,
+			"members": []any{
+				map[string]any{"name": "lead-coder", "mode": "plan", "state": "working"},
+				map[string]any{"name": "qa", "mode": "agent", "state": "idle"},
+			},
+		}, "")
+		want := "2 members · 17/60 turns\n- lead-coder (plan, working)\n- qa (agent, idle)"
+		if text != want || isErr {
+			t.Fatalf("got (%q, isErr=%v), want %q", text, isErr, want)
+		}
+	})
+
+	t.Run("team wait summarizes items", func(t *testing.T) {
+		t.Parallel()
+		text, _, isErr := formatToolResult(TeamWaitToolName, map[string]any{
+			"timed_out": false,
+			"items": []any{
+				map[string]any{
+					"member_name": "lead-coder",
+					"status":      "completed",
+					"daemon_verified": map[string]any{
+						"changed_files": []any{"a.luau"},
+					},
+				},
+			},
+		}, "")
+		want := "lead-coder: completed (1 file changed)"
+		if text != want || isErr {
+			t.Fatalf("got (%q, isErr=%v), want %q", text, isErr, want)
+		}
+	})
+
+	t.Run("team release summarizes stop vs release", func(t *testing.T) {
+		t.Parallel()
+		text, _, isErr := formatToolResult(TeamReleaseMemberToolName, map[string]any{
+			"ok":        true,
+			"member_id": "lead-coder",
+			"stop_only": true,
+		}, "")
+		if text != "Stopped lead-coder" || isErr {
+			t.Fatalf("got (%q, isErr=%v)", text, isErr)
+		}
+		text2, _, isErr2 := formatToolResult(TeamReleaseMemberToolName, map[string]any{
+			"ok":        true,
+			"member_id": "lead-coder",
+			"stop_only": false,
+		}, "")
+		if text2 != "Released lead-coder" || isErr2 {
+			t.Fatalf("got (%q, isErr=%v)", text2, isErr2)
 		}
 	})
 }

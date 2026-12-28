@@ -804,7 +804,7 @@ func (g *googleChatSupervisor) onSessionEvent(ev protocol.Event) {
 	case protocol.EventReasoning:
 		g.updateStatusCard("Thinking…")
 	case protocol.EventToolStart:
-		g.updateStatusCard(formatToolStartStatus(ev.ToolName, ev.Badge))
+		g.updateStatusCard(formatToolStartStatus(ev.ToolName, ev.Badge, ev.Text))
 	case protocol.EventToolResult:
 		if len(ev.ToolImages) > 0 {
 			g.postImageMetadataNote(ev.ToolName, ev.ToolImages)
@@ -2270,16 +2270,36 @@ func sessionDisplayTitle(h protocol.SessionHandle) string {
 	return h.SessionID
 }
 
-func formatToolStartStatus(toolName, badge string) string {
+func formatToolStartStatus(toolName, badge, summary string) string {
+	detail := strings.TrimSpace(summary)
 	switch toolName {
 	case "team_send":
-		return "Delegating to team member…"
+		if detail != "" {
+			return fmt.Sprintf("Directing %s…", detail)
+		}
+		return "Directing team member…"
 	case "team_wait":
+		if detail != "" {
+			return fmt.Sprintf("Waiting on %s…", detail)
+		}
 		return "Waiting on team member…"
 	case "team_create_member":
-		return "Creating team member…"
+		if detail != "" {
+			return fmt.Sprintf("Adding team member %s…", detail)
+		}
+		return "Adding team member…"
 	case "team_configure_member":
+		if detail != "" {
+			return fmt.Sprintf("Configuring %s…", detail)
+		}
 		return "Configuring team member…"
+	case "team_status":
+		return "Checking team status…"
+	case "team_release_member":
+		if detail != "" {
+			return fmt.Sprintf("Releasing %s…", detail)
+		}
+		return "Releasing team member…"
 	}
 	if badge != "" {
 		return fmt.Sprintf("Running %s (%s)…", toolName, badge)

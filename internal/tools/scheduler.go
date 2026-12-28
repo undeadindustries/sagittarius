@@ -682,7 +682,7 @@ func (s *Scheduler) executeOne(
 		}
 	}
 
-	emit(ui.StreamEvent{Type: ui.StreamToolStart, ToolName: name, ToolCallID: id, Text: formatToolSummary(name, args), Badge: badge})
+	emit(ui.StreamEvent{Type: ui.StreamToolStart, ToolName: name, ToolCallID: id, Text: FormatToolSummary(name, args), Badge: badge})
 
 	// The lease gate runs on the normalized arguments so an aliased key
 	// (AD-113) cannot smuggle a path past it.
@@ -1416,11 +1416,11 @@ func (s *Scheduler) interactionModeAllow(toolName string, args map[string]any) (
 	return InteractionModeAllowTool(s.mode(), tool, toolName, args, s.workspace)
 }
 
-// formatToolSummary returns a short, single-line argument detail for a tool
-// invocation (e.g. the target path or the shell command), used to label the
-// tool-start line in the scrollback. It returns "" when there is no concise
-// detail to show.
-func formatToolSummary(toolName string, args map[string]any) string {
+// FormatToolSummary returns a short, single-line argument detail for a tool
+// invocation (e.g. the target path, shell command, or team member directive),
+// used to label live and persisted tool cards. It returns "" when there is no
+// concise detail to show.
+func FormatToolSummary(toolName string, args map[string]any) string {
 	switch canonicalToolName(toolName) {
 	case WriteFileToolName:
 		if path, err := stringArg(args, ParamFilePath); err == nil {
@@ -1443,6 +1443,9 @@ func formatToolSummary(toolName string, args map[string]any) string {
 		if cmd, err := stringArg(args, WaitUntilParamCommand); err == nil {
 			return truncateOneLine(cmd, 72)
 		}
+	case TeamSendToolName, TeamConfigureMemberToolName, TeamCreateMemberToolName,
+		TeamWaitToolName, TeamReleaseMemberToolName, TeamStatusToolName:
+		return formatTeamToolSummary(toolName, args)
 	}
 	return ""
 }
@@ -1508,6 +1511,11 @@ func formatToolResult(name string, result map[string]any, writeDiff string) (tex
 		return formatTaskResult(result), nil, false
 	case WaitUntilToolName:
 		return formatWaitUntilResult(result), waitUntilExitCode(result), false
+	case TeamCreateMemberToolName, TeamConfigureMemberToolName, TeamSendToolName,
+		TeamWaitToolName, TeamStatusToolName, TeamReleaseMemberToolName:
+		if text, errFlag, ok := formatTeamToolResult(name, result); ok {
+			return text, nil, errFlag
+		}
 	}
 
 	// MCP tools (and any other tool) carry their payload under "result".

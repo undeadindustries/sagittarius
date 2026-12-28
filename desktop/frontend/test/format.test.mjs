@@ -366,6 +366,42 @@ test("formatToolDisplay maps built-ins, MCP servers, shell, and subagents", () =
     isSubagent: false,
     isShell: false,
   });
+  assert.deepEqual(formatToolDisplay("team_send"), {
+    displayName: "Direct team member",
+    mcpServer: "",
+    isSubagent: false,
+    isShell: false,
+  });
+  assert.deepEqual(formatToolDisplay("team_configure_member"), {
+    displayName: "Configure team member",
+    mcpServer: "",
+    isSubagent: false,
+    isShell: false,
+  });
+  assert.deepEqual(formatToolDisplay("team_create_member"), {
+    displayName: "Add team member",
+    mcpServer: "",
+    isSubagent: false,
+    isShell: false,
+  });
+  assert.deepEqual(formatToolDisplay("team_wait"), {
+    displayName: "Wait on team",
+    mcpServer: "",
+    isSubagent: false,
+    isShell: false,
+  });
+  assert.deepEqual(formatToolDisplay("team_status"), {
+    displayName: "Check team status",
+    mcpServer: "",
+    isSubagent: false,
+    isShell: false,
+  });
+  assert.deepEqual(formatToolDisplay("team_release_member"), {
+    displayName: "Release team member",
+    mcpServer: "",
+    isSubagent: false,
+    isShell: false,
+  });
   assert.equal(formatToolDisplay("custom_op", "bang-1").isShell, true);
 });
 

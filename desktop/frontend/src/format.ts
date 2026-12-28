@@ -520,6 +520,12 @@ const TOOL_DISPLAY_NAMES: Readonly<Record<string, string>> = {
   find_symbol: "Find symbol",
   activate_skill: "Activate skill",
   save_memory: "Save memory",
+  team_status: "Check team status",
+  team_create_member: "Add team member",
+  team_configure_member: "Configure team member",
+  team_send: "Direct team member",
+  team_wait: "Wait on team",
+  team_release_member: "Release team member",
 };
 
 /**

@@ -92,6 +92,12 @@ const (
 	wireSessionSearch = "search_session"
 	wireWaitUntil     = "wait_until"
 	wireContinueAgent = "continue_agent"
+	wireTeamStatus    = "team_status"
+	wireTeamCreate    = "team_create_member"
+	wireTeamConfigure = "team_configure_member"
+	wireTeamSend      = "team_send"
+	wireTeamWait      = "team_wait"
+	wireTeamRelease   = "team_release_member"
 	wireMCPPrefix     = "mcp_"
 	wireMCPSeparator  = "_"
 
@@ -148,6 +154,18 @@ func toolDisplayName(name string) string {
 		return "Search conversation"
 	case wireWaitUntil:
 		return "Wait"
+	case wireTeamStatus:
+		return "Check team status"
+	case wireTeamCreate:
+		return "Add team member"
+	case wireTeamConfigure:
+		return "Configure team member"
+	case wireTeamSend:
+		return "Direct team member"
+	case wireTeamWait:
+		return "Wait on team"
+	case wireTeamRelease:
+		return "Release team member"
 	case "self_update":
 		return "Self-update"
 	default:
