@@ -24,11 +24,12 @@ func NewContentGenerator(ctx context.Context, settings *config.Settings) (Conten
 		return nil, fmt.Errorf("content generator: %w", err)
 	}
 
+	if endpoint.Vertex != nil {
+		return newVertexGenerator(ctx, settings, endpoint)
+	}
+
 	switch endpoint.WireFormat {
 	case config.WireFormatGemini:
-		if endpoint.Vertex != nil {
-			return newGeminiVertexGenerator(ctx, endpoint)
-		}
 		return newGeminiGenerator(ctx, settings, endpoint)
 	case config.WireFormatGeminiEnterprise:
 		return newGeminiEnterpriseGenerator(ctx, endpoint)

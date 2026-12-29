@@ -298,7 +298,7 @@ func buildSnapshotTranscript(hist []provider.Message) []protocol.TranscriptEntry
 		joined := strings.TrimSpace(strings.Join(textParts, "\n"))
 
 		if msg.Role == provider.RoleUser {
-			if joined == "" {
+			if msg.Origin == session.OriginHarness || joined == "" {
 				continue
 			}
 			if kind, card, count, ok := planflow.ParseResponse(joined); ok {

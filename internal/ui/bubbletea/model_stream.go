@@ -3,6 +3,7 @@ package bubbletea
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -371,6 +372,18 @@ func (m *model) handleStreamGen(gen uint64, ev ui.StreamEvent) (tea.Model, tea.C
 		m.activeCard = nil
 		m.syncViewportContent()
 		m.status = m.idleStatus
+		// When a Team Lead turn parked via Pause, return any queued prompts
+		// back to the input box instead of immediately restarting a turn.
+		wasPaused := ev.Paused
+		if !wasPaused {
+			if cs, ok := m.composerStatus(); ok && strings.Contains(cs.TeamStatusText, "Paused") {
+				wasPaused = true
+			}
+		}
+		if wasPaused {
+			m.restoreQueuedIntoInput()
+			return m, clearCmd
+		}
 		// Submit any messages the user queued while this turn was running.
 		if cmd := m.flushQueue(); cmd != nil {
 			if clearCmd != nil {

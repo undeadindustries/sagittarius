@@ -104,7 +104,21 @@ func (s *Server) handleModelsList(_ context.Context, raw json.RawMessage) (any, 
 	}, nil
 }
 
-func (s *Server) handleModelsSelect(ctx context.Context, raw json.RawMessage) (any, error) {
+// markMemberConfiguredOnSuccess flags a leased Team Member as human-configured
+// only after the handler succeeded, so a rejected model, preset, or route never
+// freezes the member against future team_configure_member calls. Callers defer
+// it before taking opMu so it runs after opMu is released: the flag flip
+// persists team state to disk and must not hold session locks.
+func (s *Server) markMemberConfiguredOnSuccess(ms *managedSession, applies bool, errp *error) {
+	if errp == nil || *errp != nil || !applies || s.team == nil || ms == nil {
+		return
+	}
+	if s.team.IsLeased(ms.id) {
+		s.team.MarkMemberUserConfigured(ms.id)
+	}
+}
+
+func (s *Server) handleModelsSelect(ctx context.Context, raw json.RawMessage) (_ any, retErr error) {
 	var in protocol.ModelsSelectParams
 	if err := json.Unmarshal(raw, &in); err != nil {
 		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
@@ -113,14 +127,12 @@ func (s *Server) handleModelsSelect(ctx context.Context, raw json.RawMessage) (a
 	if err != nil {
 		return nil, err
 	}
-	if err := s.team.CheckHumanMutationAllowed(ms); err != nil {
-		return nil, err
-	}
 	deps := ms.app.ModelPickDialogDeps()
 	scope, err := resolveChatAwareScope(in.Scope, deps.ProjectAvailable())
 	if err != nil {
 		return nil, err
 	}
+	defer s.markMemberConfiguredOnSuccess(ms, scope == config.ScopeChat, &retErr)
 	busy, err := ms.lockOpState(ctx)
 	if err != nil {
 		return nil, err
@@ -180,9 +192,6 @@ func (s *Server) handleModelsSetting(ctx context.Context, raw json.RawMessage) (
 	if err != nil {
 		return nil, err
 	}
-	if err := s.team.CheckHumanMutationAllowed(ms); err != nil {
-		return nil, err
-	}
 	deps := ms.app.ModelsDialogDeps()
 	scope, err := resolveChatAwareScope(in.Scope, deps.ProjectAvailable())
 	if err != nil {
@@ -233,9 +242,6 @@ func (s *Server) handleReasoningCycle(ctx context.Context, raw json.RawMessage) 
 	}
 	ms, err := s.lookupSession(in.SessionID)
 	if err != nil {
-		return nil, err
-	}
-	if err := s.team.CheckHumanMutationAllowed(ms); err != nil {
 		return nil, err
 	}
 	busy, err := ms.lockOpState(ctx)
@@ -450,16 +456,13 @@ func (s *Server) handleModesGet(_ context.Context, raw json.RawMessage) (any, er
 	}, nil
 }
 
-func (s *Server) handleModesSet(ctx context.Context, raw json.RawMessage) (any, error) {
+func (s *Server) handleModesSet(ctx context.Context, raw json.RawMessage) (_ any, retErr error) {
 	var in protocol.ModesSetParams
 	if err := json.Unmarshal(raw, &in); err != nil {
 		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
 	}
 	ms, err := s.lookupSession(in.SessionID)
 	if err != nil {
-		return nil, err
-	}
-	if err := s.team.CheckHumanMutationAllowed(ms); err != nil {
 		return nil, err
 	}
 	rawTarget := strings.ToLower(strings.TrimSpace(in.Target))
@@ -477,6 +480,8 @@ func (s *Server) handleModesSet(ctx context.Context, raw json.RawMessage) (any, 
 	if err != nil {
 		return nil, err
 	}
+	marksMember := scope == config.ScopeChat && (rawTarget == "" || rawTarget == "modes" || rawTarget == "orchestrator")
+	defer s.markMemberConfiguredOnSuccess(ms, marksMember, &retErr)
 	busy, err := ms.lockOpState(ctx)
 	if err != nil {
 		return nil, err

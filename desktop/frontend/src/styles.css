@@ -561,7 +561,7 @@ body {
 
 .sag-popover-scope-pill {
   background: transparent;
-  border: 0;
+  border: 1px solid transparent;
   border-radius: 0.3rem;
   padding: 0.14rem 0.42rem;
   font-size: 0.72rem;
@@ -569,7 +569,7 @@ body {
   color: var(--bs-secondary-color);
   cursor: pointer;
   white-space: nowrap;
-  transition: background-color 120ms ease, color 120ms ease;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
 }
 
 .sag-popover-scope-pill:hover {
@@ -578,9 +578,15 @@ body {
 }
 
 .sag-popover-scope-pill[aria-pressed="true"] {
-  background-color: var(--sag-bg-elevated);
-  color: var(--sag-purple-light);
+  background-color: rgba(155, 126, 222, 0.22);
+  border-color: rgba(155, 126, 222, 0.55);
+  color: var(--bs-body-color);
   font-weight: 600;
+}
+
+[data-sag-theme="greyscale"] .sag-popover-scope-pill[aria-pressed="true"] {
+  background-color: rgba(255, 255, 255, 0.14);
+  border-color: rgba(255, 255, 255, 0.32);
 }
 
 .sag-popover-scroll {
@@ -5826,7 +5832,7 @@ mark.sag-fuzzy-hit {
 
 .sag-prov-scope-btn {
   appearance: none;
-  border: 0;
+  border: 1px solid transparent;
   background: transparent;
   color: var(--bs-secondary-color, #9aa4b2);
   font-size: 0.75rem;
@@ -5834,12 +5840,24 @@ mark.sag-fuzzy-hit {
   padding: 4px 10px;
   border-radius: 4px;
   cursor: pointer;
-  transition: background-color 150ms ease, color 150ms ease;
+  transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
+}
+
+.sag-prov-scope-btn:hover:not(:disabled) {
+  background-color: rgba(255, 255, 255, 0.06);
+  color: var(--bs-body-color, #e6edf3);
 }
 
 .sag-prov-scope-btn[aria-pressed="true"] {
-  background-color: var(--sag-bg-elevated);
+  background-color: rgba(155, 126, 222, 0.22);
+  border-color: rgba(155, 126, 222, 0.55);
   color: var(--bs-body-color, #e6edf3);
+  font-weight: 600;
+}
+
+[data-sag-theme="greyscale"] .sag-prov-scope-btn[aria-pressed="true"] {
+  background-color: rgba(255, 255, 255, 0.14);
+  border-color: rgba(255, 255, 255, 0.32);
 }
 
 .sag-prov-scope-btn:focus-visible {
@@ -6234,6 +6252,24 @@ mark.sag-fuzzy-hit {
 .sag-dot-waiting {
   background-color: var(--sag-yellow, #ffd75f);
   box-shadow: 0 0 5px rgba(255, 215, 95, 0.45);
+}
+
+.sag-dot-paused {
+  background-color: var(--sag-yellow, #ffd75f);
+  box-shadow: 0 0 0 1px rgba(255, 215, 95, 0.55);
+  opacity: 0.85;
+}
+
+.sag-team-paused-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+  padding: 0.45rem 0.65rem;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 215, 95, 0.45);
+  background: rgba(255, 215, 95, 0.08);
 }
 
 .sag-dot-error {

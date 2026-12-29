@@ -68,5 +68,6 @@ func teamLeadDelegationPlaybook(lite bool) string {
 		"  2. Before code or asset changes, put the specialist in `plan` mode to write a concrete plan, read it critically (and have a creative or architecture peer review it when cross-cutting), then approve `approve_plan_path` before switching the member to `agent` mode.",
 		"  3. After implementation, verify with fresh eyes — inspect changed files/screenshots or dispatch a QA member so no specialist grades only its own homework.",
 		"- **Self-contained handoffs:** Every `team_send` brief must state what the member owns, what not to touch, which spec/plan file to follow, and what verified completion looks like.",
+		"- **Respect user-configured members:** On user-attached or user-tuned Team Members, manage only their mode (`ask`/`plan`/`agent`/`debug`), plan approvals, and task briefs — leave their model, Orchestrator routing, and system prompt to the user.",
 	)
 }

@@ -340,13 +340,25 @@ func (r *Runner) pauseGoalOnError(reason string) {
 // StatusInterviewing across normal user Q&A turns and auto-pause only on
 // abnormal turn exits.
 func (r *Runner) suspendGoalIfInterrupted(ctxErr error, normalTurnDone bool, turnOutcome string, out chan<- ui.StreamEvent) {
+	pauseNote := ""
+	if turnOutcome == session.OutcomePaused {
+		pauseNote = strings.TrimSpace(r.LastTurnPauseOutcome().Note)
+	}
+	userPauseLabel := "Paused by user"
+	if pauseNote != "" {
+		userPauseLabel = "Paused by user: " + pauseNote
+	}
+
 	r.goalMu.Lock()
 	var snap *goal.Snapshot
+	leftInterview := false
 	if r.activeGoal != nil {
 		switch r.activeGoal.Status {
 		case goal.StatusActive:
 			r.activeGoal.Status = goal.StatusPaused
 			switch {
+			case turnOutcome == session.OutcomePaused:
+				r.activeGoal.Note = userPauseLabel
 			case ctxErr != nil || turnOutcome == session.OutcomeCanceled:
 				r.activeGoal.Note = "Canceled — run '/goal resume' to continue"
 			case turnOutcome == session.OutcomeMaxRounds:
@@ -356,10 +368,15 @@ func (r *Runner) suspendGoalIfInterrupted(ctxErr error, normalTurnDone bool, tur
 			}
 			snap = r.activeGoal.ToSnapshot()
 		case goal.StatusInterviewing:
-			if !normalTurnDone {
+			if turnOutcome == session.OutcomePaused || !normalTurnDone {
 				r.activeGoal.Status = goal.StatusPaused
 				r.activeGoal.InterviewPending = true
-				r.activeGoal.Note = "Interview interrupted — run '/goal resume' to continue"
+				leftInterview = true
+				if turnOutcome == session.OutcomePaused {
+					r.activeGoal.Note = userPauseLabel
+				} else {
+					r.activeGoal.Note = "Interview interrupted — run '/goal resume' to continue"
+				}
 				snap = r.activeGoal.ToSnapshot()
 			}
 		}
@@ -368,6 +385,9 @@ func (r *Runner) suspendGoalIfInterrupted(ctxErr error, normalTurnDone bool, tur
 
 	if snap == nil {
 		return
+	}
+	if leftInterview {
+		r.refreshSystemAtRebuild("goal")
 	}
 	if r.sessionRecorder != nil {
 		if err := r.sessionRecorder.SetGoal(snap); err != nil {

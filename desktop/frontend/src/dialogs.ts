@@ -373,10 +373,6 @@ export class DialogController {
       target.tab,
       Boolean(sid),
       (tab, content, shell) => {
-        const activeLeasedBy = ws.getActiveSession()?.handle.status.leasedBy;
-        const leasedByTitle = activeLeasedBy
-          ? activeLeasedBy.leadTitle || activeLeasedBy.memberName || "Team Lead"
-          : "";
         switch (tab) {
           case "general": {
             const initialQuery = ws.consumePendingSettingsSearch();
@@ -393,7 +389,6 @@ export class DialogController {
             return renderProvidersBody(content, sid, ws);
           case "models":
             return renderModelsSettingsTab(content, sid, {
-              ...(leasedByTitle ? { leasedByTitle } : {}),
               onOpenTab: (t) => {
                 void shell.selectTab(t);
               },
@@ -414,7 +409,6 @@ export class DialogController {
               {
                 root: ws.getActiveRoot(),
                 hostId: ws.getActiveHostId(),
-                ...(leasedByTitle ? { leasedByTitle } : {}),
                 onOpenTab: (t) => {
                   void shell.selectTab(t);
                 },
@@ -434,7 +428,6 @@ export class DialogController {
               },
               {
                 onNotify,
-                ...(leasedByTitle ? { leasedByTitle } : {}),
               },
             );
           case "mcp":

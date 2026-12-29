@@ -115,7 +115,6 @@ export interface PromptsHooksCallbacks {
   onNotify?: (msg: string, isError?: boolean) => void;
   globalDirDisplay?: string | undefined;
   projectDirName?: string | undefined;
-  leasedByTitle?: string | undefined;
 }
 
 /**
@@ -612,11 +611,7 @@ async function renderSystemPromptsSubTab(
   sessionId: string,
   callbacks?: PromptsHooksCallbacks,
 ): Promise<void> {
-  const leasedByTitle = (callbacks?.leasedByTitle ?? "").trim();
-  const chatLockTooltip = leasedByTitle
-    ? `Managed by Team Lead (${leasedByTitle}): click Take Over to edit This Chat`
-    : "";
-  let scope: "chat" | "project" | "global" = leasedByTitle ? "global" : "chat";
+  let scope: "chat" | "project" | "global" = "chat";
   let reloadSeq = 0;
 
   const notify = (msg: string, isError = false): void => {
@@ -695,7 +690,6 @@ async function renderSystemPromptsSubTab(
         scope = next;
         void load();
       },
-      chatLockTooltip,
     );
 
     const scopeSummaryParts = [
@@ -733,14 +727,7 @@ async function renderSystemPromptsSubTab(
         ]),
       ]),
     );
-    if (leasedByTitle) {
-      body.appendChild(
-        el("div", {
-          className: "alert alert-info py-2 small mb-3",
-          text: `This chat is currently managed by Team Lead (${leasedByTitle}). Per-chat system prompt settings are locked until released or taken over; Project and Global defaults remain editable.`,
-        }),
-      );
-    } else if (chatScopeLocked) {
+    if (chatScopeLocked) {
       body.appendChild(
         el("div", {
           className: "alert alert-info py-2 small mb-3",

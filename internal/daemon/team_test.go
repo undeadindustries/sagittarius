@@ -539,19 +539,25 @@ func TestTeamLeadProjectSerializationSiblingLockCancelAndTakeOver(t *testing.T) 
 		t.Fatalf("leased temporary member was reaped prematurely: %v", err)
 	}
 
-	// Sibling lock: mutating ModeAgent chat in the locked project is blocked, while ModeAsk chat is allowed!
-	if _, err := cli.Prompt(ctx, siblingAgent.SessionID, []protocol.ContentBlock{{Type: protocol.ContentText, Text: "edit files"}}); err == nil {
-		t.Fatal("expected unleased ModeAgent sibling chat in locked project to be rejected")
+	// Idle-aware locking: while Team Lead is idle, unleased ModeAgent sibling
+	// chats have no ProjectLockedBy banner and can prompt freely, and attached
+	// Team Members can also be prompted directly without detaching!
+	sibSnapIdle, err := cli.SessionSnapshot(ctx, siblingAgent.SessionID)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, err := cli.Prompt(ctx, siblingAsk.SessionID, []protocol.ContentBlock{{Type: protocol.ContentText, Text: "quick read-only question"}}); err != nil {
-		t.Fatalf("expected unleased ModeAsk sibling chat to be allowed in locked project, got: %v", err)
+	if sibSnapIdle.Session.Status.ProjectLockedBy != nil {
+		t.Fatalf("expected ProjectLockedBy == nil while Team Lead is idle, got %+v", sibSnapIdle.Session.Status.ProjectLockedBy)
 	}
-	waitForTurnIdle(t, ctx, cli, siblingAsk.SessionID)
+	if _, err := cli.Prompt(ctx, siblingAgent.SessionID, []protocol.ContentBlock{{Type: protocol.ContentText, Text: "edit while lead idle"}}); err != nil {
+		t.Fatalf("expected unleased ModeAgent sibling chat to succeed while Team Lead is idle, got: %v", err)
+	}
+	waitForTurnIdle(t, ctx, cli, siblingAgent.SessionID)
 
-	// Direct human prompt on leased member MUST be rejected!
-	if _, err := cli.Prompt(ctx, mem1.SessionID, []protocol.ContentBlock{{Type: protocol.ContentText, Text: "direct user prompt"}}); err == nil {
-		t.Fatal("expected human prompt on leased member to be rejected")
+	if _, err := cli.Prompt(ctx, mem1.SessionID, []protocol.ContentBlock{{Type: protocol.ContentText, Text: "direct user prompt while lead idle"}}); err != nil {
+		t.Fatalf("expected human prompt on attached member to succeed while Team Lead is idle, got: %v", err)
 	}
+	waitForTurnIdle(t, ctx, cli, mem1.SessionID)
 
 	// Dispatch two wait=false sends in the SAME project and verify maxConcurrentInRepo == 1!
 	if _, err := cli.Prompt(ctx, lead.SessionID, []protocol.ContentBlock{{
@@ -593,6 +599,28 @@ func TestTeamLeadProjectSerializationSiblingLockCancelAndTakeOver(t *testing.T) 
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for blocking member turn to start")
 	}
+
+	// While Team Lead is actively running, ProjectLockedBy is active on
+	// unleased ModeAgent sibling chats (ModeAsk still allowed), and direct
+	// human prompts on attached members are rejected!
+	sibSnapBusy, err := cli.SessionSnapshot(ctx, siblingAgent.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sibSnapBusy.Session.Status.ProjectLockedBy == nil || sibSnapBusy.Session.Status.ProjectLockedBy.LeadSessionID != lead.SessionID {
+		t.Fatalf("expected ProjectLockedBy=%q while Team Lead is active, got %+v", lead.SessionID, sibSnapBusy.Session.Status.ProjectLockedBy)
+	}
+	if _, err := cli.Prompt(ctx, siblingAgent.SessionID, []protocol.ContentBlock{{Type: protocol.ContentText, Text: "edit while lead busy"}}); err == nil {
+		t.Fatal("expected unleased ModeAgent sibling chat to be rejected while Team Lead is active")
+	}
+	if _, err := cli.Prompt(ctx, mem1.SessionID, []protocol.ContentBlock{{Type: protocol.ContentText, Text: "direct prompt while lead busy"}}); err == nil {
+		t.Fatal("expected human prompt on attached member to be rejected while Team Lead is active")
+	}
+	if _, err := cli.Prompt(ctx, siblingAsk.SessionID, []protocol.ContentBlock{{Type: protocol.ContentText, Text: "quick read-only question while busy"}}); err != nil {
+		t.Fatalf("expected unleased ModeAsk sibling chat to be allowed while Team Lead is active, got: %v", err)
+	}
+	waitForTurnIdle(t, ctx, cli, siblingAsk.SessionID)
+
 	if err := cli.Cancel(ctx, lead.SessionID, leadTurnID); err != nil {
 		t.Fatalf("Cancel(lead): %v", err)
 	}
@@ -954,22 +982,23 @@ func TestTeamLeadBugReviewRegressions(t *testing.T) {
 	}
 	memberID := leadSnap.Session.Status.Team.Members[0].SessionID
 
-	// 3. Spectator mutation bypasses on leased member must be rejected (session/yolo).
-	if _, err := cli.SessionYolo(ctx, memberID); err == nil {
-		t.Fatal("expected session/yolo on leased Team Member to be rejected")
+	// 3. Cooperative tuning: human can toggle session/yolo on an attached Team Member.
+	if _, err := cli.SessionYolo(ctx, memberID); err != nil {
+		t.Fatalf("expected session/yolo on attached Team Member to succeed, got: %v", err)
 	}
 
-	// 4. Unleased sibling in ModeAsk in a locked project must still block !bang prompts!
+	// 4. Unleased sibling in ModeAsk when Team Lead is idle is no longer write-locked.
 	siblingAsk, err := cli.SessionNew(ctx, protocol.SessionNewParams{Root: repo, Mode: "ask"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := cli.Prompt(ctx, siblingAsk.SessionID, []protocol.ContentBlock{{
 		Type: protocol.ContentText,
-		Text: "!echo blocked",
-	}}); err == nil {
-		t.Fatal("expected !bang prompt on ModeAsk sibling in locked project to be rejected")
+		Text: "!echo idle-ok",
+	}}); err != nil {
+		t.Fatalf("expected !bang prompt on ModeAsk sibling when Team Lead is idle to succeed, got: %v", err)
 	}
+	waitForTurnIdle(t, ctx, cli, siblingAsk.SessionID)
 }
 
 func TestPerChatSystemPromptsLockedTeamLeadPersonaAllowCreateAndRoster(t *testing.T) {
@@ -1309,25 +1338,38 @@ func TestTeamLeadScenarioMatrixRegressions(t *testing.T) {
 		t.Fatalf("TeamConfigure(attach): %v", err)
 	}
 
-	// Leased member must reject human Cancel, MemoryMutate(setReadOnly), ProvidersSwitch, and PromptsDelete.
-	if err := cli.Cancel(ctx, member.SessionID, ""); err == nil {
-		t.Fatal("expected Cancel on leased member to be rejected")
+	// Cooperative member tuning: idle Cancel, MemoryMutate(setReadOnly), and
+	// ProvidersSwitch are allowed on attached Team Members, while switching an
+	// attached member into team-lead mode remains rejected.
+	if err := cli.Cancel(ctx, member.SessionID, ""); err != nil {
+		t.Fatalf("expected idle Cancel on attached member to succeed, got: %v", err)
 	}
 	if _, err := cli.MemoryMutate(ctx, protocol.MemoryMutateParams{
 		SessionID: member.SessionID,
 		Action:    "setReadOnly",
 		ReadOnly:  true,
-	}); err == nil {
-		t.Fatal("expected MemoryMutate(setReadOnly) on leased member to be rejected")
+	}); err != nil {
+		t.Fatalf("expected MemoryMutate(setReadOnly) on attached member to succeed, got: %v", err)
+	}
+	if _, err := cli.MemoryMutate(ctx, protocol.MemoryMutateParams{
+		SessionID: member.SessionID,
+		Action:    "setReadOnly",
+		ReadOnly:  false,
+	}); err != nil {
+		t.Fatalf("expected MemoryMutate(setReadOnly=false) on attached member to succeed, got: %v", err)
 	}
 	if _, err := cli.ProvidersSwitch(ctx, protocol.ProvidersSwitchParams{
 		SessionID:  member.SessionID,
 		ProviderID: "local",
-	}); err == nil {
-		t.Fatal("expected ProvidersSwitch on leased member to be rejected")
+	}); err != nil {
+		t.Fatalf("expected ProvidersSwitch on attached member to succeed, got: %v", err)
 	}
-	if _, err := cli.PromptsDelete(ctx, member.SessionID, "specialist"); err == nil {
-		t.Fatal("expected PromptsDelete on leased member to be rejected")
+	if _, err := cli.OpsInvoke(ctx, protocol.OpsInvokeParams{
+		SessionID: member.SessionID,
+		Path:      []string{"mode"},
+		Args:      "team-lead",
+	}); err == nil {
+		t.Fatal("expected switching an attached Team Member to team-lead mode to be rejected")
 	}
 
 	// Sibling chat in locked repoA must not be allowed to enter ModeTeamLead.
@@ -1595,5 +1637,269 @@ func TestTeamMembersPersistAndReattachAcrossRestart(t *testing.T) {
 	}
 	if snapLead3.Session.Status.Team == nil || len(snapLead3.Session.Status.Team.Members) != 1 || snapLead3.Session.Status.Team.Members[0].SessionID != memA.SessionID {
 		t.Fatalf("expected only memA after release+member-first restart, got %+v", snapLead3.Session.Status.Team)
+	}
+}
+
+func TestTeamMemberHumanModelAndOrchestratorTuningAnytime(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("SAGITTARIUS_HOME", home)
+	t.Setenv("SAGITTARIUS_FORCE_FILE_STORAGE", "true")
+	t.Setenv("DAEMON_TEST_KEY", "test-secret")
+
+	repo, err := storage.CanonicalRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var lastConfigureResp atomic.Value
+	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req openAIToolCallReq
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		latestUser := latestUserPromptText(req)
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+
+		if strings.Contains(latestUser, "[TRY_OVERWRITE_ADOPTED]") {
+			last := req.Messages[len(req.Messages)-1]
+			if last.Role == "tool" {
+				lastConfigureResp.Store(last.Content)
+				writeSSETextDone(w, flusher, "Configured.")
+				return
+			}
+			idx := strings.Index(latestUser, "TARGET:")
+			mID := strings.Fields(latestUser[idx+len("TARGET:"):])[0]
+			args, _ := json.Marshal(map[string]any{
+				"member_id":     mID,
+				"mode":          "plan",
+				"orchestrator":  false,
+				"system_prompt": "sysadmin",
+			})
+			writeSSEToolCall(w, flusher, "cfg-1", "team_configure_member", string(args))
+			return
+		}
+
+		writeSSETextDone(w, flusher, "Done.")
+	}))
+	defer llm.Close()
+
+	seedDaemonSettingsWithURL(t, home, llm.URL+"/v1")
+	srv, err := daemon.NewServer(daemon.ServerOptions{SkipLoginShellEnv: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srv.Close() }()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cli := newTestDaemonClient(t, ctx, srv)
+	if _, err := cli.ProjectOpen(ctx, repo); err != nil {
+		t.Fatal(err)
+	}
+
+	lead, err := cli.SessionNew(ctx, protocol.SessionNewParams{Root: repo, Mode: "team-lead", Yolo: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	adopted, err := cli.SessionNew(ctx, protocol.SessionNewParams{Root: repo, Mode: "ask"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cli.TeamConfigure(ctx, protocol.TeamConfigureParams{
+		SessionID:       lead.SessionID,
+		AttachSessionID: adopted.SessionID,
+		AttachRoleName:  "lead-coder",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Human can configure per-mode routes, toggle Orchestrator, switch System
+	// Prompt, and toggle YOLO on an attached Team Member without detaching!
+	if _, err := cli.ModesSet(ctx, protocol.ModesSetParams{
+		SessionID:  adopted.SessionID,
+		Target:     "modes",
+		Slot:       "plan",
+		ProviderID: "local",
+		Model:      "test-model",
+		Scope:      "chat",
+	}); err != nil {
+		t.Fatalf("ModesSet(plan route) on attached member failed: %v", err)
+	}
+	orchOn := true
+	if _, err := cli.ModelsSelect(ctx, protocol.ModelsSelectParams{
+		SessionID:    adopted.SessionID,
+		Orchestrator: &orchOn,
+		Scope:        "chat",
+	}); err != nil {
+		t.Fatalf("ModelsSelect(Orchestrator=true) on attached member failed: %v", err)
+	}
+	if _, err := cli.PromptsSelect(ctx, protocol.PromptsSelectParams{
+		SessionID: adopted.SessionID,
+		PresetID:  "creative-assistant",
+		Scope:     "chat",
+	}); err != nil {
+		t.Fatalf("PromptsSelect on attached member failed: %v", err)
+	}
+	if _, err := cli.SessionYolo(ctx, adopted.SessionID); err != nil {
+		t.Fatalf("SessionYolo on attached member failed: %v", err)
+	}
+
+	// Team Lead calls team_configure_member trying to switch mode + overwrite
+	// orchestrator & system_prompt: mode must switch to "plan", while
+	// orchestrator and system_prompt must remain untouched with an explanatory note!
+	if _, err := cli.Prompt(ctx, lead.SessionID, []protocol.ContentBlock{{
+		Type: protocol.ContentText,
+		Text: fmt.Sprintf("[TRY_OVERWRITE_ADOPTED] TARGET:%s", adopted.SessionID),
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	waitForTurnIdle(t, ctx, cli, lead.SessionID)
+
+	rawResp, _ := lastConfigureResp.Load().(string)
+	if !strings.Contains(rawResp, "managed by the user") {
+		t.Fatalf("expected team_configure_member note about user-managed config, got: %s", rawResp)
+	}
+	snap, err := cli.SessionSnapshot(ctx, adopted.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.Session.Status.Mode != "plan" {
+		t.Fatalf("expected mode=plan after team_configure_member, got %q", snap.Session.Status.Mode)
+	}
+	if snap.Session.Status.SystemPromptID != "creative-assistant" {
+		t.Fatalf("expected user system prompt 'creative-assistant' preserved, got %q", snap.Session.Status.SystemPromptID)
+	}
+	if !snap.Session.Status.OrchestratorEnabled {
+		t.Fatal("expected user Orchestrator=true preserved on adopted member")
+	}
+	if snap.Session.Status.LeasedBy == nil || !snap.Session.Status.LeasedBy.Adopted {
+		t.Fatalf("expected LeasedBy.Adopted=true, got %+v", snap.Session.Status.LeasedBy)
+	}
+}
+
+func TestTeamLeadWaitAndHandoffOnHumanMemberTurn(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("SAGITTARIUS_HOME", home)
+	t.Setenv("SAGITTARIUS_FORCE_FILE_STORAGE", "true")
+	t.Setenv("DAEMON_TEST_KEY", "test-secret")
+
+	repo, err := storage.CanonicalRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	humanTurnStarted := make(chan struct{}, 1)
+	releaseHumanTurn := make(chan struct{})
+	var leadSendOutcome atomic.Value
+
+	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req openAIToolCallReq
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		latestUser := latestUserPromptText(req)
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+
+		if strings.Contains(latestUser, "[SLOW_HUMAN_TURN]") {
+			writeSSEChunk(w, flusher, "Answering human...", "")
+			select {
+			case humanTurnStarted <- struct{}{}:
+			default:
+			}
+			select {
+			case <-releaseHumanTurn:
+				writeSSETextDone(w, flusher, "Human turn finished.")
+			case <-r.Context().Done():
+			}
+			return
+		}
+
+		if strings.Contains(latestUser, "[LEAD_HANDOFF_SEND]") {
+			last := req.Messages[len(req.Messages)-1]
+			if last.Role == "tool" {
+				leadSendOutcome.Store(last.Content)
+				writeSSETextDone(w, flusher, "Handoff succeeded.")
+				return
+			}
+			idx := strings.Index(latestUser, "TARGET:")
+			mID := strings.Fields(latestUser[idx+len("TARGET:"):])[0]
+			args, _ := json.Marshal(map[string]any{
+				"member_id": mID,
+				"prompt":    "Now take over for Team Lead.",
+				"wait":      true,
+			})
+			writeSSEToolCall(w, flusher, "h-1", "team_send", string(args))
+			return
+		}
+
+		writeSSETextDone(w, flusher, "Team Lead turn completed cleanly.")
+	}))
+	defer llm.Close()
+
+	seedDaemonSettingsWithURL(t, home, llm.URL+"/v1")
+	srv, err := daemon.NewServer(daemon.ServerOptions{SkipLoginShellEnv: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srv.Close() }()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cli := newTestDaemonClient(t, ctx, srv)
+	if _, err := cli.ProjectOpen(ctx, repo); err != nil {
+		t.Fatal(err)
+	}
+
+	lead, err := cli.SessionNew(ctx, protocol.SessionNewParams{Root: repo, Mode: "team-lead", Yolo: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mem, err := cli.SessionNew(ctx, protocol.SessionNewParams{Root: repo, Mode: "plan"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cli.TeamConfigure(ctx, protocol.TeamConfigureParams{
+		SessionID:       lead.SessionID,
+		AttachSessionID: mem.SessionID,
+		AttachRoleName:  "coder",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Human prompts the attached member while Team Lead is idle.
+	if _, err := cli.Prompt(ctx, mem.SessionID, []protocol.ContentBlock{{
+		Type: protocol.ContentText,
+		Text: "[SLOW_HUMAN_TURN] explain this file",
+	}}); err != nil {
+		t.Fatalf("human prompt on idle attached member failed: %v", err)
+	}
+	select {
+	case <-humanTurnStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for human turn to start")
+	}
+
+	// 2. While the human turn is still running, prompt Team Lead to send to mem!
+	if _, err := cli.Prompt(ctx, lead.SessionID, []protocol.ContentBlock{{
+		Type: protocol.ContentText,
+		Text: fmt.Sprintf("[LEAD_HANDOFF_SEND] TARGET:%s", mem.SessionID),
+	}}); err != nil {
+		t.Fatalf("lead prompt during human member turn failed: %v", err)
+	}
+
+	// Give Team Lead a moment to hit team_send and block on WaitForTurnIdle/gate.
+	time.Sleep(120 * time.Millisecond)
+
+	// 3. Release the human turn -> Team Lead must wake up, run its turn on mem,
+	// and complete without any "already has an active turn" error!
+	close(releaseHumanTurn)
+	waitForTurnIdle(t, ctx, cli, lead.SessionID)
+	waitForTurnIdle(t, ctx, cli, mem.SessionID)
+
+	rawToolResp, _ := leadSendOutcome.Load().(string)
+	if !strings.Contains(rawToolResp, `"status":"completed"`) || !strings.Contains(rawToolResp, "Team Lead turn completed cleanly") {
+		t.Fatalf("expected seamless Team Lead handoff after human turn, got tool result: %s", rawToolResp)
 	}
 }

@@ -467,12 +467,25 @@ export async function openProviderConfigModal(opts: OpenProviderConfigOptions): 
     });
     bodyEl.appendChild(listEl);
 
+    if (p.id === "gemini-apikey") {
+      bodyEl.appendChild(
+        el("div", {
+          className: "small text-secondary mb-2",
+          text: "Google AI Studio serves Google Gemini and Gemma models only. For Google Cloud Model Garden models (Claude Opus 5.6, OpenAI gpt-oss, DeepSeek, Llama, Mistral, Grok), configure Vertex AI.",
+        }),
+      );
+    }
+
     // Manual model ID add
     const manualId = `prov-model-add-${p.id}`;
+    const manualPlaceholder =
+      p.id === "gemini-vertex"
+        ? "Add model ID manually (e.g. anthropic/claude-opus-5-6, openai/gpt-oss-120b-maas, gemini-4-hydrogen)"
+        : "Add model ID manually (e.g. gemini-4-hydrogen)";
     const manualInp = el("input", {
       id: manualId,
       className: "form-control form-control-sm bg-black text-light border-secondary font-monospace",
-      attrs: { type: "text", placeholder: "Add model ID manually (e.g. gemini-4-hydrogen)" },
+      attrs: { type: "text", placeholder: manualPlaceholder },
     });
     const handleAddManual = (): void => {
       const added = addCustomModelId(catalog, checked, manualInp.value);
@@ -1565,30 +1578,34 @@ export function openAddProviderModal(opts: OpenAddProviderOptions): void {
     );
 
     const existingIds = new Set(data.providers.filter(isProviderConfigured).map((p) => p.id));
-    const unconfiguredBuiltins = data.providers.filter((p) => !p.isCustom && !isProviderConfigured(p));
+    const builtins = data.providers.filter((p) => !p.isCustom);
 
-    if (unconfiguredBuiltins.length > 0) {
-      bodyEl.appendChild(el("div", { className: "small fw-semibold text-secondary mb-2", text: "Google Built-in" }));
-      const bGrid = el("div", { className: "sag-prov-template-grid mb-3" });
-      for (const bp of unconfiguredBuiltins) {
-        const desc =
-          bp.id === "gemini-enterprise"
-            ? "Per-seat license via Discovery Engine (:streamAssist)"
-            : bp.id === "gemini-vertex"
-              ? "Pay-as-you-go GCP Vertex AI"
-              : "Gemini Developer API (API key)";
-        const card = el("button", { className: "sag-prov-template-card", attrs: { type: "button" } }, [
-          el("span", { className: "sag-prov-template-name", text: bp.displayName }),
-          el("span", { className: "sag-prov-template-desc", text: desc }),
-        ]);
-        card.addEventListener("click", () => renderStep2({ kind: "builtin", provider: bp }));
-        bGrid.appendChild(card);
-      }
-      bodyEl.appendChild(bGrid);
+    const grid = el("div", { className: "sag-prov-template-grid" });
+    for (const bp of builtins) {
+      const alreadyAdded = existingIds.has(bp.id);
+      const defaultDesc =
+        bp.id === "gemini-enterprise"
+          ? "Per-seat license via Discovery Engine (:streamAssist)"
+          : bp.id === "gemini-vertex"
+            ? "GCP Vertex AI & Model Garden (Gemini, Claude, OpenAI, DeepSeek, Llama, Grok)"
+            : "Google AI Studio API key (Gemini & Gemma only)";
+      const card = el("button", { className: "sag-prov-template-card", attrs: { type: "button" } }, [
+        el("span", { className: "sag-prov-template-name", text: bp.displayName }),
+        el("span", {
+          className: "sag-prov-template-desc",
+          text: alreadyAdded ? "Already configured (click to edit)" : defaultDesc,
+        }),
+      ]);
+      card.addEventListener("click", () => {
+        if (alreadyAdded) {
+          openConfigFor(bp.id, "models");
+          return;
+        }
+        renderStep2({ kind: "builtin", provider: bp });
+      });
+      grid.appendChild(card);
     }
 
-    bodyEl.appendChild(el("div", { className: "small fw-semibold text-secondary mb-2", text: "Presets & Endpoints" }));
-    const pGrid = el("div", { className: "sag-prov-template-grid" });
     for (const preset of data.presets) {
       const alreadyAdded = existingIds.has(preset.id);
       const desc = alreadyAdded
@@ -1605,15 +1622,15 @@ export function openAddProviderModal(opts: OpenAddProviderOptions): void {
         }
         renderStep2({ kind: "preset", preset });
       });
-      pGrid.appendChild(card);
+      grid.appendChild(card);
     }
     const customCard = el("button", { className: "sag-prov-template-card", attrs: { type: "button" } }, [
       el("span", { className: "sag-prov-template-name", text: "Custom Endpoint" }),
       el("span", { className: "sag-prov-template-desc", text: "OpenAI-compatible or Anthropic-compatible server" }),
     ]);
     customCard.addEventListener("click", () => renderStep2({ kind: "custom" }));
-    pGrid.appendChild(customCard);
-    bodyEl.appendChild(pGrid);
+    grid.appendChild(customCard);
+    bodyEl.appendChild(grid);
 
     footerEl.append(
       el("span", { className: "small text-secondary", text: "Pick a provider to configure credentials and models." }),

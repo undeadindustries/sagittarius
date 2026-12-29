@@ -98,9 +98,15 @@ func (c *GeneratorCache) GetOrCreate(ctx context.Context, settings *config.Setti
 		bearer = key
 	}
 
+	cacheWire := endpoint.WireFormat
+	if endpoint.Vertex != nil {
+		// VertexGenerator dispatches across Gemini, Anthropic, Mistral, and
+		// OpenMaaS per request model using one shared VertexConnection.
+		cacheWire = config.WireFormatGemini
+	}
 	key := generatorCacheKey{
 		providerID:           endpoint.ProviderID,
-		wireFormat:           endpoint.WireFormat,
+		wireFormat:           cacheWire,
 		baseURL:              endpoint.BaseURL,
 		bearer:               bearer,
 		workspaceID:          endpoint.WorkspaceID,

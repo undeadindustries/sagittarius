@@ -15,6 +15,9 @@ const (
 	// AnthropicAPIVersion is the Messages/Models anthropic-version header sent
 	// on every native Anthropic request.
 	AnthropicAPIVersion = "2026-10-21"
+	// VertexAnthropicVersion is the anthropic_version JSON body field required
+	// by Google Cloud Vertex AI publishers/anthropic/models/*:streamRawPredict.
+	VertexAnthropicVersion = "vertex-2023-10-16"
 	// AnthropicThinkingBindingBeta enables thinking.block_binding controls so
 	// preserved thinking blocks survive legitimate system/mode prompt updates.
 	AnthropicThinkingBindingBeta = "thinking-binding-controls-2026-08-01"
@@ -149,16 +152,17 @@ type anthropicMessage struct {
 }
 
 type anthropicRequestBody struct {
-	Model         string                   `json:"model"`
-	MaxTokens     int                      `json:"max_tokens"`
-	System        []anthropicSystemBlock   `json:"system,omitempty"`
-	Messages      []anthropicMessage       `json:"messages"`
-	Tools         []anthropicTool          `json:"tools,omitempty"`
-	Stream        bool                     `json:"stream"`
-	CacheControl  *anthropicCacheControl   `json:"cache_control,omitempty"`
-	Thinking      *anthropicThinkingConfig `json:"thinking,omitempty"`
-	OutputConfig  *anthropicOutputConfig   `json:"output_config,omitempty"`
-	StopSequences []string                 `json:"stop_sequences,omitempty"`
+	AnthropicVersion string                   `json:"anthropic_version,omitempty"`
+	Model            string                   `json:"model,omitempty"`
+	MaxTokens        int                      `json:"max_tokens"`
+	System           []anthropicSystemBlock   `json:"system,omitempty"`
+	Messages         []anthropicMessage       `json:"messages"`
+	Tools            []anthropicTool          `json:"tools,omitempty"`
+	Stream           bool                     `json:"stream"`
+	CacheControl     *anthropicCacheControl   `json:"cache_control,omitempty"`
+	Thinking         *anthropicThinkingConfig `json:"thinking,omitempty"`
+	OutputConfig     *anthropicOutputConfig   `json:"output_config,omitempty"`
+	StopSequences    []string                 `json:"stop_sequences,omitempty"`
 }
 
 // AnthropicPlanOptions configures how BuildAnthropicRequestPlan encodes a
@@ -169,6 +173,10 @@ type AnthropicPlanOptions struct {
 	DefaultMaxTokens     int
 	ThinkingTypes        []string
 	SupportedEfforts     []string
+	// VertexMode encodes payloads for Vertex AI :streamRawPredict: sets
+	// anthropic_version="vertex-2023-10-16" in the JSON body, omits "model"
+	// (which lives in the URL), and omits direct-API thinking.block_binding.
+	VertexMode bool
 }
 
 // AnthropicRequestPlan is the wire-ready Anthropic Messages payload.
@@ -221,7 +229,7 @@ func BuildAnthropicRequestPlan(req *GenerateRequest, opts AnthropicPlanOptions) 
 					thinking = &anthropicThinkingConfig{Type: "enabled", BudgetTokens: anthropicDefaultThinkingBudget}
 				}
 			}
-			if thinking != nil {
+			if thinking != nil && !opts.VertexMode {
 				thinking.BlockBinding = &anthropicBlockBinding{PrefixMismatchBehavior: "drop_block"}
 				includeBindingBeta = true
 			}
@@ -243,20 +251,26 @@ func BuildAnthropicRequestPlan(req *GenerateRequest, opts AnthropicPlanOptions) 
 		}
 	}
 
+	body := anthropicRequestBody{
+		Model:         req.Model,
+		MaxTokens:     maxTokens,
+		System:        systemBlocks,
+		Messages:      wireMessages,
+		Tools:         tools,
+		Stream:        true,
+		CacheControl:  &anthropicCacheControl{Type: anthropicCacheControlTypeEphemeral},
+		Thinking:      thinking,
+		OutputConfig:  outputCfg,
+		StopSequences: append([]string(nil), req.StopSequences...),
+	}
+	if opts.VertexMode {
+		body.AnthropicVersion = VertexAnthropicVersion
+		body.Model = ""
+	}
+
 	return AnthropicRequestPlan{
 		IncludeBindingBeta: includeBindingBeta,
-		Body: anthropicRequestBody{
-			Model:         req.Model,
-			MaxTokens:     maxTokens,
-			System:        systemBlocks,
-			Messages:      wireMessages,
-			Tools:         tools,
-			Stream:        true,
-			CacheControl:  &anthropicCacheControl{Type: anthropicCacheControlTypeEphemeral},
-			Thinking:      thinking,
-			OutputConfig:  outputCfg,
-			StopSequences: append([]string(nil), req.StopSequences...),
-		},
+		Body:               body,
 	}
 }
 
@@ -366,8 +380,7 @@ func anthropicThinkingCapabilities(model string, discovered []string) (adaptive,
 	switch {
 	case strings.Contains(m, "4-5"), strings.Contains(m, "4.5"), strings.Contains(m, "claude-3"):
 		return false, true, true
-	case strings.Contains(m, "opus-5-5"), strings.Contains(m, "opus-5.5"),
-		strings.Contains(m, "sonnet-5-5"), strings.Contains(m, "sonnet-5.5"),
+	case strings.Contains(m, "opus-5"), strings.Contains(m, "sonnet-5"),
 		strings.Contains(m, "fable-5"), strings.Contains(m, "mythos"):
 		return true, false, false
 	default:

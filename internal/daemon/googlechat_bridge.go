@@ -16,6 +16,7 @@ import (
 
 	"github.com/undeadindustries/sagittarius/internal/config"
 	gcapi "github.com/undeadindustries/sagittarius/internal/googlechat"
+	"github.com/undeadindustries/sagittarius/internal/modes"
 	"github.com/undeadindustries/sagittarius/internal/planflow"
 	"github.com/undeadindustries/sagittarius/internal/promptimg"
 	"github.com/undeadindustries/sagittarius/internal/redact"
@@ -76,17 +77,18 @@ type googleChatSupervisor struct {
 	factory GoogleChatFactory
 	dedupe  *gcapi.Deduplicator
 
-	mu               sync.Mutex
-	closed           bool
-	cfg              config.GoogleChatResolved
-	state            gcapi.ConnState
-	lastErr          string
-	bridgedSessionID string
-	bridgedTitle     string
-	bridgedMode      string
-	activeTurnID     string
-	lastGoalStatus   string
-	startedAt        time.Time
+	mu                 sync.Mutex
+	closed             bool
+	cfg                config.GoogleChatResolved
+	state              gcapi.ConnState
+	lastErr            string
+	bridgedSessionID   string
+	bridgedTitle       string
+	bridgedMode        string
+	activeTurnID       string
+	lastGoalStatus     string
+	lastTeamPauseState string
+	startedAt          time.Time
 
 	chatClient gcapi.Client
 	subCancel  context.CancelFunc
@@ -828,7 +830,7 @@ func (g *googleChatSupervisor) onSessionEvent(ev protocol.Event) {
 			g.postPlainText(fmt.Sprintf("⚠️ %s", redact.Secrets(strings.TrimSpace(ev.Text))))
 		}
 	case protocol.EventTurnDone:
-		g.handleTurnDone()
+		g.handleTurnDone(ev.Paused)
 	case protocol.EventSessionClosed:
 		g.OnSessionClosed(ev.SessionID)
 	}
@@ -887,11 +889,34 @@ func (g *googleChatSupervisor) resolveOpenPlanFromDesktop(role string) {
 }
 
 func (g *googleChatSupervisor) handleStatusChange(st protocol.StatusSnapshot) {
+	curPauseState := ""
+	if st.Team != nil {
+		curPauseState = st.Team.PauseState
+	}
 	g.mu.Lock()
 	prevGoal := g.lastGoalStatus
+	prevPause := g.lastTeamPauseState
 	g.lastGoalStatus = st.GoalStatus
+	g.lastTeamPauseState = curPauseState
 	g.bridgedMode = st.Mode
+	activeTurn := g.activeTurnID
+	var heldQueued int
+	if prevPause == teamPauseStatePausing && curPauseState == teamPauseStatePaused && activeTurn == "" {
+		heldQueued = len(g.queue)
+		g.queue = nil
+	}
 	g.mu.Unlock()
+
+	if curPauseState == teamPauseStatePausing {
+		if w := strings.TrimSpace(st.Team.PauseWaitingOn); w != "" {
+			g.updateStatusCard(fmt.Sprintf("Pausing — waiting on %s…", w))
+		} else {
+			g.updateStatusCard("Pausing after current step…")
+		}
+	} else if prevPause == teamPauseStatePausing && curPauseState == teamPauseStatePaused && activeTurn == "" {
+		// Async wait=false member drain finished while Lead itself had no active turn.
+		g.postTeamPausedCard(heldQueued)
+	}
 
 	if st.GoalStatus == prevGoal || strings.TrimSpace(st.GoalStatus) == "" {
 		return
@@ -899,6 +924,12 @@ func (g *googleChatSupervisor) handleStatusChange(st protocol.StatusSnapshot) {
 	lower := strings.ToLower(st.GoalStatus)
 	switch {
 	case strings.Contains(lower, "paused"):
+		// When Team Lead is pausing or paused, suppress duplicate Goal Paused
+		// cards (suspendGoalIfInterrupted emits StatusSync while PauseState is
+		// still "pausing" right before CompletePause posts Team Lead Paused).
+		if curPauseState == teamPauseStatePaused || curPauseState == teamPauseStatePausing {
+			return
+		}
 		g.postGoalPausedCard(st.GoalStatus, st.GoalReason)
 	case strings.Contains(lower, "done") || strings.Contains(lower, "complete") || strings.Contains(lower, "achieved"):
 		msg := fmt.Sprintf("✅ *Goal update:* %s", st.GoalStatus)
@@ -909,7 +940,7 @@ func (g *googleChatSupervisor) handleStatusChange(st protocol.StatusSnapshot) {
 	}
 }
 
-func (g *googleChatSupervisor) handleTurnDone() {
+func (g *googleChatSupervisor) handleTurnDone(paused bool) {
 	g.mu.Lock()
 	answer := strings.TrimSpace(g.turnBuf.String())
 	g.turnBuf.Reset()
@@ -920,7 +951,11 @@ func (g *googleChatSupervisor) handleTurnDone() {
 	g.statusMsgName = ""
 	g.stopStatusTimerLocked()
 	var nextPrompt *queuedChatPrompt
-	if len(g.queue) > 0 {
+	var heldQueued int
+	if paused {
+		heldQueued = len(g.queue)
+		g.queue = nil
+	} else if len(g.queue) > 0 {
 		p := g.queue[0]
 		g.queue = g.queue[1:]
 		nextPrompt = &p
@@ -942,11 +977,115 @@ func (g *googleChatSupervisor) handleTurnDone() {
 			}
 		})
 	}
+	if paused {
+		g.postTeamPausedCard(heldQueued)
+		return
+	}
 	if nextPrompt != nil {
 		g.spawn(func() {
 			g.dispatchQueuedPrompt(*nextPrompt)
 		})
 	}
+}
+
+func (g *googleChatSupervisor) postTeamPausedCard(clearedQueue int) {
+	g.mu.Lock()
+	client := g.chatClient
+	space := normalizeSpaceName(g.cfg.SpaceID)
+	g.mu.Unlock()
+	if client == nil || space == "" {
+		return
+	}
+	body := "Team Lead paused safely after completing the current step. Click *Resume* (or send `//resume`) whenever you are ready to continue."
+	if clearedQueue > 0 {
+		body += fmt.Sprintf("\n_(Cleared %d queued prompt(s) so the session stays paused.)_", clearedQueue)
+	}
+	card := gcapi.CardV2{
+		CardID: "team-paused",
+		Card: &gcapi.Card{
+			Header: &gcapi.CardHeader{
+				Title:    "Team Lead Paused",
+				Subtitle: "Safe to quit or reboot",
+			},
+			Sections: []gcapi.Section{
+				{
+					Widgets: []gcapi.Widget{
+						{TextParagraph: &gcapi.TextParagraph{Text: body}},
+						{
+							ButtonList: &gcapi.ButtonList{
+								Buttons: []gcapi.Button{
+									{
+										Text: "Resume",
+										OnClick: &gcapi.OnClick{
+											Action: &gcapi.Action{Function: "team_resume"},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	g.enqueueOut(func() {
+		_, _ = client.CreateMessage(context.Background(), space, &gcapi.Message{
+			Text:    "⏸ Team Lead paused safely. Send `//resume` to continue.",
+			CardsV2: []gcapi.CardV2{card},
+		})
+	})
+}
+
+func (g *googleChatSupervisor) pauseActiveTurn(ctx context.Context, note string) {
+	g.mu.Lock()
+	cli := g.rpcCli
+	sid := g.bridgedSessionID
+	turnID := g.activeTurnID
+	g.mu.Unlock()
+	if cli == nil || sid == "" {
+		return
+	}
+	rpcCtx, cancel := context.WithTimeout(ctx, googleChatRPCTimeout)
+	defer cancel()
+	state, err := cli.Pause(rpcCtx, sid, turnID, note)
+	if err != nil {
+		g.postPlainText(fmt.Sprintf("⚠️ Pause failed: %v", err))
+		return
+	}
+	switch state {
+	case teamPauseStatePausing:
+		g.postPlainText("⏸ Pausing Team Lead after the current step finishes…")
+	case teamPauseStatePaused:
+		g.postTeamPausedCard(0)
+	}
+}
+
+func (g *googleChatSupervisor) resumePausedTurn(ctx context.Context, note string) {
+	g.mu.Lock()
+	cli := g.rpcCli
+	sid := g.bridgedSessionID
+	g.mu.Unlock()
+	if cli == nil || sid == "" {
+		return
+	}
+	rpcCtx, cancel := context.WithTimeout(ctx, googleChatRPCTimeout)
+	defer cancel()
+	turnID, err := cli.ResumePaused(rpcCtx, protocol.ResumePausedParams{
+		SessionID: sid,
+		Note:      note,
+		ClientID:  googleChatClientID,
+		Origin:    "google_chat",
+	})
+	if err != nil {
+		g.postPlainText(fmt.Sprintf("⚠️ Resume failed: %v", err))
+		return
+	}
+	g.mu.Lock()
+	if g.bridgedSessionID == sid {
+		g.activeTurnID = turnID
+	}
+	g.mu.Unlock()
+	g.ensureStatusCard("Resuming Team Lead…")
 }
 
 func (g *googleChatSupervisor) postPlainText(text string) {
@@ -1011,10 +1150,11 @@ func (g *googleChatSupervisor) ensureStatusCard(initialText string) {
 	}
 	g.statusCreating = true
 	epoch := g.statusEpoch
+	isTeamLead := g.bridgedMode == modes.ModeTeamLead.String()
 	g.mu.Unlock()
 
 	g.enqueueOut(func() {
-		card := buildWorkingStatusCard(initialText)
+		card := buildWorkingStatusCard(initialText, isTeamLead)
 		msg, err := client.CreateMessage(context.Background(), space, &gcapi.Message{
 			CardsV2: []gcapi.CardV2{card},
 		})
@@ -1071,10 +1211,11 @@ func (g *googleChatSupervisor) updateStatusCard(text string) {
 		g.statusLastPatch = now
 		statusName := g.statusMsgName
 		client := g.chatClient
+		isTeamLead := g.bridgedMode == modes.ModeTeamLead.String()
 		g.mu.Unlock()
 		if client != nil && statusName != "" {
 			g.enqueueOut(func() {
-				card := buildWorkingStatusCard(text)
+				card := buildWorkingStatusCard(text, isTeamLead)
 				_, _ = client.PatchMessage(context.Background(), statusName, &gcapi.Message{
 					CardsV2: []gcapi.CardV2{card},
 				}, "cardsV2")
@@ -1097,12 +1238,13 @@ func (g *googleChatSupervisor) updateStatusCard(text string) {
 			g.statusPending = ""
 			statusName := g.statusMsgName
 			client := g.chatClient
+			isTeamLead := g.bridgedMode == modes.ModeTeamLead.String()
 			g.statusLastPatch = time.Now()
 			g.statusTimer = nil
 			g.mu.Unlock()
 			if client != nil && statusName != "" && pending != "" {
 				g.enqueueOut(func() {
-					card := buildWorkingStatusCard(pending)
+					card := buildWorkingStatusCard(pending, isTeamLead)
 					_, _ = client.PatchMessage(context.Background(), statusName, &gcapi.Message{
 						CardsV2: []gcapi.CardV2{card},
 					}, "cardsV2")
@@ -1562,6 +1704,12 @@ func (g *googleChatSupervisor) tryHandleMetaCommand(ctx context.Context, normali
 	case "stop":
 		g.cancelActiveTurnAndQueue(ctx)
 		return true
+	case "pause":
+		g.pauseActiveTurn(ctx, rest)
+		return true
+	case "resume":
+		g.resumePausedTurn(ctx, rest)
+		return true
 	case "yolo":
 		sub := strings.ToLower(strings.TrimSpace(rest))
 		if sub == "off" || sub == "false" || sub == "0" || sub == "disable" {
@@ -1891,6 +2039,10 @@ func (g *googleChatSupervisor) handleCardClick(ctx context.Context, ev *gcapi.Ev
 	switch action.ActionMethodName {
 	case "stop_turn":
 		g.cancelActiveTurnAndQueue(ctx)
+	case "pause_turn":
+		g.pauseActiveTurn(ctx, "")
+	case "team_resume":
+		g.resumePausedTurn(ctx, "")
 	case "clear_queue":
 		g.mu.Lock()
 		n := len(g.queue)
@@ -2310,7 +2462,26 @@ func formatToolStartStatus(toolName, badge, summary string) string {
 	return "Working…"
 }
 
-func buildWorkingStatusCard(text string) gcapi.CardV2 {
+func buildWorkingStatusCard(text string, teamLead bool) gcapi.CardV2 {
+	buttons := make([]gcapi.Button, 0, 2)
+	if teamLead && !strings.HasPrefix(strings.ToLower(strings.TrimSpace(text)), "pausing") {
+		buttons = append(buttons, gcapi.Button{
+			Text: "Pause",
+			OnClick: &gcapi.OnClick{
+				Action: &gcapi.Action{Function: "pause_turn"},
+			},
+		})
+	}
+	stopLabel := "Stop"
+	if teamLead && strings.HasPrefix(strings.ToLower(strings.TrimSpace(text)), "pausing") {
+		stopLabel = "Stop Now"
+	}
+	buttons = append(buttons, gcapi.Button{
+		Text: stopLabel,
+		OnClick: &gcapi.OnClick{
+			Action: &gcapi.Action{Function: "stop_turn"},
+		},
+	})
 	return gcapi.CardV2{
 		CardID: "status-card",
 		Card: &gcapi.Card{
@@ -2324,14 +2495,7 @@ func buildWorkingStatusCard(text string) gcapi.CardV2 {
 						{TextParagraph: &gcapi.TextParagraph{Text: text}},
 						{
 							ButtonList: &gcapi.ButtonList{
-								Buttons: []gcapi.Button{
-									{
-										Text: "Stop",
-										OnClick: &gcapi.OnClick{
-											Action: &gcapi.Action{Function: "stop_turn"},
-										},
-									},
-								},
+								Buttons: buttons,
 							},
 						},
 					},

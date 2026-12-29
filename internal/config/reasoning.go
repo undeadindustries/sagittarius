@@ -161,11 +161,10 @@ func anthropicStaticReasoningProfile(m string) ReasoningProfile {
 			ValidEfforts:    []string{"none", "low", "medium", "high"},
 			SupportsDynamic: true,
 		}
-	case strings.Contains(m, "opus-5-5"), strings.Contains(m, "opus-5.5"),
-		strings.Contains(m, "sonnet-5-5"), strings.Contains(m, "sonnet-5.5"),
+	case strings.Contains(m, "opus-5"), strings.Contains(m, "sonnet-5"),
 		strings.Contains(m, "fable-5"), strings.Contains(m, "mythos"):
 		def := "high"
-		if strings.Contains(m, "opus-5-5") || strings.Contains(m, "opus-5.5") {
+		if strings.Contains(m, "opus-5") {
 			def = "medium"
 		}
 		return ReasoningProfile{
@@ -235,6 +234,23 @@ func ResolveProviderWireFormat(settings *Settings, providerID string) WireFormat
 	return ProviderWireFormat(norm, custom)
 }
 
+// ResolveModelWireFormat returns the effective WireFormat for (providerID, model).
+// For multi-publisher providers such as BuiltInGeminiVertex, partner models
+// (Anthropic Claude, Mistral, OpenMaaS, custom endpoints) resolve to their
+// actual wire protocol instead of the provider's Gemini default.
+func ResolveModelWireFormat(settings *Settings, providerID, model string) WireFormat {
+	norm := NormalizeProviderID(providerID)
+	if settings != nil {
+		if inst := settings.ProviderInstance(norm); inst != nil && inst.WireFormat != "" {
+			return inst.WireFormat
+		}
+	}
+	if norm == string(BuiltInGeminiVertex) && strings.TrimSpace(model) != "" {
+		return ParseVertexModelSpec(model).WireFormat
+	}
+	return ResolveProviderWireFormat(settings, providerID)
+}
+
 func resolveWireFormat(settings *Settings, providerID string) WireFormat {
 	return ResolveProviderWireFormat(settings, providerID)
 }
@@ -282,7 +298,7 @@ func ResolveReasoningRequest(settings *Settings, providerID, model, sessionOverr
 		return &ReasoningResolution{Effort: pinned, Enabled: true}
 	}
 
-	wireFormat := resolveWireFormat(settings, providerID)
+	wireFormat := ResolveModelWireFormat(settings, providerID, model)
 	if profile, matched := ModelReasoningRule(wireFormat, model); matched {
 		switch profile.Mechanism {
 		case ReasoningMechanismGeminiDynamic, ReasoningMechanismAnthropic:
@@ -308,7 +324,7 @@ func ResolveReasoningRequest(settings *Settings, providerID, model, sessionOverr
 // cross-model/cross-provider routing never emits an unsupported effort value.
 func clampReasoningOverride(settings *Settings, providerID, model, override string) *ReasoningResolution {
 	efforts, _, mandatory, known := ModelReasoningOptions(settings, providerID, model)
-	wireFormat := resolveWireFormat(settings, providerID)
+	wireFormat := ResolveModelWireFormat(settings, providerID, model)
 
 	if !known {
 		if wireFormat == WireFormatGemini || wireFormat == WireFormatOpenAIResponses {
@@ -419,7 +435,7 @@ func nearestPositiveEffort(efforts []string, target string) string {
 // When discovery ran and reported the model as not reasoning-capable,
 // known=true with an empty efforts slice (callers should not offer levels).
 func ModelReasoningOptions(settings *Settings, providerID, model string) (efforts []string, defaultEffort string, mandatory, known bool) {
-	wireFormat := resolveWireFormat(settings, providerID)
+	wireFormat := ResolveModelWireFormat(settings, providerID, model)
 	if wireFormat == WireFormatAnthropic && settings != nil {
 		if inst := settings.ProviderInstance(providerID); inst != nil {
 			if mc, ok := lookupModelConfig(inst, model); ok && (len(mc.ThinkingTypes) > 0 || len(mc.ReasoningEfforts) > 0) {
@@ -484,7 +500,7 @@ func DescribeReasoningCapability(settings *Settings, providerID, model string) s
 		return "not supported / unknown for this model"
 	}
 
-	wireFormat := resolveWireFormat(settings, providerID)
+	wireFormat := ResolveModelWireFormat(settings, providerID, model)
 	if profile, matched := ModelReasoningRule(wireFormat, model); matched {
 		switch profile.Mechanism {
 		case ReasoningMechanismGeminiDynamic:

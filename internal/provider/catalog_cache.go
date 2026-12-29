@@ -92,7 +92,12 @@ func isReservedTestHost(rawURL string) bool {
 
 func catalogCacheKey(ep EndpointConfig) string {
 	var b strings.Builder
-	b.WriteString(string(ep.WireFormat))
+	cacheWire := ep.WireFormat
+	if ep.Vertex != nil {
+		// One unified Vertex AI catalog covers Gemini, Anthropic, Mistral, and OpenMaaS.
+		cacheWire = config.WireFormatGemini
+	}
+	b.WriteString(string(cacheWire))
 	b.WriteByte(0)
 	b.WriteString(config.NormalizeProviderID(ep.ProviderID))
 	b.WriteByte(0)
@@ -104,6 +109,8 @@ func catalogCacheKey(ep EndpointConfig) string {
 		b.WriteString(strings.TrimSpace(ep.Vertex.Project))
 		b.WriteByte(0)
 		b.WriteString(strings.TrimSpace(ep.Vertex.Location))
+		b.WriteByte(0)
+		b.WriteString(strings.TrimSpace(ep.Vertex.CredentialsFile))
 	}
 	if ep.Enterprise != nil {
 		b.WriteString("\x00e\x00")
@@ -154,17 +161,19 @@ func LookupDiscoveredModel(ctx context.Context, endpoint EndpointConfig, bearer,
 	if modelID == "" {
 		return ModelInfo{}, false
 	}
-	switch endpoint.WireFormat {
-	case config.WireFormatOpenAIChat, config.WireFormatOpenAIResponses, config.WireFormatAnthropic:
+	switch {
+	case endpoint.Enterprise != nil:
+		// Always valid when Enterprise is configured.
+	case endpoint.Vertex != nil:
+		// Always valid when Vertex AI is configured (multi-publisher catalog).
+	case endpoint.WireFormat == config.WireFormatOpenAIChat ||
+		endpoint.WireFormat == config.WireFormatOpenAIResponses ||
+		endpoint.WireFormat == config.WireFormatAnthropic:
 		if strings.TrimSpace(endpoint.BaseURL) == "" || isReservedTestHost(endpoint.BaseURL) {
 			return ModelInfo{}, false
 		}
-	case config.WireFormatGemini:
-		if strings.TrimSpace(bearer) == "" && endpoint.Vertex == nil {
-			return ModelInfo{}, false
-		}
-	case config.WireFormatGeminiEnterprise:
-		if endpoint.Enterprise == nil {
+	case endpoint.WireFormat == config.WireFormatGemini:
+		if strings.TrimSpace(bearer) == "" {
 			return ModelInfo{}, false
 		}
 	default:
@@ -227,6 +236,14 @@ func findModelInfo(models []ModelInfo, modelID string) (ModelInfo, bool) {
 	for _, m := range models {
 		if m.ID == modelID {
 			return m, true
+		}
+	}
+	canonical := config.ParseVertexModelSpec(modelID).CanonicalID
+	if canonical != "" && canonical != modelID {
+		for _, m := range models {
+			if m.ID == canonical {
+				return m, true
+			}
 		}
 	}
 	return ModelInfo{}, false

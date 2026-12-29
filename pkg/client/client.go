@@ -754,6 +754,28 @@ func (c *Client) Cancel(ctx context.Context, sessionID, turnID string) error {
 	}, nil)
 }
 
+// Pause requests a graceful drain-and-park on a Team Lead session.
+func (c *Client) Pause(ctx context.Context, sessionID, turnID, note string) (string, error) {
+	var out protocol.PauseResult
+	if err := c.conn.Call(ctx, protocol.MethodSessionPause, protocol.PauseParams{
+		SessionID: sessionID,
+		TurnID:    turnID,
+		Note:      note,
+	}, &out); err != nil {
+		return "", err
+	}
+	return out.State, nil
+}
+
+// ResumePaused resumes a parked Team Lead session with an optional steering note.
+func (c *Client) ResumePaused(ctx context.Context, p protocol.ResumePausedParams) (string, error) {
+	var out protocol.PromptResult
+	if err := c.conn.Call(ctx, protocol.MethodSessionResumePaused, p, &out); err != nil {
+		return "", err
+	}
+	return out.TurnID, nil
+}
+
 // RespondInteraction submits an approval decision or ask_user answer.
 func (c *Client) RespondInteraction(ctx context.Context, p protocol.InteractionRespondParams) error {
 	return c.conn.Call(ctx, protocol.MethodInteractionRespond, p, nil)

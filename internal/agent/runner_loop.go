@@ -96,6 +96,7 @@ func (r *Runner) RunTurnParts(ctx context.Context, promptIn ui.Prompt) (<-chan u
 		close(ch)
 		return ch, nil
 	}
+	r.ClearPauseRequest()
 
 	var parts []provider.Part
 	images := append([]ui.Image(nil), promptIn.Images...)
@@ -274,12 +275,14 @@ func (r *Runner) runAgentLoop(ctx context.Context, userInput string, out chan<- 
 	// Writing it here, and only here, keeps that replacement from being
 	// overwritten: a second SetOutcome("done") used to land after
 	// SetOutcome("max_rounds") and the $set merge kept the later value.
+	r.clearLastPauseOutcome()
 	turnOutcome := session.OutcomeDone
 	defer func() {
 		r.cancelSidebar(sidebarCancelWait)
 		r.flushPendingSidebar()
 		normalDone := r.State() == StateDone && turnOutcome == session.OutcomeDone
 		r.suspendGoalIfInterrupted(ctx.Err(), normalDone, turnOutcome, out)
+		r.ClearPauseRequest()
 		r.turnActive.Store(false)
 		if r.sessionRecorder != nil && r.State() == StateDone {
 			_ = r.sessionRecorder.SetOutcome(turnOutcome)
@@ -323,9 +326,10 @@ func (r *Runner) runAgentLoop(ctx context.Context, userInput string, out chan<- 
 	overflowRetried := false
 	// toolsRan marks that this turn already did tool work, so an empty reply
 	// afterwards is a model with nothing left to say, not an overflowed
-	// request. wroteInTurn tracks per-turn workspace mutations for solo parents.
+	// request. wroteInTurn tracks per-turn workspace mutations for solo parents
+	// (seeded from pre-pause state when resuming a mid-turn Pause).
 	// emptyNudged limits the follow-up empty-reply nudge to one.
-	toolsRan, wroteInTurn := false, false
+	toolsRan, wroteInTurn := false, r.takeSeededWroteInTurn()
 	emptyNudged, emptyNudgedFromReasoning := false, false
 	// True while the next round is the suppressed retry after a budget cut. It
 	// disables the budget for exactly that round, so a cut can never be
@@ -360,6 +364,17 @@ outerLoop:
 			if err := ctx.Err(); err != nil {
 				r.verboseLog.LogError(err)
 				out <- ui.StreamEvent{Type: ui.StreamError, Err: err}
+				return
+			}
+			if parked, drainErr := r.maybeDrainAndPark(ctx, emit, userInput, wroteInTurn, round > 0 || toolsRan); drainErr != nil {
+				r.verboseLog.LogError(drainErr)
+				out <- ui.StreamEvent{Type: ui.StreamError, Err: drainErr}
+				return
+			} else if parked {
+				turnOutcome = session.OutcomePaused
+				r.setState(StateDone)
+				emit(ui.StreamEvent{Type: ui.StreamInfo, Text: "Paused safely after completing current step."})
+				out <- ui.StreamEvent{Type: ui.StreamDone}
 				return
 			}
 			if !r.pinned() {
@@ -492,13 +507,24 @@ outerLoop:
 					SystemPromptHash: prefixObs.SystemHash,
 					ToolsHash:        prefixObs.ToolsHash,
 				}
-				currentWire := config.ResolveProviderWireFormat(r.settingsSnapshot(), currentProvider)
+				currentWire := config.ResolveModelWireFormat(r.settingsSnapshot(), currentProvider, currentModel)
 				r.appendModelMessageWithReasoning(runawayRepetitionPlaceholder, "", nil, currentProvider, currentModel, currentWire, abortTelem)
 				emit(ui.StreamEvent{Type: ui.StreamInfo, Text: runawayRepetitionPlaceholder})
 				if !toolsRan {
 					turnOutcome = session.OutcomeError
 					emit(ui.StreamEvent{Type: ui.StreamError, Err: streamErr})
 					r.setState(StateDone)
+					out <- ui.StreamEvent{Type: ui.StreamDone}
+					return
+				}
+				if parked, drainErr := r.maybeDrainAndPark(ctx, emit, userInput, wroteInTurn, false); drainErr != nil {
+					r.verboseLog.LogError(drainErr)
+					out <- ui.StreamEvent{Type: ui.StreamError, Err: drainErr}
+					return
+				} else if parked {
+					turnOutcome = session.OutcomePaused
+					r.setState(StateDone)
+					emit(ui.StreamEvent{Type: ui.StreamInfo, Text: "Paused safely."})
 					out <- ui.StreamEvent{Type: ui.StreamDone}
 					return
 				}
@@ -641,7 +667,7 @@ outerLoop:
 			// Prefer the provider's verbatim model parts (carries Gemini/Anthropic
 			// signatures) when supplied; otherwise reconstruct from text +
 			// reasoning + tool calls (OpenAI-family path).
-			currentWire := config.ResolveProviderWireFormat(r.settingsSnapshot(), currentProvider)
+			currentWire := config.ResolveModelWireFormat(r.settingsSnapshot(), currentProvider, currentModel)
 			if len(modelParts) > 0 {
 				r.appendModelParts(modelParts, modelText, toolCalls, currentProvider, currentModel, currentWire, roundTelem)
 			} else {
@@ -653,6 +679,17 @@ outerLoop:
 			}
 
 			if len(toolCalls) == 0 {
+				if parked, drainErr := r.maybeDrainAndPark(ctx, emit, userInput, wroteInTurn, false); drainErr != nil {
+					r.verboseLog.LogError(drainErr)
+					out <- ui.StreamEvent{Type: ui.StreamError, Err: drainErr}
+					return
+				} else if parked {
+					turnOutcome = session.OutcomePaused
+					r.setState(StateDone)
+					emit(ui.StreamEvent{Type: ui.StreamInfo, Text: "Paused safely."})
+					out <- ui.StreamEvent{Type: ui.StreamDone}
+					return
+				}
 				if strings.TrimSpace(modelText) == "" {
 					if r.writeLease != nil && len(r.writtenPaths()) == 0 && (toolsRan || hadReasoning) && res.FinishReason == "" && !emptyNudged && ctx.Err() == nil {
 						emptyNudged = true
@@ -786,6 +823,17 @@ outerLoop:
 					out <- ui.StreamEvent{Type: ui.StreamInfo, Text: "Batch review findings are still open; the model must fix them itself."}
 					continue
 				}
+				if parked, drainErr := r.maybeDrainAndPark(ctx, emit, userInput, wroteInTurn, false); drainErr != nil {
+					r.verboseLog.LogError(drainErr)
+					out <- ui.StreamEvent{Type: ui.StreamError, Err: drainErr}
+					return
+				} else if parked {
+					turnOutcome = session.OutcomePaused
+					r.setState(StateDone)
+					emit(ui.StreamEvent{Type: ui.StreamInfo, Text: "Paused safely."})
+					out <- ui.StreamEvent{Type: ui.StreamDone}
+					return
+				}
 				if r.evaluateGoalTurn(ctx, out, modelText, wroteInTurn) {
 					toolsRan, wroteInTurn = false, false
 					emptyNudged, emptyNudgedFromReasoning = false, false
@@ -872,6 +920,17 @@ outerLoop:
 			if containsSuccessfulWrite(responses) || containsSuccessfulCodeTaskWrite(responses) || containsVerifiedTeamMemberWrite(responses) {
 				wroteInTurn = true
 			}
+			if parked, drainErr := r.maybeDrainAndPark(ctx, emit, userInput, wroteInTurn, true); drainErr != nil {
+				r.verboseLog.LogError(drainErr)
+				out <- ui.StreamEvent{Type: ui.StreamError, Err: drainErr}
+				return
+			} else if parked {
+				turnOutcome = session.OutcomePaused
+				r.setState(StateDone)
+				emit(ui.StreamEvent{Type: ui.StreamInfo, Text: "Paused safely after completing current step."})
+				out <- ui.StreamEvent{Type: ui.StreamDone}
+				return
+			}
 			if id, findings := needsChangesBatch(responses); id != "" {
 				pendingBatchID, pendingBatchFindings = id, findings
 				batchReminded = false
@@ -900,13 +959,37 @@ outerLoop:
 			r.setState(StateStreaming)
 		}
 
+		if parked, drainErr := r.maybeDrainAndPark(ctx, emit, userInput, wroteInTurn, true); drainErr != nil {
+			r.verboseLog.LogError(drainErr)
+			out <- ui.StreamEvent{Type: ui.StreamError, Err: drainErr}
+			return
+		} else if parked {
+			turnOutcome = session.OutcomePaused
+			r.setState(StateDone)
+			emit(ui.StreamEvent{Type: ui.StreamInfo, Text: "Paused safely after completing current step."})
+			out <- ui.StreamEvent{Type: ui.StreamDone}
+			return
+		}
+
 		// Rounds exhausted. Interactive sessions ask whether to continue;
 		// headless always stops. An already-uncapped turn never reaches here
 		// (the inner loop only ends via return).
 		if !r.interactive {
 			break
 		}
-		switch r.askContinueRounds(ctx, emit, maxRounds) {
+		decision := r.askContinueRounds(ctx, emit, maxRounds)
+		if parked, drainErr := r.maybeDrainAndPark(ctx, emit, userInput, wroteInTurn, true); drainErr != nil {
+			r.verboseLog.LogError(drainErr)
+			out <- ui.StreamEvent{Type: ui.StreamError, Err: drainErr}
+			return
+		} else if parked {
+			turnOutcome = session.OutcomePaused
+			r.setState(StateDone)
+			emit(ui.StreamEvent{Type: ui.StreamInfo, Text: "Paused safely."})
+			out <- ui.StreamEvent{Type: ui.StreamDone}
+			return
+		}
+		switch decision {
 		case continueRoundsSession:
 			uncapped = true
 		case continueRoundsOnce:
@@ -1089,7 +1172,7 @@ func (r *Runner) runRoundCapWrapUp(
 		if req.KeepReasoningHistory {
 			replayReasoning = res.Reasoning
 		}
-		currentWire := config.ResolveProviderWireFormat(r.settingsSnapshot(), currentProvider)
+		currentWire := config.ResolveModelWireFormat(r.settingsSnapshot(), currentProvider, currentModel)
 		r.appendModelMessageWithReasoning(modelText, replayReasoning, nil, currentProvider, currentModel, currentWire, roundTelem)
 	} else if r.sessionRecorder != nil {
 		r.sessionRecorder.RecordModelMessage("", nil, roundTelem)

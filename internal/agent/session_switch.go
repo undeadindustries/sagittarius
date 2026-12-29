@@ -188,7 +188,18 @@ func (r *Runner) restoreSwitchedState(rec *session.ConversationRecord) {
 func (r *Runner) restoreStandingState(rec *session.ConversationRecord) {
 	activeGoal := goal.FromSnapshot(rec.Goal)
 	if activeGoal != nil {
-		activeGoal.TurnCount = 0
+		if activeGoal.Status == goal.StatusActive {
+			activeGoal.Status = goal.StatusPaused
+			if strings.TrimSpace(activeGoal.Note) == "" {
+				activeGoal.Note = "Interrupted by restart — resume to continue"
+			}
+		} else if activeGoal.Status == goal.StatusInterviewing && !rec.CleanExit && rec.Outcome != session.OutcomeDone && rec.Outcome != session.OutcomePaused {
+			activeGoal.Status = goal.StatusPaused
+			activeGoal.InterviewPending = true
+			if strings.TrimSpace(activeGoal.Note) == "" {
+				activeGoal.Note = "Interview interrupted — resume to continue"
+			}
+		}
 		activeGoal.TokensBaseline = r.TotalSessionTokens()
 	}
 	r.goalMu.Lock()
@@ -245,6 +256,8 @@ func (r *Runner) readOnlyForRecord(rec *session.ConversationRecord) bool {
 // need it, so both call this rather than repeating the list.
 func (r *Runner) resetSessionScopedRuntime() {
 	r.firstTurnOnce = sync.Once{}
+	r.ClearPauseRequest()
+	r.clearLastPauseOutcome()
 	r.resetSubagentAttempts()
 	r.contextManager().ResetCompressionFailure()
 	r.resetResponseChain()

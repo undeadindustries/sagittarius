@@ -374,6 +374,12 @@ export const rpc = {
   cancel(sessionId: string, turnId = ""): Promise<void> {
     return invoke<void>("Cancel", sessionId, turnId);
   },
+  pauseSession(sessionId: string, turnId = "", note = ""): Promise<string> {
+    return invoke<string>("Pause", sessionId, turnId, note);
+  },
+  resumePausedSession(sessionId: string, note = ""): Promise<string> {
+    return invoke<string>("ResumePaused", sessionId, note);
+  },
   respondInteraction(params: {
     sessionId: string;
     interactionId: string;

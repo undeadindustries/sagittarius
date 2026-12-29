@@ -104,7 +104,9 @@ func ExtractServerRoot(rawURL string) string {
 // is appended to the server root.
 func ChatCompletionsURL(baseURL string) string {
 	s := strings.TrimRight(strings.TrimSpace(baseURL), "/")
-	if strings.HasSuffix(s, "/chat/completions") {
+	if strings.HasSuffix(s, "/chat/completions") ||
+		strings.HasSuffix(s, ":streamRawPredict") ||
+		strings.HasSuffix(s, ":rawPredict") {
 		return s
 	}
 	return ExtractServerRoot(s) + "/v1/chat/completions"
@@ -126,7 +128,9 @@ func ResponsesURL(baseURL string) string {
 // appended to the server root.
 func MessagesURL(baseURL string) string {
 	s := strings.TrimRight(strings.TrimSpace(baseURL), "/")
-	if strings.HasSuffix(s, "/messages") {
+	if strings.HasSuffix(s, "/messages") ||
+		strings.HasSuffix(s, ":streamRawPredict") ||
+		strings.HasSuffix(s, ":rawPredict") {
 		return s
 	}
 	return ExtractServerRoot(s) + "/v1/messages"
@@ -264,16 +268,22 @@ func geminiEndpointConfig(
 			vertex.Location = strings.TrimSpace(inst.Location)
 			vertex.CredentialsFile = strings.TrimSpace(inst.CredentialsFile)
 		}
+		if inst == nil || inst.WireFormat == "" {
+			wireFormat = config.ResolveModelWireFormat(settings, providerID, model)
+		}
 	}
 	return withStallTimeouts(EndpointConfig{
-		ProviderID:      providerID,
-		Model:           model,
-		WireFormat:      wireFormat,
-		Timeout:         resolveTimeout(inst, 0),
-		RequiresAPIKey:  def.RequiresAPIKey,
-		ToolCallParsing: resolveToolCallParsing(inst),
-		ToolsEnabled:    resolveToolsEnabled(inst),
-		Vertex:          vertex,
+		ProviderID:           providerID,
+		Model:                model,
+		WireFormat:           wireFormat,
+		Timeout:              resolveTimeout(inst, 0),
+		RequiresAPIKey:       def.RequiresAPIKey,
+		ToolCallParsing:      resolveToolCallParsing(inst),
+		ReasoningEffort:      resolveReasoningEffort(inst, model),
+		Temperature:          config.ResolveEffectiveTemperature(settings, providerID, model),
+		SystemPromptOverride: resolveSystemPromptOverride(inst),
+		ToolsEnabled:         resolveToolsEnabled(inst),
+		Vertex:               vertex,
 	}, inst), nil
 }
 

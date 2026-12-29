@@ -9,7 +9,9 @@ import (
 
 func TestLauncherCLIFlagsAndSSHOrHeadlessIsolation(t *testing.T) {
 	t.Setenv("SAGITTARIUS_HOME", t.TempDir())
-	t.Setenv("SAGITTARIUS_DESKTOP_BIN", "")
+	// An empty value would fall through to /Applications discovery and launch
+	// a real installed app; the sentinel means "not installed".
+	t.Setenv("SAGITTARIUS_DESKTOP_BIN", noDesktopSentinel)
 
 	// 1. --tui + --gui conflict exits 2.
 	stderr := captureStderr(t, func() {

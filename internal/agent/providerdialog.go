@@ -654,16 +654,20 @@ func discoverModelInfos(ctx context.Context, settings *config.Settings, id strin
 	return provider.DiscoverModelsWithError(ctx, endpoint.BaseURL, resolveBearer(), nil)
 }
 
-// reasoningDiscoveryApplies reports whether activation-time catalog discovery
-// is used to learn reasoning capability for this provider. Gemini and
-// openai-responses use static tables only; openai-chat and anthropic cache
-// model capabilities from /v1/models.
-func reasoningDiscoveryApplies(settings *config.Settings, providerID string) bool {
-	endpoint, err := provider.ResolveEndpointForProvider(settings, providerID)
-	if err != nil {
-		return false
+// reasoningDiscoveryAppliesForModel reports whether activation-time catalog
+// discovery is used to learn reasoning capability for (providerID, model).
+// Gemini and openai-responses use static tables only; openai-chat and anthropic
+// (including Vertex AI Model Garden partner models) cache capabilities from discovery.
+func reasoningDiscoveryAppliesForModel(settings *config.Settings, providerID, model string) bool {
+	wf := config.ResolveModelWireFormat(settings, providerID, model)
+	if wf == "" {
+		endpoint, err := provider.ResolveEndpointForProvider(settings, providerID)
+		if err != nil {
+			return false
+		}
+		wf = endpoint.WireFormat
 	}
-	switch endpoint.WireFormat {
+	switch wf {
 	case config.WireFormatGemini, config.WireFormatGeminiEnterprise, config.WireFormatOpenAIResponses:
 		return false
 	}
@@ -679,14 +683,13 @@ func discoverReasoningInfosIfNeeded(ctx context.Context, settings *config.Settin
 	if settings == nil || len(models) == 0 {
 		return nil, false
 	}
-	checkReasoning := reasoningDiscoveryApplies(settings, providerID)
 	needFetch := false
 	for _, m := range models {
 		if !provider.HasCachedModelContextLimit(settings, providerID, m) {
 			needFetch = true
 			break
 		}
-		if checkReasoning && !provider.ReasoningCapabilityKnown(settings, providerID, m) {
+		if reasoningDiscoveryAppliesForModel(settings, providerID, m) && !provider.ReasoningCapabilityKnown(settings, providerID, m) {
 			needFetch = true
 			break
 		}
@@ -734,7 +737,6 @@ func applyReasoningInfos(settings *config.Settings, providerID string, models []
 	if settings == nil || len(models) == 0 {
 		return
 	}
-	checkReasoning := reasoningDiscoveryApplies(settings, providerID)
 	for _, m := range models {
 		limit := provider.DiscoveredContextLimit(infos, m)
 		if limit == 0 {
@@ -749,7 +751,7 @@ func applyReasoningInfos(settings *config.Settings, providerID string, models []
 				break
 			}
 		}
-		if !checkReasoning {
+		if !reasoningDiscoveryAppliesForModel(settings, providerID, m) {
 			continue
 		}
 		if reasoning := provider.ReasoningInfoForModel(infos, m); reasoning != nil {
@@ -785,7 +787,7 @@ func (d *providerDialogDeps) SetModel(ctx context.Context, id, model string, sco
 		limit = provider.CloudStaticContextLimit(d.settings(), id, model)
 	}
 	needReasoning := !provider.ReasoningCapabilityKnown(d.settings(), id, model)
-	discovered := needReasoning && reasoningDiscoveryApplies(d.settings(), id) && len(infos) > 0
+	discovered := needReasoning && reasoningDiscoveryAppliesForModel(d.settings(), id, model) && len(infos) > 0
 	if err := d.app.persistScope(scope, func(s *config.Settings) error {
 		return provider.SetProviderModel(s, config.NormalizeProviderID(id), model)
 	}); err != nil {

@@ -138,8 +138,13 @@ func (m Model) activationHeader() string {
 		wire = " (Anthropic Messages API)"
 	}
 	header := "Activate models on " + displayID + wire
-	if m.targetID == "openrouter" {
+	switch m.targetID {
+	case "openrouter":
 		header += "\nNote: google/* routes here are OpenRouter endpoints, not native Gemini."
+	case "gemini-apikey":
+		header += "\nNote: Google AI Studio serves Gemini/Gemma only. For Model Garden (Claude, OpenAI, DeepSeek, Grok), use Vertex AI."
+	case vertexProviderID:
+		header += "\nNote: Supports Gemini + Model Garden partner models (anthropic/*, openai/*, deepseek-ai/*, mistralai/*, xai/*, endpoints/<id>)."
 	}
 	return header
 }

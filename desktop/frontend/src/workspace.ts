@@ -60,7 +60,6 @@ import {
   combineQueued,
   composerHeightPx,
   escapeAtSymbols,
-  forceStopAvailable,
   formatDeadline,
   FORCE_STOP_DELAY_MS,
   hasFileEdits,
@@ -153,6 +152,12 @@ import {
   goalBadgeModalBody,
   goalBadgeTooltip,
   grillBadgeChoices,
+  parseLeavingTeamLeadModeOp,
+  resolveCancelButtonDisplay,
+  resolveLeasedComposerState,
+  resolveQueueDrain,
+  shouldRestoreQueueOnTurnDone,
+  teamPauseModalChoices,
   hostCollapseKey,
   isCanonicalMode,
   createGearIconSvg,
@@ -196,6 +201,10 @@ export {
   goalBadgeModalBody,
   goalBadgeTooltip,
   grillBadgeChoices,
+  parseLeavingTeamLeadModeOp,
+  resolveCancelButtonDisplay,
+  shouldRestoreQueueOnTurnDone,
+  teamPauseModalChoices,
   isCanonicalMode,
   isEffectivePopoverModel,
   isMidTurnModeInvoke,
@@ -374,10 +383,8 @@ const EDITOR_MINIMAP_KEY = "editor.minimap";
 const DEFAULT_GLOBAL_DIR_DISPLAY = "~/.sagittarius";
 const DEFAULT_PROJECT_DIR_NAME = ".sagittarius";
 
-/** Stop button labels across the cancel → force-stop progression. */
+/** Initial Stop button label before renderCancelButton updates it. */
 const CANCEL_LABEL_STOP = "Stop";
-const CANCEL_LABEL_STOPPING = "Stopping…";
-const CANCEL_LABEL_FORCE = "Force Stop";
 /** Mirrors sessionTitleMaxRunes in internal/slash/chat.go (the daemon truncates too). */
 const SESSION_TITLE_MAX_CHARS = 80;
 /** How often the BG pill re-checks running background processes. */
@@ -1871,7 +1878,8 @@ export class WorkspaceController {
       return false;
     }
     if (runKind === "bang") {
-      if (cur.activeTurnId || cur.pendingOpLabel) {
+      const isPausing = cur.handle.status.team?.pauseState === "pausing";
+      if (cur.activeTurnId || cur.pendingOpLabel || isPausing) {
         cur.queued.push({ text: rawSlashLine, images: [] });
         this.scheduleComposerDraftSync(cur.handle.sessionId);
         this.renderComposerControls();
@@ -1882,6 +1890,25 @@ export class WorkspaceController {
     }
 
     const cleanOp = normalizeOpPath(op);
+    if (
+      cur.handle.status.mode === "team-lead" &&
+      cur.handle.status.team?.pauseState === "paused"
+    ) {
+      const leavingTarget = parseLeavingTeamLeadModeOp(cleanOp, trimmedArgs);
+      if (leavingTarget !== null) {
+        const memberCount = cur.handle.status.team?.members?.length ?? 0;
+        const ok = await confirmAction({
+          title: "Leave Team Lead mode while paused?",
+          body:
+            memberCount > 0
+              ? `Switching to ${leavingTarget} mode clears the paused state and releases ${memberCount} attached team member${memberCount === 1 ? "" : "s"}.`
+              : `Switching to ${leavingTarget} mode clears the paused Team Lead state.`,
+          confirmLabel: `Switch to ${leavingTarget}`,
+          danger: true,
+        });
+        if (!ok) return false;
+      }
+    }
     const sudoAction = parseSudoSlashOp(cleanOp, trimmedArgs);
     if (sudoAction !== null) {
       return await this.handleSudoSlashOp(cur, sudoAction, opts);
@@ -2235,10 +2262,6 @@ export class WorkspaceController {
   public async toggleYolo(): Promise<void> {
     const cur = this.getActiveSession();
     if (!cur) return;
-    if (cur.handle.status.leasedBy) {
-      this.showToast("Controlled by Team Lead. Click Take Over to change Yolo.");
-      return;
-    }
     try {
       const res = await rpc.sessionYolo(cur.handle.sessionId);
       cur.handle.yolo = res.yolo;
@@ -2277,10 +2300,6 @@ export class WorkspaceController {
   public async cycleReasoning(): Promise<void> {
     const cur = this.getActiveSession();
     if (!cur) return;
-    if (cur.handle.status.leasedBy) {
-      this.showToast("Controlled by Team Lead. Click Take Over to change reasoning.");
-      return;
-    }
     try {
       const res = await rpc.reasoningCycle(cur.handle.sessionId);
       cur.handle.status = res.status;
@@ -2371,11 +2390,14 @@ export class WorkspaceController {
     this.scheduleComposerDraftSync(sid);
   }
 
-  public async cancelActiveTurn(): Promise<void> {
+  private pauseModalOpen = false;
+
+  public async cancelActiveTurn(source: "button" | "escape" | "menu" = "button"): Promise<void> {
     const cur = this.getActiveSession();
     if (!cur) return;
     const sid = cur.handle.sessionId;
-    if (!cur.activeTurnId) {
+    const isPausing = cur.handle.status.team?.pauseState === "pausing";
+    if (!cur.activeTurnId && !isPausing) {
       if (cur.pendingOpLabel) {
         this.bumpPendingSendAbort(sid);
         this.pendingOpSeq.set(sid, (this.pendingOpSeq.get(sid) ?? 0) + 1);
@@ -2400,23 +2422,104 @@ export class WorkspaceController {
         }
         this.renderComposerControls();
         this.scheduleRender();
-        // Also cancel any in-flight daemon StartPrompt / InvokeOperation.
         void rpc.cancel(sid).catch(() => undefined);
       }
       return;
     }
     if (cur.cancelRequestedAtMs > 0) {
-      // Second Stop/Esc while the cancel drains: stop waiting (TUI double Esc).
       this.forceStopTurn(cur);
       return;
     }
-    cur.cancelRequestedAtMs = Date.now();
-    this.renderCancelButton(cur);
-    this.scheduleRender();
-    // Re-render once the Force Stop threshold passes so the button relabels.
-    window.setTimeout(() => this.scheduleRender(), FORCE_STOP_DELAY_MS + 50);
+    const isTeamLead = cur.handle.status.mode === "team-lead";
+    if (isTeamLead && !isPausing) {
+      await this.openTeamPauseOrStopModal(cur);
+      return;
+    }
+    if (isPausing && source !== "button") {
+      const ok = await confirmAction({
+        title: "Stop immediately instead of pausing?",
+        body: "Team Lead is finishing the current step to pause safely. Stop Now will immediately abort active team members.",
+        confirmLabel: "Stop Now",
+        danger: true,
+      });
+      if (!ok) return;
+    }
+    await this.executeImmediateCancelTurn(cur, cur.activeTurnId);
+  }
+
+  private async openTeamPauseOrStopModal(cur: SessionViewState): Promise<void> {
+    if (this.pauseModalOpen) return;
+    this.pauseModalOpen = true;
+    const sid = cur.handle.sessionId;
+    const turnId = cur.activeTurnId;
+    const isTemp = Boolean(cur.handle.status.temporary);
+    const bodyParts = [
+      "Pause lets active team members finish their current step, saves team & /goal state to disk, and parks cleanly so you can quit or reboot and resume later.",
+      "Stop immediately cancels the Team Lead and aborts all running team member turns right now.",
+    ];
+    if (isTemp) {
+      bodyParts.push(
+        "Warning: this is a Temporary chat and will be deleted if you quit the app. Click Keep first if you plan to resume after restarting.",
+      );
+    }
+    let chosen: string | null = null;
     try {
-      await rpc.cancel(sid, cur.activeTurnId);
+      chosen = await chooseAction({
+        title: "Pause or Stop Team Lead?",
+        body: bodyParts.join("\n\n"),
+        choices: teamPauseModalChoices(),
+      });
+    } finally {
+      this.pauseModalOpen = false;
+    }
+    if (!chosen || chosen === "continue") {
+      return;
+    }
+    const live = this.sessions.get(sid);
+    if (!live) {
+      return;
+    }
+    if (chosen === "stop") {
+      const livePausing = live.handle.status.team?.pauseState === "pausing";
+      if ((turnId && live.activeTurnId === turnId) || livePausing) {
+        await this.executeImmediateCancelTurn(live, turnId);
+      }
+      return;
+    }
+    if (chosen === "pause") {
+      try {
+        const state = await rpc.pauseSession(sid, "");
+        if (state === "pausing") {
+          this.showToast("Pausing Team Lead after the current step finishes…");
+        } else if (state === "paused") {
+          this.showToast("Team Lead paused safely.");
+        }
+        await this.refreshSessionStatusById(sid);
+        void this.refreshLists();
+      } catch (err) {
+        this.showToast(`Pause failed: ${formatError(err)}`, true);
+      }
+    }
+  }
+
+  private async executeImmediateCancelTurn(
+    cur: SessionViewState,
+    targetTurnId: string,
+  ): Promise<void> {
+    const sid = cur.handle.sessionId;
+    const isPausing = cur.handle.status.team?.pauseState === "pausing";
+    if (!cur.activeTurnId && !isPausing) return;
+    if (cur.activeTurnId) {
+      cur.cancelRequestedAtMs = Date.now();
+      this.renderCancelButton(cur);
+      this.scheduleRender();
+      window.setTimeout(() => this.scheduleRender(), FORCE_STOP_DELAY_MS + 50);
+    }
+    try {
+      await rpc.cancel(sid, targetTurnId);
+      if (!cur.activeTurnId) {
+        await this.refreshSessionStatusById(sid);
+      }
     } catch (err) {
       const msg = formatError(err);
       const isGone = !cur.activeTurnId || /unknown session|no active turn/i.test(msg);
@@ -2892,7 +2995,21 @@ export class WorkspaceController {
     const prevGChatBridged = Boolean(
       state.handle.status.googleChatBridged ?? state.handle.googleChatBridged,
     );
+    const prevIsPaused = Boolean(state.handle.isPaused);
     const effects = applyDaemonEvent(state, ev);
+    const nextIsPaused = Boolean(state.handle.isPaused);
+    if (nextIsPaused !== prevIsPaused) {
+      for (const summary of this.sessionSummaries) {
+        if (summary.sessionId === sid) {
+          if (nextIsPaused) {
+            summary.isPaused = true;
+          } else {
+            delete summary.isPaused;
+          }
+        }
+      }
+      this.renderSidebar();
+    }
     const nextGChatBridged = Boolean(
       state.handle.status.googleChatBridged ?? state.handle.googleChatBridged,
     );
@@ -2961,7 +3078,13 @@ export class WorkspaceController {
         void this.refreshSessionModelsList(sid);
       }
       void this.refreshLists();
-      if (wasCancelRequested) {
+      if (
+        shouldRestoreQueueOnTurnDone(
+          wasCancelRequested,
+          ev.paused,
+          state.handle.status.team?.pauseState,
+        )
+      ) {
         if (state.queued.length > 0) {
           this.restoreQueuedForSession(state);
         }
@@ -3307,7 +3430,7 @@ export class WorkspaceController {
         await this.toggleShowThinking();
         break;
       case "cancel-turn":
-        await this.cancelActiveTurn();
+        await this.cancelActiveTurn("menu");
         break;
       case "mode-agent":
       case "mode-plan":
@@ -3460,8 +3583,8 @@ export class WorkspaceController {
   private async switchModeShortcut(mode: string): Promise<void> {
     const cur = this.getActiveSession();
     if (!cur) return;
-    if (cur.handle.status.leasedBy) {
-      this.showToast("Controlled by Team Lead. Click Take Over to switch modes.");
+    if (cur.handle.status.leasedBy?.leadBusy) {
+      this.showToast("Team Lead is actively working. Wait for it to pause/finish or Detach from Team to switch modes.");
       return;
     }
     const effective = (cur.handle.status.pending?.mode || cur.handle.mode).toLowerCase();
@@ -3477,10 +3600,6 @@ export class WorkspaceController {
   private async cycleModel(step: 1 | -1): Promise<void> {
     const cur = this.getActiveSession();
     if (!cur) return;
-    if (cur.handle.status.leasedBy) {
-      this.showToast("Controlled by Team Lead. Click Take Over to switch models.");
-      return;
-    }
     const sid = cur.handle.sessionId;
     let data: ModelsListResult;
     try {
@@ -4534,7 +4653,7 @@ export class WorkspaceController {
         const pending = cur ? pendingPlanItem(cur.items) : null;
         if (
           cur &&
-          !cur.handle.status.leasedBy &&
+          !cur.handle.status.leasedBy?.leadBusy &&
           !cur.handle.status.projectLockedBy &&
           pending?.kind === "plan" &&
           this.composerChips.length === 0 &&
@@ -4584,9 +4703,14 @@ export class WorkspaceController {
           return;
         }
         const cur = this.getActiveSession();
-        if (cur && !cur.handle.status.leasedBy && (cur.activeTurnId || cur.pendingOpLabel)) {
+        const isPausing = cur?.handle.status.team?.pauseState === "pausing";
+        if (
+          cur &&
+          !cur.handle.status.leasedBy?.teamTurnActive &&
+          (cur.activeTurnId || cur.pendingOpLabel || isPausing)
+        ) {
           ev.preventDefault();
-          void this.cancelActiveTurn();
+          void this.cancelActiveTurn("escape");
         }
       }
     });
@@ -5214,19 +5338,23 @@ export class WorkspaceController {
             const dotClass =
               dotState === "working"
                 ? "sag-live-dot sag-dot-working"
-                : dotState === "waiting"
-                  ? "sag-live-dot sag-dot-waiting"
-                  : dotState === "error"
-                    ? "sag-live-dot sag-dot-error"
-                    : "sag-live-dot sag-dot-done";
+                : dotState === "paused"
+                  ? "sag-live-dot sag-dot-paused"
+                  : dotState === "waiting"
+                    ? "sag-live-dot sag-dot-waiting"
+                    : dotState === "error"
+                      ? "sag-live-dot sag-dot-error"
+                      : "sag-live-dot sag-dot-done";
             const baseDotTitle =
               dotState === "working"
                 ? "Working"
-                : dotState === "waiting"
-                  ? "Waiting for your input"
-                  : dotState === "error"
-                    ? "Last turn ended with an error"
-                    : "Connected and ready";
+                : dotState === "paused"
+                  ? "Paused — ready to resume"
+                  : dotState === "waiting"
+                    ? "Waiting for your input"
+                    : dotState === "error"
+                      ? "Last turn ended with an error"
+                      : "Connected and ready";
             dotEl = el("span", {
               className: dotClass,
               title: isTemp
@@ -5584,6 +5712,28 @@ export class WorkspaceController {
         danger: true,
       });
       if (!ok) return;
+    } else {
+      const local = this.sessions.get(s.sessionId);
+      let isBusy = Boolean(
+        local?.activeTurnId ||
+          local?.pendingOpLabel ||
+          local?.handle.status.team?.pauseState === "pausing",
+      );
+      if (!isBusy && s.live && !local) {
+        const snap = await rpc.sessionSnapshotOpts(s.sessionId, 0, true).catch(() => null);
+        isBusy = Boolean(
+          snap?.activeTurn || snap?.session.status.team?.pauseState === "pausing",
+        );
+      }
+      if (isBusy) {
+        const ok = await confirmAction({
+          title: "Close active chat?",
+          body: "This chat has an active turn running. Closing it will cancel the turn and any running team members.",
+          confirmLabel: "Close & Cancel",
+          danger: true,
+        });
+        if (!ok) return;
+      }
     }
     try {
       await rpc.sessionClose(s.sessionId);
@@ -8234,12 +8384,12 @@ export class WorkspaceController {
       this.interactionCardSessionId = sessionId;
     }
     const cur = this.sessions.get(sessionId);
-    const isLeased = Boolean(cur?.handle.status.leasedBy);
+    const isTeamTurnActive = Boolean(cur?.handle.status.leasedBy?.teamTurnActive);
     reconcileKeyedCards(
       this.interactionsEl,
       this.interactionCardNodes,
       pending,
-      (p) => `${p.interactionId}:${isLeased && p.kind === "ask" ? "ro" : "rw"}`,
+      (p) => `${p.interactionId}:${isTeamTurnActive && p.kind === "ask" ? "ro" : "rw"}`,
       (p) => this.buildInteractionCard(sessionId, p),
     );
   }
@@ -8498,7 +8648,11 @@ export class WorkspaceController {
     turn: TurnNavItem,
     totalTurns: number,
   ): void {
-    const isBusy = Boolean(cur.activeTurnId || cur.pendingOpLabel);
+    const isBusy = Boolean(
+      cur.activeTurnId ||
+        cur.pendingOpLabel ||
+        cur.handle.status.team?.pauseState === "pausing",
+    );
     const sig = [
       cur.handle.sessionId,
       turn.turn,
@@ -8606,15 +8760,15 @@ export class WorkspaceController {
     );
 
     if (this.stickyPromptExpanded) {
-      const isLeased = Boolean(cur.handle.status.leasedBy);
-      const isWriteLocked = Boolean(isLeased || cur.handle.status.projectLockedBy);
-      const canCopyInput = !isLeased || this.hasBtwComposerIntent();
+      const isLeasedBusy = Boolean(cur.handle.status.leasedBy?.leadBusy);
+      const isWriteLocked = Boolean(isLeasedBusy || cur.handle.status.projectLockedBy);
+      const canCopyInput = !isLeasedBusy || this.hasBtwComposerIntent();
       const rewindCheck = canRewindTurn(turn.turn, totalTurns, isBusy);
       const rewindAllowed = rewindCheck.allowed && !isWriteLocked;
       const rewindReason = isWriteLocked
-        ? isLeased
-          ? "Managed by Team Lead (click Take Over first)"
-          : "Project is write-locked by Team Lead"
+        ? isLeasedBusy
+          ? "Team Lead is actively working (wait for pause/finish or Detach from Team)"
+          : "Project is write-locked while Team Lead is actively working"
         : rewindCheck.reason;
       const copyInputBtn = btn(
         "Copy to Input",
@@ -8624,7 +8778,7 @@ export class WorkspaceController {
         },
         {
           ...(!canCopyInput
-            ? { title: "Managed by Team Lead (click Ask /btw or Take Over first)" }
+            ? { title: "Team Lead is actively working (use Ask /btw or wait for pause/finish)" }
             : {}),
         },
       );
@@ -8666,10 +8820,14 @@ export class WorkspaceController {
     turn: TurnNavItem,
     totalTurns: number,
   ): void {
-    const isBusy = Boolean(cur.activeTurnId || cur.pendingOpLabel);
-    const isLeased = Boolean(cur.handle.status.leasedBy);
-    const isWriteLocked = Boolean(isLeased || cur.handle.status.projectLockedBy);
-    const canCopyInput = !isLeased || this.hasBtwComposerIntent();
+    const isBusy = Boolean(
+      cur.activeTurnId ||
+        cur.pendingOpLabel ||
+        cur.handle.status.team?.pauseState === "pausing",
+    );
+    const isLeasedBusy = Boolean(cur.handle.status.leasedBy?.leadBusy);
+    const isWriteLocked = Boolean(isLeasedBusy || cur.handle.status.projectLockedBy);
+    const canCopyInput = !isLeasedBusy || this.hasBtwComposerIntent();
     const rewindCheck = canRewindTurn(turn.turn, totalTurns, isBusy);
     const rewindAllowed = rewindCheck.allowed && !isWriteLocked;
     const items: RowMenuItem[] = [
@@ -8749,11 +8907,15 @@ export class WorkspaceController {
     turn: TurnNavItem,
     totalTurns: number,
   ): Promise<void> {
-    if (cur.handle.status.leasedBy || cur.handle.status.projectLockedBy) {
-      this.showToast("Cannot rewind while managed or write-locked by Team Lead.", true);
+    if (cur.handle.status.leasedBy?.leadBusy || cur.handle.status.projectLockedBy) {
+      this.showToast("Cannot rewind while Team Lead is actively working in this project.", true);
       return;
     }
-    const isBusy = Boolean(cur.activeTurnId || cur.pendingOpLabel);
+    const isBusy = Boolean(
+      cur.activeTurnId ||
+        cur.pendingOpLabel ||
+        cur.handle.status.team?.pauseState === "pausing",
+    );
     const check = canRewindTurn(turn.turn, totalTurns, isBusy);
     if (!check.allowed) {
       this.showToast(check.reason || "Cannot rewind this turn.", true);
@@ -9680,7 +9842,7 @@ export class WorkspaceController {
   ): HTMLElement {
     const targetSessionId = p.sessionId || sessionId;
     const cur = this.sessions.get(sessionId);
-    const leasedAskReadOnly = Boolean(cur?.handle.status.leasedBy && p.kind === "ask");
+    const leasedAskReadOnly = Boolean(cur?.handle.status.leasedBy?.teamTurnActive && p.kind === "ask");
     return buildInteractionCardDom(
       p,
       {
@@ -9730,25 +9892,25 @@ export class WorkspaceController {
    * passes, which abandons the turn client-side like the TUI's second Esc.
    */
   private renderCancelButton(cur: SessionViewState | undefined): void {
-    const requested = cur?.cancelRequestedAtMs ?? 0;
-    let nextLabel = CANCEL_LABEL_STOP;
-    let nextDisabled = false;
-    let nextTitle = "Cancel active turn (Esc)";
-    if (requested > 0 && forceStopAvailable(requested, Date.now())) {
-      nextLabel = CANCEL_LABEL_FORCE;
-      nextDisabled = false;
-      nextTitle = "Stop waiting for this turn (Esc again)";
-    } else if (requested > 0) {
-      nextLabel = CANCEL_LABEL_STOPPING;
-      nextDisabled = true;
-      nextTitle = "Waiting for the turn to stop";
-    }
+    const disp = resolveCancelButtonDisplay({
+      cancelRequestedAtMs: cur?.cancelRequestedAtMs ?? 0,
+      nowMs: Date.now(),
+      forceStopDelayMs: FORCE_STOP_DELAY_MS,
+      mode: cur?.handle.status.mode ?? "",
+      hasActiveTurn: Boolean(cur?.activeTurnId),
+      ...(cur?.handle.status.team?.pauseState
+        ? { pauseState: cur.handle.status.team.pauseState }
+        : {}),
+    });
+    const nextLabel = disp.label;
     setTextIfChanged(this.cancelBtn, nextLabel);
-    if (this.cancelBtn.disabled !== nextDisabled) {
-      this.cancelBtn.disabled = nextDisabled;
+    this.cancelBtn.classList.toggle("btn-outline-warning", disp.useWarningStyle);
+    this.cancelBtn.classList.toggle("btn-outline-danger", !disp.useWarningStyle);
+    if (this.cancelBtn.disabled !== disp.disabled) {
+      this.cancelBtn.disabled = disp.disabled;
     }
-    if (this.cancelBtn.title !== nextTitle) {
-      this.cancelBtn.title = nextTitle;
+    if (this.cancelBtn.title !== disp.title) {
+      this.cancelBtn.title = disp.title;
     }
   }
 
@@ -9811,13 +9973,20 @@ export class WorkspaceController {
 
   private renderComposerControls(): void {
     const cur = this.getActiveSession();
-    const busy = Boolean(cur?.activeTurnId);
+    const isPausing = cur?.handle.status.team?.pauseState === "pausing";
+    const busy = Boolean(cur?.activeTurnId || isPausing);
     const isBtw = this.hasBtwComposerIntent();
     const isLeased = Boolean(cur?.handle.status.leasedBy);
+    const isLeasedBusy = Boolean(cur?.handle.status.leasedBy?.leadBusy);
+    const isTeamTurnActive = Boolean(cur?.handle.status.leasedBy?.teamTurnActive);
     const isProjectLocked = Boolean(cur?.handle.status.projectLockedBy);
-    const canStop = Boolean(cur && !isLeased && (cur.activeTurnId || cur.pendingOpLabel));
+    const { lockInput, canStop } = resolveLeasedComposerState({
+      leadBusy: isLeasedBusy,
+      teamTurnActive: isTeamTurnActive,
+      hasRunningWork: Boolean(cur && (cur.activeTurnId || cur.pendingOpLabel || isPausing)),
+      isBtw,
+    });
     this.composerInput.placeholder = this.composerPlaceholderFor(cur);
-    const lockInput = Boolean(isLeased && !isBtw);
     if (this.composerInput.readOnly !== lockInput) {
       this.composerInput.readOnly = lockInput;
     }
@@ -9829,7 +9998,7 @@ export class WorkspaceController {
     const nextSendLabel = !isBtw && (busy || cur?.pendingOpLabel) ? "Queue" : "Send";
     setTextIfChanged(this.sendBtn, nextSendLabel);
     const nextSendTitle = lockInput
-      ? "Controlled by Team Lead (click Take Over or Ask /btw above)"
+      ? "Team Lead is actively working (wait for pause/finish, use Ask /btw, or Detach from Team)"
       : isBtw
         ? "Ask a side question without interrupting the conversation (Enter)"
         : busy
@@ -9878,7 +10047,7 @@ export class WorkspaceController {
           cur.handle.root,
           this.userHome,
           effectivePending.length,
-          isLeased ? 1 : 0,
+          isLeasedBusy ? 1 : 0,
           isProjectLocked ? 1 : 0,
         ])
       : "none";
@@ -9902,7 +10071,7 @@ export class WorkspaceController {
               { title: "Review agent file changes in the Changes panel (Cmd/Ctrl+Shift+G)" },
             ),
           );
-          if (!isLeased && !isProjectLocked) {
+          if (!isLeasedBusy && !isProjectLocked) {
             postureBadges.push(
               btn(
                 "Undo",
@@ -10152,12 +10321,15 @@ export class WorkspaceController {
       if (!refs) continue;
       const isLive = footer.liveMode === m;
       const isPending = footer.pendingMode === m;
-      refs.btn.disabled = isLeased;
+      const disableModePill = isLeasedBusy || (isLeased && m === "team-lead");
+      refs.btn.disabled = disableModePill;
       refs.btn.setAttribute("aria-pressed", isLive ? "true" : "false");
       refs.btn.classList.toggle("is-pending", isPending);
       refs.pendingSpan.hidden = !isPending;
-      if (isLeased) {
-        refs.btn.title = "Controlled by Team Lead (click Take Over above)";
+      if (isLeased && m === "team-lead") {
+        refs.btn.title = "Detach from Team before switching this chat to Team Lead mode";
+      } else if (isLeasedBusy) {
+        refs.btn.title = "Team Lead is actively working (wait for pause/finish or Detach from Team)";
       } else if (isPending) {
         refs.btn.title = `Switches to ${m} on next turn`;
       } else if (m === "team-lead") {
@@ -10201,13 +10373,11 @@ export class WorkspaceController {
     const yoloOn = Boolean(cur.handle.yolo);
     setTextIfChanged(this.yoloBtn, yoloOn ? "Yolo: ON" : "Yolo");
     this.yoloBtn.setAttribute("aria-pressed", yoloOn ? "true" : "false");
-    this.yoloBtn.disabled = isLeased;
-    this.modelTriggerBtn.disabled = isLeased;
-    this.promptTriggerBtn.disabled = isLeased || isTeamLeadMode;
-    this.attachBtn.disabled = isLeased && !this.hasBtwComposerIntent();
-    if (isLeased && this.openPopover) {
-      this.closePopover();
-    } else if (isTeamLeadMode && this.openPopover === "prompt") {
+    this.yoloBtn.disabled = false;
+    this.modelTriggerBtn.disabled = false;
+    this.promptTriggerBtn.disabled = isTeamLeadMode;
+    this.attachBtn.disabled = isLeasedBusy && !this.hasBtwComposerIntent();
+    if (isTeamLeadMode && this.openPopover === "prompt") {
       this.closePopover();
     }
 
@@ -10279,11 +10449,12 @@ export class WorkspaceController {
           ? " · Plan approved"
           : " · Plan gate active"
         : "";
+      const statusText = leased.leadBusy
+        ? `Team Lead "${leadLabel}" is working${rolePart} (${footer.liveMode}${planPart}). Model, Orchestrator, and /btw stay available.`
+        : `Attached to Team Lead "${leadLabel}"${rolePart} (${footer.liveMode}). Team Lead is idle — you can message or tune this chat directly.`;
       const textNode = el("div", { className: "d-flex align-items-center flex-wrap gap-2" }, [
-        el("span", { className: "badge sag-badge-team-lead", text: "Leased" }),
-        el("span", {
-          text: `Controlled by Team Lead "${leadLabel}"${rolePart} (${footer.liveMode}${planPart})`,
-        }),
+        el("span", { className: "badge sag-badge-team-lead", text: "Team Member" }),
+        el("span", { text: statusText }),
       ]);
       const actions = el("div", { className: "d-flex align-items-center flex-wrap gap-2" }, [
         btn(
@@ -10302,7 +10473,7 @@ export class WorkspaceController {
             this.renderComposerControls();
             this.composerInput.focus();
           },
-          { title: "Ask a read-only side question without unlocking this session" },
+          { title: "Ask a read-only side question without interrupting this chat" },
         ),
         btn(
           "Jump to Team Lead",
@@ -10310,15 +10481,15 @@ export class WorkspaceController {
           () => {
             void this.navigateToSessionById(leased.leadSessionId);
           },
-          { title: "Switch to the controlling Team Lead conversation" },
+          { title: "Switch to the Team Lead conversation" },
         ),
         btn(
-          "Take Over",
+          "Detach from Team",
           "btn btn-sm btn-warning py-0 px-2",
           () => {
             void this.confirmAndTakeOverSession(cur);
           },
-          { title: "Release Team Lead control and unlock this chat for manual input" },
+          { title: "Remove this chat from Team Lead's roster" },
         ),
       ]);
       this.teamBarEl.appendChild(el("div", { className: "sag-lease-banner" }, [textNode, actions]));
@@ -10331,7 +10502,7 @@ export class WorkspaceController {
       const textNode = el("div", { className: "d-flex align-items-center flex-wrap gap-2" }, [
         el("span", { className: "badge text-bg-warning", text: "Project Locked" }),
         el("span", {
-          text: `Write-locked by Team Lead "${leadLabel}". Ask mode and /btw remain available.`,
+          text: `Team Lead "${leadLabel}" is actively working in this project. Ask mode and /btw remain available until Team Lead pauses or finishes.`,
         }),
       ]);
       const actionButtons: HTMLElement[] = [];
@@ -10522,7 +10693,43 @@ export class WorkspaceController {
     memberNodes.push(attachChatBtn);
 
     const row2 = el("div", { className: "sag-team-strip-row" }, memberNodes);
-    this.teamBarEl.appendChild(el("div", { className: "sag-team-strip" }, [row1, row2]));
+    const stripRows: HTMLElement[] = [row1, row2];
+    if (team?.pauseState === "paused" && !cur.activeTurnId) {
+      const detail = team.pauseNote
+        ? `Paused safely (${team.pauseNote}) — ready to quit, reboot, or resume.`
+        : "Paused safely — ready to quit, reboot, or resume right where it left off.";
+      const resumeBtn = el("button", {
+        className: "btn btn-sm btn-warning fw-semibold",
+        text: "Resume",
+        attrs: { type: "button", title: "Resume Team Lead from where it paused" },
+      });
+      resumeBtn.addEventListener("click", () => {
+        resumeBtn.disabled = true;
+        void rpc
+          .resumePausedSession(cur.handle.sessionId)
+          .then((turnId) => {
+            if (turnId) {
+              activateTurn(cur, turnId);
+            }
+            void this.refreshLists();
+            return this.refreshActiveSessionSnapshot();
+          })
+          .catch((e) => {
+            resumeBtn.disabled = false;
+            this.showToast(`Resume failed: ${formatError(e)}`, true);
+          });
+      });
+      stripRows.push(
+        el("div", { className: "sag-team-paused-banner" }, [
+          el("div", { className: "d-flex align-items-center gap-2 small" }, [
+            el("span", { className: "badge text-bg-warning", text: "Paused" }),
+            el("span", { className: "text-light", text: detail }),
+          ]),
+          resumeBtn,
+        ]),
+      );
+    }
+    this.teamBarEl.appendChild(el("div", { className: "sag-team-strip" }, stripRows));
   }
 
   private buildTeamMemberPill(cur: SessionViewState, m: TeamMemberSummary): HTMLElement {
@@ -10870,20 +11077,20 @@ export class WorkspaceController {
   }
 
   private async confirmAndTakeOverSession(cur: SessionViewState): Promise<void> {
-    const busy = Boolean(cur.activeTurnId);
+    const teamTurnActive = Boolean(cur.handle.status.leasedBy?.teamTurnActive);
     const ok = await confirmAction({
-      title: "Take over this chat?",
-      body: busy
-        ? "This cancels the active Team Lead turn on this chat and returns manual control to you."
-        : "This releases the Team Lead lease on this chat and returns manual control to you.",
-      confirmLabel: "Take Over",
-      danger: busy,
+      title: "Detach this chat from Team Lead?",
+      body: teamTurnActive
+        ? "This stops the active Team Lead turn on this chat and removes it from the team roster. You can re-attach it later from Team Lead."
+        : "This removes this chat from the team roster. (You can already tune models/Orchestrator anytime, or message this chat while Team Lead is idle or paused, without detaching.)",
+      confirmLabel: "Detach from Team",
+      danger: teamTurnActive,
     });
     if (!ok) return;
     try {
       const res = await rpc.teamTakeOver({
         sessionId: cur.handle.sessionId,
-        cancelTurn: true,
+        cancelTurn: teamTurnActive,
       });
       if (res.status) {
         applyDaemonEvent(cur, { type: "status", status: res.status });
@@ -10893,7 +11100,7 @@ export class WorkspaceController {
       this.scheduleRender();
       this.composerInput.focus();
     } catch (err) {
-      this.showToast(`Take over failed: ${formatError(err)}`, true);
+      this.showToast(`Detach failed: ${formatError(err)}`, true);
     }
   }
 
@@ -10924,14 +11131,28 @@ export class WorkspaceController {
     const busy = Boolean(cur.activeTurnId);
     const specPath = cur.handle.status.goalSpecPath;
     const goalReason = cur.handle.status.goalReason;
+    const teamPauseState = cur.handle.status.team?.pauseState;
     const chosen = await chooseAction({
       title: "Autonomous Goal",
       body: goalBadgeModalBody(goalText, busy, goalReason),
-      choices: goalBadgeChoices(goalText, busy, specPath),
+      choices: goalBadgeChoices(goalText, busy, specPath, teamPauseState),
     });
     if (!chosen) return;
     if (chosen === "open_spec" && specPath) {
       this.openWorkspaceFile(specPath, true);
+      return;
+    }
+    if (chosen === "resume" && teamPauseState === "paused") {
+      try {
+        const turnId = await rpc.resumePausedSession(cur.handle.sessionId);
+        if (turnId) {
+          activateTurn(cur, turnId);
+        }
+        void this.refreshLists();
+        await this.refreshActiveSessionSnapshot();
+      } catch (err) {
+        this.showToast(`Resume failed: ${formatError(err)}`, true);
+      }
       return;
     }
     try {
@@ -11052,10 +11273,6 @@ export class WorkspaceController {
   private togglePopover(kind: "model" | "prompt"): void {
     const cur = this.getActiveSession();
     if (!cur) return;
-    if (cur.handle.status.leasedBy) {
-      this.showToast("Controlled by Team Lead. Click Take Over to change settings.");
-      return;
-    }
     if (this.openPopover === kind) {
       this.closePopover();
       return;
@@ -12405,8 +12622,8 @@ export class WorkspaceController {
       if (primary) return `Enter arguments for /${primary.op}...`;
       return "Ask or instruct using selected skills...";
     }
-    if (cur?.handle.status.leasedBy) {
-      return "Controlled by Team Lead (click Ask /btw or Take Over above)";
+    if (cur?.handle.status.leasedBy?.leadBusy) {
+      return "Team Lead is working — wait for pause/finish, use Ask /btw, or Detach from Team";
     }
     return cur?.handle.status.temporary
       ? "Temporary chat. Deleted when you close it."
@@ -12950,19 +13167,31 @@ export class WorkspaceController {
     const activeChips = [...this.composerChips];
     if (!trimmed && this.attachedImages.length === 0 && activeChips.length === 0) return;
 
-    if (cur.handle.status.leasedBy) {
+    if (cur.handle.status.leasedBy?.leadBusy) {
       const isBtw = this.hasBtwComposerIntent();
       const firstToken = trimmed.startsWith("/") ? trimmed.slice(1).split(/\s+/)[0]?.toLowerCase() ?? "" : "";
-      const spectatorAllowed =
+      const busyMemberAllowed =
         isBtw ||
         firstToken === "takeover" ||
         firstToken === "team" ||
+        firstToken === "model" ||
+        firstToken === "models" ||
+        firstToken === "orchestrator" ||
+        firstToken === "modes" ||
+        firstToken === "subagents" ||
+        firstToken === "reasoning" ||
+        firstToken === "thinking" ||
+        firstToken === "system-prompt" ||
+        firstToken === "yolo" ||
+        firstToken === "tools" ||
+        firstToken === "providers" ||
+        firstToken === "settings" ||
         firstToken === "stats" ||
         firstToken === "diff" ||
         firstToken === "copy" ||
         firstToken === "help";
-      if (!spectatorAllowed) {
-        this.showToast("Controlled by Team Lead. Click Take Over or use /btw.");
+      if (!busyMemberAllowed) {
+        this.showToast("Team Lead is actively working. Wait for pause/finish, use /btw, or click Detach from Team.");
         return;
       }
     }
@@ -13223,7 +13452,11 @@ export class WorkspaceController {
 
       // Busy session: queue like the TUI does. Queued prompts are joined into
       // one follow-up turn when the current turn finishes (drainQueue).
-      if (cur.activeTurnId || cur.pendingOpLabel) {
+      if (
+        cur.activeTurnId ||
+        cur.pendingOpLabel ||
+        cur.handle.status.team?.pauseState === "pausing"
+      ) {
         cur.queued.push({ text: trimmed, images: imgs });
         this.scheduleComposerDraftSync(cur.handle.sessionId);
         this.renderComposerControls();
@@ -13366,9 +13599,20 @@ export class WorkspaceController {
    * flushQueue on StreamDone.
    */
   private async drainQueue(cur: SessionViewState): Promise<void> {
-    if (cur.queued.length === 0) return;
-    if (cur.handle.status.leasedBy) return;
-    if (cur.activeTurnId || cur.pendingOpLabel) return;
+    const decision = resolveQueueDrain({
+      queuedCount: cur.queued.length,
+      busy: Boolean(cur.activeTurnId || cur.pendingOpLabel),
+      leadBusy: Boolean(cur.handle.status.leasedBy?.leadBusy),
+      projectLocked: Boolean(cur.handle.status.projectLockedBy),
+      effectiveMode: cur.handle.status.pending?.mode || cur.handle.mode,
+    });
+    if (decision === "empty" || decision === "wait") return;
+    if (decision === "restore") {
+      this.restoreQueuedForSession(cur);
+      this.showToast("Team Lead started working, so your queued message is back in the composer.");
+      this.renderComposerControls();
+      return;
+    }
     const combined = combineQueued(cur.queued);
     cur.queued = [];
     this.scheduleComposerDraftSync(cur.handle.sessionId);
@@ -13928,11 +14172,11 @@ export class WorkspaceController {
   }
 
   private planReadOnlyLabelForPath(cur: SessionViewState, path: string): string | null {
-    if (cur.handle.status.leasedBy) {
-      return `Managed by Team Lead (${cur.handle.status.leasedBy.leadTitle || "Team Lead"})`;
+    if (cur.handle.status.leasedBy?.leadBusy) {
+      return `Team Lead "${cur.handle.status.leasedBy.leadTitle || "Team Lead"}" is working`;
     }
     if (cur.handle.status.projectLockedBy) {
-      return `Project write-locked by Team Lead (${cur.handle.status.projectLockedBy.leadTitle || "Team Lead"})`;
+      return `Project write-locked while Team Lead "${cur.handle.status.projectLockedBy.leadTitle || "Team Lead"}" is working`;
     }
     // A proceed or feedback marker with no plan card left in the transcript
     // (e.g. /proceed after a resume dropped the card) still closes review.
@@ -14442,7 +14686,7 @@ export class WorkspaceController {
     const actionChildren: HTMLElement[] = [];
     if (status === "pending") {
       const busy = this.isSessionPlanBusy(cur);
-      const lockedForPlan = Boolean(cur.handle.status.leasedBy || cur.handle.status.projectLockedBy);
+      const lockedForPlan = Boolean(cur.handle.status.leasedBy?.leadBusy || cur.handle.status.projectLockedBy);
       const execModel = this.resolvePlanExecForSession(cur);
       const shortcutHint = this.isMac ? "⌘↵" : "Ctrl+↵";
       const proceedBtn = el(

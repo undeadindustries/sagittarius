@@ -232,8 +232,10 @@ func (h *appHooks) ResumeSession(ctx context.Context, ref string) (string, []pro
 	if err != nil {
 		return "", nil, err
 	}
-	if tc := h.app.runner.TeamController(); tc != nil && h.app.runner.InteractionMode() == modes.ModeTeamLead {
-		_ = tc.DeactivateLead(ctx)
+	if tc := h.app.runner.TeamController(); tc != nil {
+		// Detach in-memory team state before rotating the recorder so A.jsonl's
+		// persisted TeamState and Pause snapshot are never overwritten on disk.
+		tc.DetachForSessionSwitch()
 	}
 	if err := h.app.runner.SwitchSession(res); err != nil {
 		return "", nil, err
@@ -248,6 +250,8 @@ func (h *appHooks) ResumeSession(ctx context.Context, ref string) (string, []pro
 		if res.Record != nil && res.Record.TeamState.IsActive() {
 			if _, modeErr := h.app.SetInteractionModeByLead(ctx, modes.ModeTeamLead); modeErr != nil {
 				slog.Warn("resume session: restore team-lead mode failed", "err", modeErr)
+			} else if reloadErr := tc.ReloadAfterSessionSwitch(ctx); reloadErr != nil {
+				slog.Warn("resume session: reload persisted team members failed", "err", reloadErr)
 			}
 		} else if h.app.runner.InteractionMode() == modes.ModeTeamLead {
 			fallback := modes.DefaultFromSettings(h.app.effectiveSettings())

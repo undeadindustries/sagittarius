@@ -159,6 +159,8 @@ type StreamEvent struct {
 	Text     string
 	ToolName string
 	Err      error
+	// Paused is set on StreamDone when a turn parked cleanly via user Pause.
+	Paused bool
 	// Diff is set for StreamToolConfirm on write_file: a git-style unified diff
 	// previewing the pending change. The TUI colorizes it in the confirm band.
 	Diff string

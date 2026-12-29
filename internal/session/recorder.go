@@ -651,19 +651,21 @@ func (r *Recorder) RecordSessionGrant(toolName string) error {
 	return r.appendLineLocked(set)
 }
 
-// SetGoal appends a goal metadata update to the session file.
-func (r *Recorder) SetGoal(goal *goal.Snapshot) error {
+// SetGoal appends a goal metadata update to the session file. Passing nil
+// writes GoalCleared=true so clearing a persisted goal survives cold reloads.
+func (r *Recorder) SetGoal(g *goal.Snapshot) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.disabled {
 		return nil
 	}
-	set := SetRecord{
-		Set: &MetadataRecord{
-			Goal: goal,
-		},
+	meta := &MetadataRecord{
+		Goal: g,
 	}
-	return r.appendLineLocked(set)
+	if g == nil {
+		meta.GoalCleared = true
+	}
+	return r.appendLineLocked(SetRecord{Set: meta})
 }
 
 // SetGrill appends a grill-me session metadata update to the session file.
@@ -704,7 +706,29 @@ func (r *Recorder) SetTeamState(snap *TeamSnapshot) error {
 	}
 	if len(snap.Members) > 0 {
 		cp.Members = make([]TeamMemberSnapshot, len(snap.Members))
-		copy(cp.Members, snap.Members)
+		for i, m := range snap.Members {
+			if m.PendingQuestion != nil {
+				qCopy := *m.PendingQuestion
+				if len(qCopy.Options) > 0 {
+					qCopy.Options = append([]string(nil), qCopy.Options...)
+				}
+				m.PendingQuestion = &qCopy
+			}
+			cp.Members[i] = m
+		}
+	}
+	if snap.Pause != nil {
+		pCopy := *snap.Pause
+		cp.Pause = &pCopy
+	}
+	if len(snap.PendingResults) > 0 {
+		cp.PendingResults = make([]TeamPendingResultSnapshot, len(snap.PendingResults))
+		for i, pr := range snap.PendingResults {
+			if len(pr.ChangedFiles) > 0 {
+				pr.ChangedFiles = append([]string(nil), pr.ChangedFiles...)
+			}
+			cp.PendingResults[i] = pr
+		}
 	}
 	if snap.Active != nil {
 		v := *snap.Active

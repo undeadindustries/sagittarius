@@ -574,6 +574,7 @@ func loadSessionInfoWithLimit(filePath, currentSessionID string, maxLineBytes in
 			BranchedFromPreview: meta.BranchedFromPreview,
 			BranchedDuringTurn:  meta.BranchedDuringTurn,
 			IsTeamLead:          meta.TeamState.IsActive(),
+			IsPaused:            meta.TeamState.IsActive() && meta.TeamState.Pause != nil,
 			TeamMembers:         activeTeamMembers,
 		},
 		hasUOrA: hasUOrA,
@@ -1041,6 +1042,9 @@ func applyMetaUpdate(dst, src *MetadataRecord) {
 	}
 	if src.Outcome != "" {
 		dst.Outcome = src.Outcome
+	}
+	if src.GoalCleared {
+		dst.Goal = nil
 	}
 	if src.Goal != nil {
 		dst.Goal = src.Goal

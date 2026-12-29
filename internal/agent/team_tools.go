@@ -40,6 +40,9 @@ type TeamMemberInfo struct {
 	PlanApproved     bool   `json:"plan_approved"`
 	ApprovedPlanPath string `json:"approved_plan_path,omitempty"`
 	PendingApprovals int    `json:"pending_approvals,omitempty"`
+	Adopted          bool   `json:"adopted,omitempty"`
+	UserConfigured   bool   `json:"user_configured,omitempty"`
+	Note             string `json:"note,omitempty"`
 }
 
 // DaemonVerifiedTurnFacts records non-spoofable host facts gathered directly by
@@ -166,7 +169,10 @@ type TeamReleaseMemberReq struct {
 type TeamController interface {
 	EnsureInitialized(ctx context.Context) error
 	DeactivateLead(ctx context.Context) error
+	DetachForSessionSwitch()
+	ReloadAfterSessionSwitch(ctx context.Context) error
 	IsLeasedMember() bool
+	IsLeadBusyForMember() bool
 	LeasedByTitle() string
 	TakeOver(ctx context.Context, cancelTurn bool) error
 	GrantWorkspace(ctx context.Context, hostID, root string) error
@@ -381,7 +387,7 @@ type teamConfigureMemberTool struct{ runner *Runner }
 func (t *teamConfigureMemberTool) Name() string               { return tools.TeamConfigureMemberToolName }
 func (t *teamConfigureMemberTool) RequiresConfirmation() bool { return false }
 func (t *teamConfigureMemberTool) Description() string {
-	return "Switch an idle leased Team Member's mode ('ask', 'plan', 'agent', 'debug'), approve its plan file to unlock 'agent' mode when require_plan_before_edits is enabled, reset plan approval for a new task, or update its per-chat Orchestrator/model routing."
+	return "Switch a leased Team Member's mode ('ask', 'plan', 'agent', 'debug'), approve its plan file to unlock 'agent' mode when require_plan_before_edits is enabled, reset plan approval for a new task, or update per-chat Orchestrator/model routing on Team-Lead-created members. On user-attached or user-configured members, model, orchestrator, mode_routes, and system_prompt are managed by the user and ignored."
 }
 func (t *teamConfigureMemberTool) Declaration() provider.ToolDeclaration {
 	return provider.ToolDeclaration{

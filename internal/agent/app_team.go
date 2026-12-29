@@ -14,6 +14,10 @@ func (h *appHooks) IsLeasedMember() bool {
 	return h != nil && h.app != nil && h.app.runner != nil && h.app.runner.IsLeasedMember()
 }
 
+func (h *appHooks) IsLeadBusyForMember() bool {
+	return h != nil && h.app != nil && h.app.runner != nil && h.app.runner.IsLeadBusyForMember()
+}
+
 func (h *appHooks) LeasedByTitle() string {
 	if !h.HasTeamController() {
 		return ""
@@ -31,7 +35,10 @@ func (h *appHooks) TeamStatusText(ctx context.Context) (string, error) {
 		if title == "" {
 			title = "Team Lead"
 		}
-		return fmt.Sprintf("Controlled by Team Lead: %s\nRun /takeover to resume manual input.", title), nil
+		if tc.IsLeadBusyForMember() {
+			return fmt.Sprintf("Attached to Team Lead: %s (actively working)\nModel/Orchestrator tuning and /btw remain available; run /team detach or /takeover to detach.", title), nil
+		}
+		return fmt.Sprintf("Attached to Team Lead: %s (idle — direct prompting and tuning are available)\nRun /team detach or /takeover to remove this chat from the team.", title), nil
 	}
 	st, err := tc.Status(ctx)
 	if err != nil {

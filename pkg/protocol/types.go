@@ -201,6 +201,7 @@ type SessionSummary struct {
 	RunAsUser           string `json:"runAsUser,omitempty"`
 	General             bool   `json:"general,omitempty"`
 	IsTeamLead          bool   `json:"isTeamLead,omitempty"`
+	IsPaused            bool   `json:"isPaused,omitempty"`
 	LeasedBySessionID   string `json:"leasedBySessionId,omitempty"`
 	TeamMemberName      string `json:"teamMemberName,omitempty"`
 	GoogleChatBridged   bool   `json:"googleChatBridged,omitempty"`
@@ -449,6 +450,8 @@ type TeamMemberSummary struct {
 	PlanApproved     bool   `json:"planApproved,omitempty"`
 	ApprovedPlanPath string `json:"approvedPlanPath,omitempty"`
 	PendingApprovals int    `json:"pendingApprovals,omitempty"`
+	Adopted          bool   `json:"adopted,omitempty"`
+	UserConfigured   bool   `json:"userConfigured,omitempty"`
 }
 
 // TeamPendingConfirm carries a member tool confirmation bubbled to Team Lead UIs
@@ -471,6 +474,11 @@ type TeamLeadStatus struct {
 	Grants                 []TeamWorkspaceGrant `json:"grants,omitempty"`
 	Members                []TeamMemberSummary  `json:"members,omitempty"`
 	PendingConfirms        []TeamPendingConfirm `json:"pendingConfirms,omitempty"`
+	// PauseState is "", "pausing" (draining active step/members), or "paused".
+	PauseState     string `json:"pauseState,omitempty"`
+	PauseWaitingOn string `json:"pauseWaitingOn,omitempty"`
+	PausedAt       string `json:"pausedAt,omitempty"`
+	PauseNote      string `json:"pauseNote,omitempty"`
 }
 
 // TeamLeaseInfo reports the owning Team Lead of a leased Team Member session.
@@ -481,6 +489,9 @@ type TeamLeaseInfo struct {
 	MemberName             string `json:"memberName,omitempty"`
 	RequirePlanBeforeEdits bool   `json:"requirePlanBeforeEdits"`
 	PlanApproved           bool   `json:"planApproved,omitempty"`
+	LeadBusy               bool   `json:"leadBusy,omitempty"`
+	TeamTurnActive         bool   `json:"teamTurnActive,omitempty"`
+	Adopted                bool   `json:"adopted,omitempty"`
 }
 
 // ProjectLockInfo reports the Team Lead currently locking a project workspace.
@@ -568,6 +579,7 @@ type SessionHandle struct {
 	RunAsUser           string `json:"runAsUser,omitempty"`
 	General             bool   `json:"general,omitempty"`
 	IsTeamLead          bool   `json:"isTeamLead,omitempty"`
+	IsPaused            bool   `json:"isPaused,omitempty"`
 	LeasedBySessionID   string `json:"leasedBySessionId,omitempty"`
 	TeamMemberName      string `json:"teamMemberName,omitempty"`
 	GoogleChatBridged   bool   `json:"googleChatBridged,omitempty"`
@@ -760,6 +772,28 @@ type PromptResult struct {
 type CancelParams struct {
 	SessionID string `json:"sessionId"`
 	TurnID    string `json:"turnId,omitempty"`
+}
+
+// PauseParams requests a graceful drain-and-park on a Team Lead session.
+type PauseParams struct {
+	SessionID string `json:"sessionId"`
+	TurnID    string `json:"turnId,omitempty"`
+	Note      string `json:"note,omitempty"`
+}
+
+// PauseResult reports whether the session is draining ("pausing") or already
+// parked ("paused").
+type PauseResult struct {
+	State string `json:"state"`
+}
+
+// ResumePausedParams resumes a parked Team Lead session with an optional
+// steering note from the user.
+type ResumePausedParams struct {
+	SessionID string `json:"sessionId"`
+	Note      string `json:"note,omitempty"`
+	ClientID  string `json:"clientId,omitempty"`
+	Origin    string `json:"origin,omitempty"`
 }
 
 // AskOption describes one structured choice in an ask_user interaction.
@@ -987,6 +1021,7 @@ type Event struct {
 	Badge          string              `json:"badge,omitempty"`
 	ExitCode       *int                `json:"exitCode,omitempty"`
 	IsError        bool                `json:"isError,omitempty"`
+	Paused         bool                `json:"paused,omitempty"`
 	Diff           string              `json:"diff,omitempty"`
 	ScrollbackRole string              `json:"scrollbackRole,omitempty"`
 	Origin         string              `json:"origin,omitempty"`

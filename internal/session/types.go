@@ -152,6 +152,8 @@ const (
 	OutcomeCanceled = "canceled"
 	// OutcomeError is a turn that ended in a runtime or empty-response failure.
 	OutcomeError = "error"
+	// OutcomePaused is a turn parked cleanly at a safe boundary by user Pause.
+	OutcomePaused = "paused"
 )
 
 // MetadataRecord is the first line of each JSONL file and any $set update.
@@ -172,10 +174,13 @@ type MetadataRecord struct {
 	// CleanExit is set by a $set line when the session's Runner.Close() runs on
 	// a normal shutdown. Its absence is the unclean-exit signal (SIGHUP from a
 	// dropped connection, a crash, or kill -9 all skip deferred cleanup).
-	CleanExit     bool            `json:"cleanExit,omitempty"`
-	SessionGrants []string        `json:"sessionGrants,omitempty"`
-	Goal          *goal.Snapshot  `json:"goal,omitempty"`
-	Grill         *grill.Snapshot `json:"grill,omitempty"`
+	CleanExit     bool           `json:"cleanExit,omitempty"`
+	SessionGrants []string       `json:"sessionGrants,omitempty"`
+	Goal          *goal.Snapshot `json:"goal,omitempty"`
+	// GoalCleared distinguishes an explicit /goal clear ($set) from an untouched
+	// Goal field so clearing a persisted goal survives cold restarts.
+	GoalCleared bool            `json:"goalCleared,omitempty"`
+	Grill       *grill.Snapshot `json:"grill,omitempty"`
 	// Constraints is a pointer to distinguish "this $set line did not touch
 	// constraints" (nil pointer, omitted from JSON) from "constraints were
 	// explicitly cleared" (non-nil pointer to an empty slice, marshaled as
@@ -230,27 +235,70 @@ type TeamGrantSnapshot struct {
 	Root   string `json:"root"`
 }
 
+// TeamQuestionSnapshot persists an unanswered ask_user question raised by a
+// leased Team Member so answering it after a daemon/OS restart can transparently
+// fall back to a follow-up prompt on the now-idle member session.
+type TeamQuestionSnapshot struct {
+	Question    string   `json:"question"`
+	Options     []string `json:"options,omitempty"`
+	Recommended string   `json:"recommended,omitempty"`
+}
+
+// TeamPendingResultSnapshot persists an unreported completed async (wait=false)
+// Team Member turn across daemon/OS restarts so team_wait or resume never loses
+// verified file changes or member replies.
+type TeamPendingResultSnapshot struct {
+	MemberSessionID string   `json:"memberSessionId"`
+	MemberName      string   `json:"memberName,omitempty"`
+	Outcome         string   `json:"outcome,omitempty"`
+	Response        string   `json:"response,omitempty"`
+	TurnError       string   `json:"turnError,omitempty"`
+	SpillPath       string   `json:"spillPath,omitempty"`
+	ChangedFiles    []string `json:"changedFiles,omitempty"`
+	PlanPath        string   `json:"planPath,omitempty"`
+	PlanSHA256      string   `json:"planSha256,omitempty"`
+}
+
+// TeamPauseSnapshot persists a graceful Team Lead pause boundary across app
+// quits and OS reboots so Resume continues seamlessly without losing /goal
+// stall-counter credit or host-restart awareness.
+type TeamPauseSnapshot struct {
+	PausedAt      string `json:"pausedAt"`
+	DaemonBootID  string `json:"daemonBootId,omitempty"`
+	OriginPrompt  string `json:"originPrompt,omitempty"`
+	WroteInTurn   bool   `json:"wroteInTurn,omitempty"`
+	WasGoalActive bool   `json:"wasGoalActive,omitempty"`
+	WasMidTurn    bool   `json:"wasMidTurn,omitempty"`
+	Note          string `json:"note,omitempty"`
+}
+
 // TeamMemberSnapshot persists one leased Team Member's role name, brief
 // description, workspace location, and plan-approval state in session JSONL.
 type TeamMemberSnapshot struct {
-	SessionID        string `json:"sessionId"`
-	Name             string `json:"name,omitempty"`
-	Description      string `json:"description,omitempty"`
-	HostID           string `json:"hostId,omitempty"`
-	Root             string `json:"root,omitempty"`
-	PlanApproved     bool   `json:"planApproved,omitempty"`
-	ApprovedPlanPath string `json:"approvedPlanPath,omitempty"`
+	SessionID        string                `json:"sessionId"`
+	Name             string                `json:"name,omitempty"`
+	Description      string                `json:"description,omitempty"`
+	HostID           string                `json:"hostId,omitempty"`
+	Root             string                `json:"root,omitempty"`
+	PlanApproved     bool                  `json:"planApproved,omitempty"`
+	ApprovedPlanPath string                `json:"approvedPlanPath,omitempty"`
+	Adopted          bool                  `json:"adopted,omitempty"`
+	UserConfigured   bool                  `json:"userConfigured,omitempty"`
+	PendingQuestion  *TeamQuestionSnapshot `json:"pendingQuestion,omitempty"`
 }
 
 // TeamSnapshot persists Team Lead coordination metadata in session JSONL via $set.
 type TeamSnapshot struct {
-	TeamID                 string               `json:"teamId"`
-	Active                 *bool                `json:"active,omitempty"`
-	RequirePlanBeforeEdits bool                 `json:"requirePlanBeforeEdits"`
-	AllowCreateMembers     *bool                `json:"allowCreateMembers,omitempty"`
-	Grants                 []TeamGrantSnapshot  `json:"grants,omitempty"`
-	MemberSessionIDs       []string             `json:"memberSessionIds,omitempty"`
-	Members                []TeamMemberSnapshot `json:"members,omitempty"`
+	TeamID                 string                      `json:"teamId"`
+	Active                 *bool                       `json:"active,omitempty"`
+	RequirePlanBeforeEdits bool                        `json:"requirePlanBeforeEdits"`
+	AllowCreateMembers     *bool                       `json:"allowCreateMembers,omitempty"`
+	MemberTurnsUsed        int                         `json:"memberTurnsUsed,omitempty"`
+	Grants                 []TeamGrantSnapshot         `json:"grants,omitempty"`
+	MemberSessionIDs       []string                    `json:"memberSessionIds,omitempty"`
+	Members                []TeamMemberSnapshot        `json:"members,omitempty"`
+	Pause                  *TeamPauseSnapshot          `json:"pause,omitempty"`
+	PendingResults         []TeamPendingResultSnapshot `json:"pendingResults,omitempty"`
 }
 
 // IsActive reports whether snap represents an active Team Lead session (nil
@@ -393,6 +441,8 @@ type SessionInfo struct {
 	BranchedDuringTurn bool
 	// IsTeamLead is true when persisted TeamState marks the session as an active Team Lead.
 	IsTeamLead bool
+	// IsPaused is true when an active Team Lead session is parked in a saved Pause state.
+	IsPaused bool
 	// TeamMembers lists persisted active Team Member snapshots for an active Team Lead.
 	TeamMembers []TeamMemberSnapshot
 	// Index is the 1-based position in the sorted list.

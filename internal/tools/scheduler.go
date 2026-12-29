@@ -1445,7 +1445,7 @@ func FormatToolSummary(toolName string, args map[string]any) string {
 		}
 	case TeamSendToolName, TeamConfigureMemberToolName, TeamCreateMemberToolName,
 		TeamWaitToolName, TeamReleaseMemberToolName, TeamStatusToolName:
-		return formatTeamToolSummary(toolName, args)
+		return FormatTeamToolSummary(toolName, args)
 	}
 	return ""
 }

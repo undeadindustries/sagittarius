@@ -328,7 +328,7 @@ func (r *Runner) buildGenerateRequest() *provider.GenerateRequest {
 		slog.Warn("request: dropped trailing assistant text; a request must end on a user or tool message",
 			"count", trimmed, "provider", providerID, "model", model)
 	}
-	targetWire := config.ResolveProviderWireFormat(settings, providerID)
+	targetWire := config.ResolveModelWireFormat(settings, providerID, model)
 	messages = provider.FilterHistoryForTarget(messages, providerID, model, targetWire)
 	if notice, ok := r.takeScratchpadClearedNotice(); ok {
 		if n := len(messages); n > 0 && messages[n-1].Role == provider.RoleUser && len(messages[n-1].Parts) > 0 {

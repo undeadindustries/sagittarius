@@ -95,19 +95,25 @@ type memberTurnRecord struct {
 	startHistLen  int
 	startSnapTurn int
 	running       bool
-	reported      bool
-	outcome       string
-	response      string
-	turnErr       string
-	spillPath     string
-	changedFiles  []string
-	mode          string
-	provider      string
-	model         string
-	planPath      string
-	planSHA256    string
-	question      *agent.TeamQuestionPrompt
-	activeAskID   string
+	// dispatched is set (under tc.mu) once a Team Lead turn holds the project
+	// gate and is about to claim the member session via StartTeamPrompt. A
+	// wait=false send that is still queued behind a human-initiated turn is
+	// running but not dispatched, so the human keeps Stop/ask_user control of
+	// their own turn and lead cancellation never touches it.
+	dispatched   bool
+	reported     bool
+	outcome      string
+	response     string
+	turnErr      string
+	spillPath    string
+	changedFiles []string
+	mode         string
+	provider     string
+	model        string
+	planPath     string
+	planSHA256   string
+	question     *agent.TeamQuestionPrompt
+	activeAskID  string
 }
 
 type memberLease struct {
@@ -124,10 +130,13 @@ type memberLease struct {
 	planApproved        bool
 	approvedPlanPath    string
 	approvedPlanSHA256  string
+	adopted             bool
+	userConfigured      bool
 	pendingConfirmCount int
 	mirroredConfirms    map[string]struct{}
 	activeTurn          *memberTurnRecord
 	queuedCancel        context.CancelFunc
+	savedQuestion       *session.TeamQuestionSnapshot
 }
 
 const teamMemberRestoreTimeout = 15 * time.Second
@@ -168,6 +177,42 @@ func (m *memberLease) cancelQueuedLocked() {
 	}
 }
 
+// claimedTeamTurn reports whether r is a running Team Lead turn that has been
+// dispatched to its member session, as opposed to a queued wait=false send or
+// a finished record. Only claimed turns may be cancelled on the lead's behalf
+// or gate the human's Stop / ask_user controls.
+func (r *memberTurnRecord) claimedTeamTurn() bool {
+	return r != nil && r.running && r.dispatched
+}
+
+// teamTurnCancel identifies a dispatched Team Lead turn to cancel on a member.
+// turnID is empty only in the short window between dispatch and
+// StartTeamPrompt returning; the held project gate keeps human turns out of
+// that window, so an empty-ID cancel can only hit the Team turn.
+type teamTurnCancel struct {
+	memberID string
+	turnID   string
+}
+
+// claimedTeamTurnCancelLocked returns the cancel target for m's dispatched
+// Team Lead turn, if any. Callers must hold tc.mu.
+func claimedTeamTurnCancelLocked(memberID string, m *memberLease) (teamTurnCancel, bool) {
+	if m == nil || !m.activeTurn.claimedTeamTurn() {
+		return teamTurnCancel{}, false
+	}
+	return teamTurnCancel{memberID: memberID, turnID: m.activeTurn.turnID}, true
+}
+
+// cancelClaimedTeamTurns cancels each dispatched Team Lead turn by ID so a
+// human-initiated turn that started later on the same member is never hit.
+func (tc *teamCoordinator) cancelClaimedTeamTurns(targets []teamTurnCancel) {
+	for _, t := range targets {
+		if ms, err := tc.srv.lookupSession(t.memberID); err == nil {
+			ms.CancelTurn(t.turnID)
+		}
+	}
+}
+
 type teamState struct {
 	teamID                 string
 	leadID                 string
@@ -180,6 +225,11 @@ type teamState struct {
 	members                map[string]*memberLease // keyed by memberSessionID
 	savedMemberMeta        map[string]session.TeamMemberSnapshot
 	pendingRestoreIDs      []string
+	pausing                bool
+	pauseNote              string
+	pauseSnap              *session.TeamPauseSnapshot
+	pendingResults         []session.TeamPendingResultSnapshot
+	drainCancel            context.CancelFunc
 	notifyCh               chan struct{}
 }
 
@@ -196,7 +246,8 @@ func (ts *teamState) broadcastLocked() {
 // Lock ordering invariant: mu is a pure leaf mutex. Never acquire managedSession.opMu,
 // Server.mu, or perform disk/network I/O while holding mu.
 type teamCoordinator struct {
-	srv *Server
+	srv    *Server
+	bootID string
 
 	mu               sync.Mutex
 	genSeq           uint64
@@ -210,6 +261,7 @@ type teamCoordinator struct {
 func newTeamCoordinator(srv *Server) *teamCoordinator {
 	return &teamCoordinator{
 		srv:              srv,
+		bootID:           newDaemonBootID(),
 		teams:            make(map[string]*teamState),
 		leasedBy:         make(map[string]*memberLease),
 		projectLocks:     make(map[string]string),
@@ -252,9 +304,34 @@ func (c *sessionTeamController) DeactivateLead(ctx context.Context) error {
 	return c.srv.team.DeactivateLead(ctx, ms)
 }
 
+func (c *sessionTeamController) DetachForSessionSwitch() {
+	ms := c.session()
+	if ms == nil {
+		return
+	}
+	c.srv.team.OnSessionClosing(ms.id)
+}
+
+func (c *sessionTeamController) ReloadAfterSessionSwitch(ctx context.Context) error {
+	ms := c.session()
+	if ms == nil {
+		return agent.ErrNoTeamController
+	}
+	if err := c.srv.team.EnsureLeadInitialized(ctx, ms); err != nil {
+		return err
+	}
+	c.srv.team.RestorePersistedMembers(ctx, ms)
+	return nil
+}
+
 func (c *sessionTeamController) IsLeasedMember() bool {
 	ms := c.session()
 	return ms != nil && c.srv.team.IsLeased(ms.id)
+}
+
+func (c *sessionTeamController) IsLeadBusyForMember() bool {
+	ms := c.session()
+	return ms != nil && c.srv.team.IsLeadBusyForMember(ms.id)
 }
 
 func (c *sessionTeamController) LeasedByTitle() string {
@@ -425,6 +502,248 @@ func (tc *teamCoordinator) IsLeased(sessionID string) bool {
 	return ok
 }
 
+// IsLeadBusy reports whether leadID is actively working: either the Team Lead
+// itself has an active turn, it is draining toward a Pause boundary, or any of
+// its leased Team Members has a Team-Lead-dispatched turn running or queued.
+// Never holds tc.mu while inspecting managedSession state.
+func (tc *teamCoordinator) IsLeadBusy(leadID string) bool {
+	if tc == nil || leadID == "" {
+		return false
+	}
+	tc.mu.Lock()
+	ts := tc.teams[leadID]
+	if ts == nil || !ts.active {
+		tc.mu.Unlock()
+		return false
+	}
+	if ts.pausing || hasInFlightMembersLocked(ts) {
+		tc.mu.Unlock()
+		return true
+	}
+	// Also treat a member waiting on an ask_user question during a Team Lead
+	// turn as Team Lead busy (activeTurn.running is true).
+	for _, m := range ts.members {
+		if m.activeTurn != nil && m.activeTurn.running {
+			tc.mu.Unlock()
+			return true
+		}
+	}
+	tc.mu.Unlock()
+
+	if leadMS, err := tc.srv.lookupSession(leadID); err == nil && leadMS != nil {
+		return leadMS.HasActiveTurn()
+	}
+	return false
+}
+
+// IsLeadBusyForMember reports whether memberID is leased by a Team Lead that is
+// currently busy. Returns false for unleased chats or when Team Lead is idle/paused.
+func (tc *teamCoordinator) IsLeadBusyForMember(memberID string) bool {
+	if tc == nil || memberID == "" {
+		return false
+	}
+	tc.mu.Lock()
+	lease := tc.leasedBy[memberID]
+	leadID := ""
+	if lease != nil {
+		leadID = lease.leadID
+	}
+	tc.mu.Unlock()
+	if leadID == "" {
+		return false
+	}
+	return tc.IsLeadBusy(leadID)
+}
+
+// IsTeamTurnActive reports whether memberID currently runs a turn dispatched
+// by its owning Team Lead. A wait=false send still queued behind a
+// human-initiated turn does not count: the human keeps Stop and ask_user
+// control of their own turn until the Team turn actually claims the session.
+func (tc *teamCoordinator) IsTeamTurnActive(memberID string) bool {
+	if tc == nil || memberID == "" {
+		return false
+	}
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	lease := tc.leasedBy[memberID]
+	return lease != nil && lease.activeTurn.claimedTeamTurn()
+}
+
+// OwnsTeamTurn reports whether turnID on memberID belongs to a dispatched Team
+// Lead turn. An empty turnID, or a dispatched turn whose ID is not recorded
+// yet, is treated as owned so callers fail closed. A human turn that ended
+// right before a Team turn started has a different ID and is not owned.
+func (tc *teamCoordinator) OwnsTeamTurn(memberID, turnID string) bool {
+	if tc == nil || memberID == "" {
+		return false
+	}
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	lease := tc.leasedBy[memberID]
+	if lease == nil || !lease.activeTurn.claimedTeamTurn() {
+		return false
+	}
+	recID := lease.activeTurn.turnID
+	return turnID == "" || recID == "" || recID == turnID
+}
+
+// MarkMemberUserConfigured records that the human explicitly customized a
+// leased Team Member's per-chat model, Orchestrator, mode routes, or system
+// prompt so future team_configure_member calls leave those fields untouched.
+func (tc *teamCoordinator) MarkMemberUserConfigured(memberID string) {
+	if tc == nil || memberID == "" {
+		return
+	}
+	var leadID string
+	tc.mu.Lock()
+	if lease := tc.leasedBy[memberID]; lease != nil && !lease.userConfigured {
+		lease.userConfigured = true
+		leadID = lease.leadID
+		if ts := tc.teams[leadID]; ts != nil {
+			key := lease.recordID
+			if key == "" {
+				key = lease.memberID
+			}
+			ts.savedMemberMeta[key] = memberSnapshotFromLease(lease)
+		}
+	}
+	tc.mu.Unlock()
+	if leadID != "" {
+		if leadMS, err := tc.srv.lookupSession(leadID); err == nil {
+			tc.persistTeamState(leadMS)
+		}
+	}
+}
+
+// TryAcquireHumanWorkspaceGate non-blockingly claims the per-workspace turn
+// gate for a human-initiated mutating turn inside a workspace that has an
+// active Team Lead roster so a waking Team Lead waits cleanly until the human
+// turn finishes. ModeAsk, ModeTeamLead, and /btw side questions never need the
+// write gate.
+func (tc *teamCoordinator) TryAcquireHumanWorkspaceGate(ms *managedSession) (func(), error) {
+	if tc == nil || ms == nil || ms.isSideQuestion() || ms.eng == nil || ms.eng.Runner == nil {
+		return nil, nil
+	}
+	mode := ms.eng.Runner.InteractionMode()
+	if mode == modes.ModeAsk || mode == modes.ModeTeamLead {
+		return nil, nil
+	}
+	wsKey := ms.workspaceKey()
+	if wsKey == "" {
+		return nil, nil
+	}
+
+	tc.mu.Lock()
+	lockLeadID := tc.projectLocks[wsKey]
+	if lockLeadID == "" {
+		tc.mu.Unlock()
+		return nil, nil
+	}
+	gate := tc.projectTurnGates[wsKey]
+	if gate == nil {
+		gate = make(chan struct{}, 1)
+		tc.projectTurnGates[wsKey] = gate
+	}
+	tc.mu.Unlock()
+
+	if tc.IsLeadBusy(lockLeadID) {
+		return nil, tc.CheckHumanPromptAllowed(ms)
+	}
+
+	select {
+	case gate <- struct{}{}:
+	default:
+		if tc.IsLeadBusy(lockLeadID) {
+			return nil, tc.CheckHumanPromptAllowed(ms)
+		}
+		return nil, &jsonrpc.RPCError{
+			Code:    protocol.ErrCodeTurnInProgress,
+			Message: "another chat in this team project currently has an active turn; wait for it to finish",
+		}
+	}
+
+	tc.mu.Lock()
+	tc.projectActiveSID[wsKey] = ms.id
+	tc.mu.Unlock()
+
+	return func() {
+		tc.mu.Lock()
+		if tc.projectActiveSID[wsKey] == ms.id {
+			delete(tc.projectActiveSID, wsKey)
+		}
+		tc.mu.Unlock()
+		select {
+		case <-gate:
+		default:
+		}
+	}, nil
+}
+
+// OnSessionTurnStateChanged fans out deduplicated EventStatus updates to all
+// leased Team Members and granted workspaces whenever a Team Lead's active
+// state transitions so LeadBusy and ProjectLockedBy stay live across clients.
+func (tc *teamCoordinator) OnSessionTurnStateChanged(sessionID string) {
+	if tc == nil || sessionID == "" {
+		return
+	}
+	var memberIDs []string
+	var wsKeys []string
+	wsSeen := make(map[string]bool)
+
+	tc.mu.Lock()
+	if ts := tc.teams[sessionID]; ts != nil && ts.active {
+		for mid, m := range ts.members {
+			memberIDs = append(memberIDs, mid)
+			if m.wsKey != "" && !wsSeen[m.wsKey] {
+				wsSeen[m.wsKey] = true
+				wsKeys = append(wsKeys, m.wsKey)
+			}
+		}
+		for wsKey, holder := range tc.projectLocks {
+			if holder == sessionID && !wsSeen[wsKey] {
+				wsSeen[wsKey] = true
+				wsKeys = append(wsKeys, wsKey)
+			}
+		}
+	}
+	tc.mu.Unlock()
+
+	if len(memberIDs) == 0 && len(wsKeys) == 0 {
+		return
+	}
+
+	emitted := make(map[string]bool, len(memberIDs)+4)
+	emitted[sessionID] = true
+	for _, id := range memberIDs {
+		if id == "" || emitted[id] {
+			continue
+		}
+		emitted[id] = true
+		if ms, err := tc.srv.lookupSession(id); err == nil {
+			ms.emitCurrentStatus()
+		}
+	}
+	if len(wsKeys) == 0 {
+		return
+	}
+	wsSet := make(map[string]bool, len(wsKeys))
+	for _, k := range wsKeys {
+		wsSet[k] = true
+	}
+	tc.srv.mu.Lock()
+	var list []*managedSession
+	for _, ms := range tc.srv.sessions {
+		if ms != nil && !emitted[ms.id] && wsSet[ms.workspaceKey()] {
+			emitted[ms.id] = true
+			list = append(list, ms)
+		}
+	}
+	tc.srv.mu.Unlock()
+	for _, ms := range list {
+		ms.emitCurrentStatus()
+	}
+}
+
 // LeasedByTitle returns the owning Team Lead's live title (or session ID) when
 // memberID is leased.
 func (tc *teamCoordinator) LeasedByTitle(memberID string) string {
@@ -476,9 +795,11 @@ func (tc *teamCoordinator) SummaryBadges(sessionID string) (isLead bool, leasedB
 	return isLead, leasedByID, memberName
 }
 
-// CheckHumanPromptAllowed enforces both the spectator lock on leased Team
-// Members and the Project Mutex on unleased sibling sessions (allowing read-only
-// Ask mode and /btw side questions while blocking mutating turns).
+// CheckHumanPromptAllowed enforces cooperative Team Lead locking on leased Team
+// Members and unleased sibling sessions: while Team Lead is actively working
+// (LeadBusy == true), mutating human prompts are blocked (Ask mode on siblings
+// and /btw everywhere remain open); when Team Lead is idle or paused, humans
+// can prompt directly without detaching.
 func (tc *teamCoordinator) CheckHumanPromptAllowed(ms *managedSession) error {
 	if tc == nil || ms == nil {
 		return nil
@@ -489,24 +810,34 @@ func (tc *teamCoordinator) CheckHumanPromptAllowed(ms *managedSession) error {
 	wsKey := ms.workspaceKey()
 	tc.mu.Lock()
 	lease := tc.leasedBy[ms.id]
+	leaseLeadID := ""
+	if lease != nil {
+		leaseLeadID = lease.leadID
+	}
 	lockLeadID := tc.projectLocks[wsKey]
 	tc.mu.Unlock()
 
-	if lease != nil {
-		title := tc.leadTitle(lease.leadID)
+	if leaseLeadID != "" {
+		if !tc.IsLeadBusy(leaseLeadID) {
+			return nil
+		}
+		title := tc.leadTitle(leaseLeadID)
 		return &jsonrpc.RPCError{
 			Code:    protocol.ErrCodePermissionDenied,
-			Message: fmt.Sprintf("session is controlled by Team Lead %q — click Take Over or run /takeover to resume manual input", title),
+			Message: fmt.Sprintf("Team Lead %q is actively working — wait for it to pause/finish, use /btw, or click Detach from Team", title),
 		}
 	}
 	if lockLeadID != "" && lockLeadID != ms.id {
+		if !tc.IsLeadBusy(lockLeadID) {
+			return nil
+		}
 		if ms.eng != nil && ms.eng.Runner != nil && ms.eng.Runner.InteractionMode() == modes.ModeAsk {
 			return nil
 		}
 		title := tc.leadTitle(lockLeadID)
 		return &jsonrpc.RPCError{
 			Code:    protocol.ErrCodePermissionDenied,
-			Message: fmt.Sprintf("project is write-locked by Team Lead %q (Ask mode and /btw remain available; click Unlock Project to take control)", title),
+			Message: fmt.Sprintf("project is write-locked while Team Lead %q is actively working (Ask mode and /btw remain available; wait for pause/finish or click Unlock Project)", title),
 		}
 	}
 	return nil
@@ -514,8 +845,9 @@ func (tc *teamCoordinator) CheckHumanPromptAllowed(ms *managedSession) error {
 
 // CheckProjectWriteAllowed blocks mutating operations (plan/respond, rewind,
 // changes/reject, changes/undo, !bang, mutating slash ops) on both leased
-// members and unleased sibling chats in a project write-locked by a Team Lead,
-// with no ModeAsk exemption.
+// members and unleased sibling chats while the owning Team Lead is actively
+// working, with no ModeAsk exemption. When Team Lead is idle or paused, writes
+// are allowed.
 func (tc *teamCoordinator) CheckProjectWriteAllowed(ms *managedSession) error {
 	if tc == nil || ms == nil {
 		return nil
@@ -523,28 +855,38 @@ func (tc *teamCoordinator) CheckProjectWriteAllowed(ms *managedSession) error {
 	wsKey := ms.workspaceKey()
 	tc.mu.Lock()
 	lease := tc.leasedBy[ms.id]
+	leaseLeadID := ""
+	if lease != nil {
+		leaseLeadID = lease.leadID
+	}
 	lockLeadID := tc.projectLocks[wsKey]
 	tc.mu.Unlock()
 
-	if lease != nil {
-		title := tc.leadTitle(lease.leadID)
+	if leaseLeadID != "" {
+		if !tc.IsLeadBusy(leaseLeadID) {
+			return nil
+		}
+		title := tc.leadTitle(leaseLeadID)
 		return &jsonrpc.RPCError{
 			Code:    protocol.ErrCodePermissionDenied,
-			Message: fmt.Sprintf("session is controlled by Team Lead %q — click Take Over or run /takeover first", title),
+			Message: fmt.Sprintf("Team Lead %q is actively working — wait for it to pause/finish or click Detach from Team first", title),
 		}
 	}
 	if lockLeadID != "" && lockLeadID != ms.id {
+		if !tc.IsLeadBusy(lockLeadID) {
+			return nil
+		}
 		title := tc.leadTitle(lockLeadID)
 		return &jsonrpc.RPCError{
 			Code:    protocol.ErrCodePermissionDenied,
-			Message: fmt.Sprintf("project is write-locked by Team Lead %q (click Unlock Project to take control)", title),
+			Message: fmt.Sprintf("project is write-locked while Team Lead %q is actively working (wait for pause/finish or click Unlock Project)", title),
 		}
 	}
 	return nil
 }
 
-// CheckHumanMutationAllowed blocks mode, model, prompt-preset, plan-respond,
-// and rewind mutations on a leased session unless the human takes over first.
+// CheckHumanMutationAllowed blocks Team-Lead-only lifecycle actions (such as
+// session/pause and session/resume_paused) on a leased Team Member session.
 func (tc *teamCoordinator) CheckHumanMutationAllowed(ms *managedSession) error {
 	if tc == nil || ms == nil {
 		return nil
@@ -558,7 +900,7 @@ func (tc *teamCoordinator) CheckHumanMutationAllowed(ms *managedSession) error {
 	title := tc.leadTitle(lease.leadID)
 	return &jsonrpc.RPCError{
 		Code:    protocol.ErrCodePermissionDenied,
-		Message: fmt.Sprintf("session is controlled by Team Lead %q — click Take Over or run /takeover first", title),
+		Message: fmt.Sprintf("this chat is attached to Team Lead %q — pause/resume applies to the Team Lead chat, or click Detach from Team first", title),
 	}
 }
 
@@ -670,12 +1012,21 @@ func (tc *teamCoordinator) EnsureLeadInitialized(_ context.Context, leadMS *mana
 			requirePlanBeforeEdits: reqPlan,
 			allowCreateMembers:     allowCreate,
 			maxMemberTurns:         maxTurns,
+			memberTurnsUsed:        0,
 			grants:                 make(map[string]teamGrant),
 			members:                make(map[string]*memberLease),
 			savedMemberMeta:        make(map[string]session.TeamMemberSnapshot),
 			notifyCh:               make(chan struct{}),
 		}
 		if persisted != nil {
+			ts.memberTurnsUsed = persisted.MemberTurnsUsed
+			if persisted.Pause != nil {
+				pCopy := *persisted.Pause
+				ts.pauseSnap = &pCopy
+			}
+			if len(persisted.PendingResults) > 0 {
+				ts.pendingResults = append([]session.TeamPendingResultSnapshot(nil), persisted.PendingResults...)
+			}
 			for _, g := range persisted.Grants {
 				ws, err := tc.srv.resolveWorkspaceArg(g.HostID, g.Root, "grantRoot")
 				if err != nil {
@@ -721,6 +1072,11 @@ func (tc *teamCoordinator) EnsureLeadInitialized(_ context.Context, leadMS *mana
 			tc.persistTeamState(leadMS)
 		}
 		tc.refreshLeadRosterPrompt(leadMS)
+	}
+	if leadMS.eng != nil && leadMS.eng.Runner != nil {
+		leadMS.eng.Runner.SetPauseDrainHook(func(dCtx context.Context, emit func(ui.StreamEvent)) error {
+			return tc.DrainForPause(dCtx, leadMS, emit)
+		})
 	}
 	return nil
 }
@@ -920,7 +1276,16 @@ func (tc *teamCoordinator) restorePersistedMembers(
 			teamScratchRel:   scratchRel,
 			planApproved:     saved.PlanApproved,
 			approvedPlanPath: saved.ApprovedPlanPath,
+			adopted:          saved.Adopted,
+			userConfigured:   saved.UserConfigured || saved.Adopted,
 			leaseGen:         tc.genSeq,
+		}
+		if saved.PendingQuestion != nil {
+			qCopy := *saved.PendingQuestion
+			if len(qCopy.Options) > 0 {
+				qCopy.Options = append([]string(nil), qCopy.Options...)
+			}
+			lease.savedQuestion = &qCopy
 		}
 		ts.members[handleID] = lease
 		ts.savedMemberMeta[recID] = memberSnapshotFromLease(lease)
@@ -956,7 +1321,7 @@ func memberSnapshotFromLease(m *memberLease) session.TeamMemberSnapshot {
 	if sid == "" {
 		sid = m.memberID
 	}
-	return session.TeamMemberSnapshot{
+	snap := session.TeamMemberSnapshot{
 		SessionID:        sid,
 		Name:             m.name,
 		Description:      m.description,
@@ -964,7 +1329,24 @@ func memberSnapshotFromLease(m *memberLease) session.TeamMemberSnapshot {
 		Root:             m.root,
 		PlanApproved:     m.planApproved,
 		ApprovedPlanPath: m.approvedPlanPath,
+		Adopted:          m.adopted,
+		UserConfigured:   m.userConfigured,
 	}
+	if m.activeTurn != nil && m.activeTurn.question != nil {
+		q := m.activeTurn.question
+		snap.PendingQuestion = &session.TeamQuestionSnapshot{
+			Question:    q.Question,
+			Options:     append([]string(nil), q.Options...),
+			Recommended: q.Recommended,
+		}
+	} else if m.savedQuestion != nil {
+		qCopy := *m.savedQuestion
+		if len(qCopy.Options) > 0 {
+			qCopy.Options = append([]string(nil), qCopy.Options...)
+		}
+		snap.PendingQuestion = &qCopy
+	}
+	return snap
 }
 
 // DeactivateLead releases all leased members, marks teamState inactive in
@@ -980,8 +1362,14 @@ func (tc *teamCoordinator) DeactivateLead(ctx context.Context, leadMS *managedSe
 	}
 	changed := false
 	tc.mu.Lock()
-	if ts := tc.teams[leadMS.id]; ts != nil && ts.active {
+	if ts := tc.teams[leadMS.id]; ts != nil && (ts.active || ts.pausing || ts.pauseSnap != nil || len(ts.pendingResults) > 0 || ts.drainCancel != nil) {
+		cancelTeamDrainLocked(ts)
 		ts.active = false
+		ts.pausing = false
+		ts.pauseNote = ""
+		ts.pauseSnap = nil
+		ts.pendingResults = nil
+		ts.broadcastLocked()
 		changed = true
 	}
 	tc.mu.Unlock()
@@ -1013,9 +1401,36 @@ func (tc *teamCoordinator) persistTeamState(leadMS *managedSession) {
 		Active:                 &active,
 		RequirePlanBeforeEdits: ts.requirePlanBeforeEdits,
 		AllowCreateMembers:     &allowCreate,
+		MemberTurnsUsed:        ts.memberTurnsUsed,
 		Grants:                 make([]session.TeamGrantSnapshot, 0, len(ts.grants)),
 		MemberSessionIDs:       make([]string, 0, len(ts.members)),
 		Members:                make([]session.TeamMemberSnapshot, 0, len(ts.members)+len(ts.savedMemberMeta)),
+	}
+	if ts.pauseSnap != nil {
+		pCopy := *ts.pauseSnap
+		snap.Pause = &pCopy
+	}
+	if len(ts.pendingResults) > 0 {
+		snap.PendingResults = append([]session.TeamPendingResultSnapshot(nil), ts.pendingResults...)
+	}
+	for _, m := range ts.members {
+		if m.activeTurn != nil && !m.activeTurn.running && !m.activeTurn.reported {
+			recID := m.recordID
+			if recID == "" {
+				recID = m.memberID
+			}
+			snap.PendingResults = append(snap.PendingResults, session.TeamPendingResultSnapshot{
+				MemberSessionID: recID,
+				MemberName:      m.name,
+				Outcome:         m.activeTurn.outcome,
+				Response:        m.activeTurn.response,
+				TurnError:       m.activeTurn.turnErr,
+				SpillPath:       m.activeTurn.spillPath,
+				ChangedFiles:    append([]string(nil), m.activeTurn.changedFiles...),
+				PlanPath:        m.activeTurn.planPath,
+				PlanSHA256:      m.activeTurn.planSHA256,
+			})
+		}
 	}
 	for _, g := range ts.grants {
 		snap.Grants = append(snap.Grants, session.TeamGrantSnapshot{
@@ -1500,8 +1915,9 @@ func (tc *teamCoordinator) createOrAttachMember(ctx context.Context, leadMS *man
 		memberMS = opened
 		createdNew = true
 	} else {
-		// Adopted session: apply mode/model/Orchestrator/prompt adjustments under member's opMu.
-		if err := applyMemberConfiguration(ctx, memberMS, parsedMode, req.Orchestrator, req.Provider, req.Model, req.ModeRoutes, req.SystemPrompt); err != nil {
+		// Adopted session: preserve the user's model, Orchestrator routing, and
+		// system prompt; adjust only interaction mode when needed for plan gate.
+		if err := applyMemberConfiguration(ctx, memberMS, parsedMode, nil, "", "", nil, ""); err != nil {
 			return agent.TeamMemberInfo{}, err
 		}
 	}
@@ -1548,6 +1964,8 @@ func (tc *teamCoordinator) createOrAttachMember(ctx context.Context, leadMS *man
 		hostID:         ws.HostID,
 		root:           ws.Root,
 		teamScratchRel: scratchRel,
+		adopted:        adoptID != "",
+		userConfigured: adoptID != "",
 		leaseGen:       tc.genSeq,
 	}
 	ts.members[memberMS.id] = lease
@@ -1574,22 +1992,36 @@ func (tc *teamCoordinator) createOrAttachMember(ctx context.Context, leadMS *man
 	return info, nil
 }
 
-// ConfigureMember updates an idle leased member's mode, plan approval, or
-// per-chat Orchestrator/model routing.
+// ConfigureMember updates a leased member's mode, plan approval, or (for
+// Team-Lead-created, non-user-configured members) per-chat Orchestrator/model
+// routing. If a human-initiated turn is currently finishing on memberMS, it
+// waits cleanly (cancellable via ctx) before reconfiguring.
 func (tc *teamCoordinator) ConfigureMember(ctx context.Context, leadMS *managedSession, req agent.TeamConfigureMemberReq) (agent.TeamMemberInfo, error) {
 	lease, memberMS, reqPlan, err := tc.lookupOwnedMember(leadMS.id, req.MemberID)
 	if err != nil {
 		return agent.TeamMemberInfo{}, err
 	}
-	if memberMS.HasActiveTurn() {
-		return agent.TeamMemberInfo{}, fmt.Errorf("member %q has a turn in progress; wait for completion or stop it before reconfiguring", lease.name)
-	}
 	tc.mu.Lock()
-	queuedOrRunning := lease.activeTurn != nil && lease.activeTurn.running
+	teamTurnRunning := lease.activeTurn != nil && lease.activeTurn.running
+	gen := lease.leaseGen
 	tc.mu.Unlock()
-	if queuedOrRunning {
-		return agent.TeamMemberInfo{}, fmt.Errorf("member %q has a turn in progress or queued; wait for completion or stop it before reconfiguring", lease.name)
+	if teamTurnRunning {
+		return agent.TeamMemberInfo{}, fmt.Errorf("member %q has a Team Lead turn in progress or queued; call team_wait or stop it before reconfiguring", lease.name)
 	}
+	if memberMS.HasActiveTurn() {
+		if err := memberMS.WaitForTurnIdle(ctx); err != nil {
+			return agent.TeamMemberInfo{}, err
+		}
+	}
+
+	tc.mu.Lock()
+	if tc.leasedBy[memberMS.id] != lease || lease.leaseGen != gen {
+		tc.mu.Unlock()
+		return agent.TeamMemberInfo{}, fmt.Errorf("member %q was detached from the team while waiting for its turn to finish", lease.name)
+	}
+	userManagedConfig := lease.adopted || lease.userConfigured
+	alreadyApproved := lease.planApproved && !req.NewTask
+	tc.mu.Unlock()
 
 	targetMode := memberMS.eng.Runner.InteractionMode()
 	if rawMode := strings.TrimSpace(req.Mode); rawMode != "" {
@@ -1623,15 +2055,28 @@ func (tc *teamCoordinator) ConfigureMember(ctx context.Context, leadMS *managedS
 		approvedSHA = hex.EncodeToString(sum[:])
 	}
 
-	tc.mu.Lock()
-	alreadyApproved := lease.planApproved && !req.NewTask
-	tc.mu.Unlock()
-
 	if (targetMode == modes.ModeAgent || targetMode == modes.ModeDebug) && reqPlan && !alreadyApproved && !approveRequested {
 		return agent.TeamMemberInfo{}, fmt.Errorf("plan approval required before switching member %q to %s: keep member in 'plan' mode to write a plan under docs/plans/ or .sagittarius/team/, inspect the file, and call team_configure_member with approve_plan_path", lease.name, targetMode.String())
 	}
 
-	if err := applyMemberConfiguration(ctx, memberMS, targetMode, req.Orchestrator, req.Provider, req.Model, req.ModeRoutes, req.SystemPrompt); err != nil {
+	reqOrch := req.Orchestrator
+	reqProv := req.Provider
+	reqModel := req.Model
+	reqRoutes := req.ModeRoutes
+	reqSysPrompt := req.SystemPrompt
+	ignoredUserConfig := false
+	if userManagedConfig {
+		if reqOrch != nil || strings.TrimSpace(reqProv) != "" || strings.TrimSpace(reqModel) != "" || len(reqRoutes) > 0 || strings.TrimSpace(reqSysPrompt) != "" {
+			ignoredUserConfig = true
+			reqOrch = nil
+			reqProv = ""
+			reqModel = ""
+			reqRoutes = nil
+			reqSysPrompt = ""
+		}
+	}
+
+	if err := applyMemberConfiguration(ctx, memberMS, targetMode, reqOrch, reqProv, reqModel, reqRoutes, reqSysPrompt); err != nil {
 		return agent.TeamMemberInfo{}, err
 	}
 
@@ -1677,7 +2122,11 @@ func (tc *teamCoordinator) ConfigureMember(ctx context.Context, leadMS *managedS
 	}
 	leadMS.emitCurrentStatus()
 	memberMS.emitCurrentStatus()
-	return tc.memberInfoSnapshot(memberMS, lease), nil
+	info := tc.memberInfoSnapshot(memberMS, lease)
+	if ignoredUserConfig {
+		info.Note = "model, orchestrator, and system_prompt are managed by the user on this member and were left unchanged"
+	}
+	return info, nil
 }
 
 func (tc *teamCoordinator) UpdateMemberMeta(leadMS *managedSession, memberID, rawName string, rawDesc *string) error {
@@ -1735,8 +2184,6 @@ func (tc *teamCoordinator) Send(ctx context.Context, leadMS *managedSession, req
 		return agent.TeamSendResult{}, fmt.Errorf("team_send requires non-empty prompt (or interaction_id + answer)")
 	}
 
-	curMode := memberMS.eng.Runner.InteractionMode()
-	memberActiveTurn := memberMS.HasActiveTurn()
 	tc.mu.Lock()
 	ts := tc.teams[leadMS.id]
 	if ts == nil {
@@ -1748,8 +2195,7 @@ func (tc *teamCoordinator) Send(ctx context.Context, leadMS *managedSession, req
 		tc.mu.Unlock()
 		return agent.TeamSendResult{}, fmt.Errorf("team member turn cap reached (%d/%d turns used); summarize progress and check in with the user", used, capTurns)
 	}
-	alreadyRunning := memberActiveTurn || (lease.activeTurn != nil && lease.activeTurn.running)
-	planOK := !reqPlan || lease.planApproved || (curMode != modes.ModeAgent && curMode != modes.ModeDebug)
+	teamTurnRunning := lease.activeTurn != nil && lease.activeTurn.running
 	gen := lease.leaseGen
 	wsKey := lease.wsKey
 	gate := tc.projectTurnGates[wsKey]
@@ -1759,11 +2205,8 @@ func (tc *teamCoordinator) Send(ctx context.Context, leadMS *managedSession, req
 	}
 	tc.mu.Unlock()
 
-	if alreadyRunning {
-		return agent.TeamSendResult{}, fmt.Errorf("member %q already has an active or queued turn", lease.name)
-	}
-	if !planOK {
-		return agent.TeamSendResult{}, fmt.Errorf("member %q is in %s mode without an approved plan; switch it to 'plan' or 'ask' mode via team_configure_member first", lease.name, curMode.String())
+	if teamTurnRunning {
+		return agent.TeamSendResult{}, fmt.Errorf("member %q already has an active or queued Team Lead turn; call team_wait first", lease.name)
 	}
 
 	inlineImgs, err := loadMemberPromptImages(memberMS, req.Images)
@@ -1789,7 +2232,7 @@ func (tc *teamCoordinator) Send(ctx context.Context, leadMS *managedSession, req
 			gen:       gen,
 			startedAt: time.Now(),
 			running:   true,
-			mode:      curMode.String(),
+			mode:      memberMS.eng.Runner.InteractionMode().String(),
 			provider:  memberMS.eng.Runner.ActiveProviderID(),
 			model:     memberMS.eng.Runner.Model(),
 		}
@@ -1807,9 +2250,25 @@ func (tc *teamCoordinator) Send(ctx context.Context, leadMS *managedSession, req
 		lease.activeTurn = turnRec
 		tc.mu.Unlock()
 		leadMS.emitCurrentStatus()
+		tc.OnSessionTurnStateChanged(leadMS.id)
 
 		go func() {
 			defer qCancel()
+			if err := memberMS.WaitForTurnIdle(qCtx); err != nil {
+				tc.mu.Lock()
+				if tc.leasedBy[memberMS.id] == lease && lease.leaseGen == gen && lease.activeTurn == turnRec {
+					turnRec.running = false
+					turnRec.outcome = "canceled"
+					lease.queuedCancel = nil
+					if ts := tc.teams[leadMS.id]; ts != nil {
+						ts.broadcastLocked()
+					}
+				}
+				tc.mu.Unlock()
+				leadMS.emitCurrentStatus()
+				tc.OnSessionTurnStateChanged(leadMS.id)
+				return
+			}
 			select {
 			case gate <- struct{}{}:
 			case <-qCtx.Done():
@@ -1824,10 +2283,39 @@ func (tc *teamCoordinator) Send(ctx context.Context, leadMS *managedSession, req
 				}
 				tc.mu.Unlock()
 				leadMS.emitCurrentStatus()
+				tc.OnSessionTurnStateChanged(leadMS.id)
 				return
 			}
 
 			releaseOnce := sync.OnceFunc(releaseGateFn)
+			if err := memberMS.WaitForTurnIdle(qCtx); err != nil {
+				tc.mu.Lock()
+				if tc.leasedBy[memberMS.id] == lease && lease.leaseGen == gen && lease.activeTurn == turnRec {
+					turnRec.running = false
+					turnRec.outcome = "canceled"
+					lease.queuedCancel = nil
+					if ts := tc.teams[leadMS.id]; ts != nil {
+						ts.broadcastLocked()
+					}
+				}
+				tc.mu.Unlock()
+				releaseOnce()
+				leadMS.emitCurrentStatus()
+				tc.OnSessionTurnStateChanged(leadMS.id)
+				return
+			}
+
+			// Re-read live mode and plan-gate state after waiting so any human
+			// mode switch during the prior turn cannot bypass RequirePlanBeforeEdits.
+			liveMode := memberMS.eng.Runner.InteractionMode()
+			liveProv := memberMS.eng.Runner.ActiveProviderID()
+			liveModel := memberMS.eng.Runner.Model()
+			startHistLen := len(memberMS.eng.Runner.History())
+			startSnapTurn := 0
+			if sm := memberMS.eng.Runner.Snapshots(); sm != nil {
+				startSnapTurn = sm.CurrentTurn()
+			}
+
 			tc.mu.Lock()
 			if tc.leasedBy[memberMS.id] != lease || lease.leaseGen != gen || qCtx.Err() != nil {
 				if lease.activeTurn == turnRec {
@@ -1841,13 +2329,33 @@ func (tc *teamCoordinator) Send(ctx context.Context, leadMS *managedSession, req
 				tc.mu.Unlock()
 				releaseOnce()
 				leadMS.emitCurrentStatus()
+				tc.OnSessionTurnStateChanged(leadMS.id)
+				return
+			}
+			planOK := !reqPlan || lease.planApproved || (liveMode != modes.ModeAgent && liveMode != modes.ModeDebug)
+			if !planOK {
+				if lease.activeTurn == turnRec {
+					turnRec.running = false
+					turnRec.outcome = "error"
+					turnRec.turnErr = fmt.Sprintf("member %q is in %s mode without an approved plan; switch it to 'plan' or 'ask' mode via team_configure_member first", lease.name, liveMode.String())
+				}
+				lease.queuedCancel = nil
+				if ts := tc.teams[leadMS.id]; ts != nil {
+					ts.broadcastLocked()
+				}
+				tc.mu.Unlock()
+				releaseOnce()
+				leadMS.emitCurrentStatus()
+				tc.OnSessionTurnStateChanged(leadMS.id)
 				return
 			}
 			lease.queuedCancel = nil
-			turnRec.startHistLen = len(memberMS.eng.Runner.History())
-			if sm := memberMS.eng.Runner.Snapshots(); sm != nil {
-				turnRec.startSnapTurn = sm.CurrentTurn()
-			}
+			turnRec.dispatched = true
+			turnRec.mode = liveMode.String()
+			turnRec.provider = liveProv
+			turnRec.model = liveModel
+			turnRec.startHistLen = startHistLen
+			turnRec.startSnapTurn = startSnapTurn
 			tc.projectActiveSID[wsKey] = memberMS.id
 			tc.mu.Unlock()
 
@@ -1871,6 +2379,7 @@ func (tc *teamCoordinator) Send(ctx context.Context, leadMS *managedSession, req
 				tc.mu.Unlock()
 				releaseOnce()
 				leadMS.emitCurrentStatus()
+				tc.OnSessionTurnStateChanged(leadMS.id)
 				return
 			}
 			tc.mu.Lock()
@@ -1884,7 +2393,13 @@ func (tc *teamCoordinator) Send(ctx context.Context, leadMS *managedSession, req
 		return agent.TeamSendResult{Status: "running"}, nil
 	}
 
-	// Synchronous wait=true path: acquire the per-project turn gate directly.
+	// Synchronous wait=true path: wait for any in-flight human turn on memberMS
+	// and acquire the per-project turn gate (cancellable by Team Lead Pause/Stop).
+	if memberMS.HasActiveTurn() {
+		if err := memberMS.WaitForTurnIdle(ctx); err != nil {
+			return agent.TeamSendResult{}, err
+		}
+	}
 	select {
 	case gate <- struct{}{}:
 	case <-ctx.Done():
@@ -1899,29 +2414,54 @@ func (tc *teamCoordinator) Send(ctx context.Context, leadMS *managedSession, req
 		}
 	}()
 
-	// Re-verify lease fencing token after waiting on the project gate.
-	tc.mu.Lock()
-	if tc.leasedBy[memberMS.id] != lease || lease.leaseGen != gen {
-		tc.mu.Unlock()
-		return agent.TeamSendResult{Status: "taken_over_by_user"}, nil
+	if memberMS.HasActiveTurn() {
+		if err := memberMS.WaitForTurnIdle(ctx); err != nil {
+			return agent.TeamSendResult{}, err
+		}
 	}
-	if ts := tc.teams[leadMS.id]; ts != nil {
-		ts.memberTurnsUsed++
-	}
+
+	// Re-read live mode and history snapshot after waiting on human turns / gate.
+	liveMode := memberMS.eng.Runner.InteractionMode()
+	liveProv := memberMS.eng.Runner.ActiveProviderID()
+	liveModel := memberMS.eng.Runner.Model()
 	startHistLen := len(memberMS.eng.Runner.History())
 	startSnapTurn := 0
 	if sm := memberMS.eng.Runner.Snapshots(); sm != nil {
 		startSnapTurn = sm.CurrentTurn()
 	}
+
+	// Re-verify lease fencing token, turn cap, and plan-gate after waiting.
+	tc.mu.Lock()
+	if tc.leasedBy[memberMS.id] != lease || lease.leaseGen != gen {
+		tc.mu.Unlock()
+		return agent.TeamSendResult{Status: "taken_over_by_user"}, nil
+	}
+	ts = tc.teams[leadMS.id]
+	if ts == nil {
+		tc.mu.Unlock()
+		return agent.TeamSendResult{}, fmt.Errorf("team lead session is not active")
+	}
+	if ts.maxMemberTurns > 0 && ts.memberTurnsUsed >= ts.maxMemberTurns {
+		used, capTurns := ts.memberTurnsUsed, ts.maxMemberTurns
+		tc.mu.Unlock()
+		return agent.TeamSendResult{}, fmt.Errorf("team member turn cap reached (%d/%d turns used); summarize progress and check in with the user", used, capTurns)
+	}
+	planOK := !reqPlan || lease.planApproved || (liveMode != modes.ModeAgent && liveMode != modes.ModeDebug)
+	if !planOK {
+		tc.mu.Unlock()
+		return agent.TeamSendResult{}, fmt.Errorf("member %q is in %s mode without an approved plan; switch it to 'plan' or 'ask' mode via team_configure_member first", lease.name, liveMode.String())
+	}
+	ts.memberTurnsUsed++
 	turnRec := &memberTurnRecord{
 		gen:           gen,
 		startedAt:     time.Now(),
 		startHistLen:  startHistLen,
 		startSnapTurn: startSnapTurn,
 		running:       true,
-		mode:          curMode.String(),
-		provider:      memberMS.eng.Runner.ActiveProviderID(),
-		model:         memberMS.eng.Runner.Model(),
+		dispatched:    true,
+		mode:          liveMode.String(),
+		provider:      liveProv,
+		model:         liveModel,
 	}
 	lease.activeTurn = turnRec
 	tc.projectActiveSID[wsKey] = memberMS.id
@@ -1961,19 +2501,36 @@ func (tc *teamCoordinator) answerMemberAsk(
 	req agent.TeamSendReq,
 ) (agent.TeamSendResult, error) {
 	askID := strings.TrimSpace(req.InteractionID)
+	ansText := strings.TrimSpace(req.Answer)
+	if ansText == "" {
+		ansText = strings.TrimSpace(req.Prompt)
+	}
 	kind, ok := memberMS.PendingInteractionKind(askID)
 	if !ok || kind != protocol.InteractionAsk {
+		var savedQ *session.TeamQuestionSnapshot
 		tc.mu.Lock()
 		if lease.activeTurn != nil && lease.activeTurn.activeAskID == askID {
 			lease.activeTurn.question = nil
 			lease.activeTurn.activeAskID = ""
 		}
+		if lease.savedQuestion != nil {
+			qCopy := *lease.savedQuestion
+			savedQ = &qCopy
+			lease.savedQuestion = nil
+		}
 		tc.mu.Unlock()
+		// Reboot-safe fallback: if the daemon restarted while paused on a member
+		// ask_user question, the ephemeral interaction_id is gone and the member
+		// is now idle. Dispatch the Team Lead's answer as a normal follow-up turn.
+		if savedQ != nil && !memberMS.HasActiveTurn() && ansText != "" {
+			tc.persistTeamState(leadMS)
+			followUp := req
+			followUp.InteractionID = ""
+			followUp.Answer = ""
+			followUp.Prompt = fmt.Sprintf("Answer to your previous question (%s):\n%s\n\nContinue your task.", savedQ.Question, ansText)
+			return tc.Send(ctx, leadMS, followUp)
+		}
 		return agent.TeamSendResult{}, fmt.Errorf("unknown or already-resolved member question %q", askID)
-	}
-	ansText := strings.TrimSpace(req.Answer)
-	if ansText == "" {
-		ansText = strings.TrimSpace(req.Prompt)
 	}
 	tc.mu.Lock()
 	gen := lease.leaseGen
@@ -1981,6 +2538,7 @@ func (tc *teamCoordinator) answerMemberAsk(
 		lease.activeTurn.question = nil
 		lease.activeTurn.activeAskID = ""
 	}
+	lease.savedQuestion = nil
 	tc.mu.Unlock()
 
 	if err := memberMS.resolveAsk(askID, protocol.AskAnswerPayload{Index: -1, Text: ansText}, "team_lead", false); err != nil {
@@ -2031,7 +2589,15 @@ func (tc *teamCoordinator) awaitSingleMember(
 		select {
 		case <-waitCh:
 		case <-ctx.Done():
-			memberMS.CancelTurn("")
+			tc.mu.Lock()
+			t, ok := teamTurnCancel{}, false
+			if tc.leasedBy[memberMS.id] == lease && lease.leaseGen == gen {
+				t, ok = claimedTeamTurnCancelLocked(memberMS.id, lease)
+			}
+			tc.mu.Unlock()
+			if ok {
+				memberMS.CancelTurn(t.turnID)
+			}
 			return agent.TeamSendResult{}, ctx.Err()
 		}
 	}
@@ -2111,16 +2677,50 @@ func (tc *teamCoordinator) Wait(ctx context.Context, leadMS *managedSession, req
 			items = append(items, item)
 		}
 		doneWaiting := len(watched) == 0 || runningCount == 0 || (!waitAll && readyCount > 0)
+		persistConsumed := false
 		if doneWaiting {
 			for _, m := range activeLeases {
 				if m.activeTurn != nil && !m.activeTurn.running && m.activeTurn.question == nil {
+					if !m.activeTurn.reported {
+						persistConsumed = true
+					}
 					m.activeTurn.reported = true
 				}
+			}
+			if len(ts.pendingResults) > 0 {
+				var remaining []session.TeamPendingResultSnapshot
+				for _, pr := range ts.pendingResults {
+					if len(filterSet) > 0 && !filterSet[strings.ToLower(pr.MemberSessionID)] && !filterSet[strings.ToLower(pr.MemberName)] {
+						remaining = append(remaining, pr)
+						continue
+					}
+					persistConsumed = true
+					items = append(items, agent.TeamWaitItem{
+						MemberID:   pr.MemberSessionID,
+						MemberName: pr.MemberName,
+						Status:     "completed",
+						Response:   pr.Response,
+						DaemonVerified: &agent.DaemonVerifiedTurnFacts{
+							MemberID:       pr.MemberSessionID,
+							MemberName:     pr.MemberName,
+							ChangedFiles:   append([]string(nil), pr.ChangedFiles...),
+							PlanPath:       pr.PlanPath,
+							PlanSHA256:     pr.PlanSHA256,
+							TurnOutcome:    pr.Outcome,
+							TurnError:      pr.TurnError,
+							ReplySpillPath: pr.SpillPath,
+						},
+					})
+				}
+				ts.pendingResults = remaining
 			}
 		}
 		tc.mu.Unlock()
 
 		if doneWaiting {
+			if persistConsumed {
+				tc.persistTeamState(leadMS)
+			}
 			return agent.TeamWaitResult{TimedOut: false, Items: items}, nil
 		}
 
@@ -2163,6 +2763,7 @@ func (tc *teamCoordinator) ReleaseMember(_ context.Context, leadMS *managedSessi
 	releaseAll := strings.EqualFold(ref, "all")
 
 	var targetIDs []string
+	var cancelTargets []teamTurnCancel
 	var affectedWS []string
 	var detachedConfirmIDs []string
 	wsSeen := make(map[string]bool)
@@ -2177,6 +2778,9 @@ func (tc *teamCoordinator) ReleaseMember(_ context.Context, leadMS *managedSessi
 		if releaseAll || mid == ref || strings.EqualFold(m.name, ref) {
 			targetIDs = append(targetIDs, mid)
 			m.cancelQueuedLocked()
+			if t, ok := claimedTeamTurnCancelLocked(mid, m); ok {
+				cancelTargets = append(cancelTargets, t)
+			}
 			if !req.StopOnly {
 				tc.genSeq++
 				m.leaseGen = tc.genSeq
@@ -2202,9 +2806,11 @@ func (tc *teamCoordinator) ReleaseMember(_ context.Context, leadMS *managedSessi
 	if !req.StopOnly {
 		tc.emitDetachedConfirms(leadMS.id, detachedConfirmIDs, "released")
 	}
+	// Only the Team Lead's own dispatched turns are stopped; a human turn on a
+	// cooperatively controlled member keeps running.
+	tc.cancelClaimedTeamTurns(cancelTargets)
 	for _, mid := range targetIDs {
 		if ms, err := tc.srv.lookupSession(mid); err == nil {
-			ms.CancelTurn("")
 			ms.mu.Lock()
 			ms.maybeArmOrphanTimerLocked()
 			ms.mu.Unlock()
@@ -2237,6 +2843,7 @@ func (tc *teamCoordinator) TakeOver(_ context.Context, in protocol.TeamTakeOverP
 		wsKey := ws.Key()
 		var notifyIDs []string
 		var detachedConfirmIDs []string
+		var cancelTargets []teamTurnCancel
 		tc.mu.Lock()
 		leadID := tc.projectLocks[wsKey]
 		if leadID != "" {
@@ -2246,6 +2853,9 @@ func (tc *teamCoordinator) TakeOver(_ context.Context, in protocol.TeamTakeOverP
 				for mid, m := range ts.members {
 					if m.wsKey == wsKey {
 						m.cancelQueuedLocked()
+						if t, ok := claimedTeamTurnCancelLocked(mid, m); ok && in.CancelTurn {
+							cancelTargets = append(cancelTargets, t)
+						}
 						tc.genSeq++
 						m.leaseGen = tc.genSeq
 						detachedConfirmIDs = append(detachedConfirmIDs, m.drainMirroredConfirmsLocked()...)
@@ -2259,14 +2869,12 @@ func (tc *teamCoordinator) TakeOver(_ context.Context, in protocol.TeamTakeOverP
 		}
 		tc.mu.Unlock()
 		tc.emitDetachedConfirms(leadID, detachedConfirmIDs, "takeover")
+		tc.cancelClaimedTeamTurns(cancelTargets)
 		for _, id := range notifyIDs {
 			if id == leadID {
 				continue
 			}
 			if ms, err := tc.srv.lookupSession(id); err == nil {
-				if in.CancelTurn {
-					ms.CancelTurn("")
-				}
 				ms.mu.Lock()
 				ms.maybeArmOrphanTimerLocked()
 				ms.mu.Unlock()
@@ -2291,10 +2899,13 @@ func (tc *teamCoordinator) TakeOver(_ context.Context, in protocol.TeamTakeOverP
 
 	var leadID, wsKey string
 	var detachedConfirmIDs []string
+	var cancelTarget teamTurnCancel
+	hasCancelTarget := false
 	tc.mu.Lock()
 	lease := tc.leasedBy[sid]
 	if lease != nil {
 		lease.cancelQueuedLocked()
+		cancelTarget, hasCancelTarget = claimedTeamTurnCancelLocked(sid, lease)
 		leadID = lease.leadID
 		wsKey = lease.wsKey
 		tc.genSeq++
@@ -2311,8 +2922,10 @@ func (tc *teamCoordinator) TakeOver(_ context.Context, in protocol.TeamTakeOverP
 
 	tc.emitDetachedConfirms(leadID, detachedConfirmIDs, "takeover")
 
-	if in.CancelTurn {
-		ms.CancelTurn("")
+	// CancelTurn on takeover stops only the Team Lead's dispatched turn; a
+	// human turn already running on the member is the user's own work.
+	if in.CancelTurn && hasCancelTarget {
+		ms.CancelTurn(cancelTarget.turnID)
 	}
 	ms.mu.Lock()
 	ms.maybeArmOrphanTimerLocked()
@@ -2445,27 +3058,27 @@ func (tc *teamCoordinator) hostForGrantedWorkspace(ctx context.Context, leadMS *
 }
 
 // OnLeadCancel cascades user Stop / CancelTurn from a Team Lead session down to
-// every active leased Team Member turn.
+// its leased Team Members: queued wait=false sends are dropped and dispatched
+// Team turns are cancelled by ID. Human-initiated turns on cooperatively
+// controlled members are left running (AD-309).
 func (tc *teamCoordinator) OnLeadCancel(leadSessionID string) {
 	if tc == nil || leadSessionID == "" {
 		return
 	}
-	var memberIDs []string
+	var targets []teamTurnCancel
 	tc.mu.Lock()
 	if ts := tc.teams[leadSessionID]; ts != nil {
 		for mid, m := range ts.members {
 			m.cancelQueuedLocked()
-			memberIDs = append(memberIDs, mid)
+			if t, ok := claimedTeamTurnCancelLocked(mid, m); ok {
+				targets = append(targets, t)
+			}
 		}
 		ts.broadcastLocked()
 	}
 	tc.mu.Unlock()
 
-	for _, mid := range memberIDs {
-		if ms, err := tc.srv.lookupSession(mid); err == nil {
-			ms.CancelTurn("")
-		}
-	}
+	tc.cancelClaimedTeamTurns(targets)
 }
 
 // OnMemberAskRequested routes an ask_user prompt on a leased member to its
@@ -2479,7 +3092,9 @@ func (tc *teamCoordinator) OnMemberAskRequested(memberID string, payload protoco
 	lease := tc.leasedBy[memberID]
 	if lease != nil {
 		leadID = lease.leadID
-		if lease.activeTurn != nil {
+		// Only mirror questions raised by a dispatched Team turn; a human turn
+		// on a cooperatively controlled member is answered by the human.
+		if lease.activeTurn.claimedTeamTurn() {
 			opts := make([]string, 0, len(payload.Options))
 			for _, o := range payload.Options {
 				if o.Description != "" {
@@ -2639,7 +3254,8 @@ func (tc *teamCoordinator) OnSessionClosing(sessionID string) {
 	if tc == nil || sessionID == "" {
 		return
 	}
-	var cancelMembers []string
+	var releasedMembers []string
+	var cancelTargets []teamTurnCancel
 	var affectedWS []string
 	var notifySessions []string
 	wsSeen := make(map[string]bool)
@@ -2649,10 +3265,13 @@ func (tc *teamCoordinator) OnSessionClosing(sessionID string) {
 	if ts, ok := tc.teams[sessionID]; ok {
 		for mid, m := range ts.members {
 			m.cancelQueuedLocked()
+			if t, ok := claimedTeamTurnCancelLocked(mid, m); ok {
+				cancelTargets = append(cancelTargets, t)
+			}
 			tc.genSeq++
 			m.leaseGen = tc.genSeq
 			delete(tc.leasedBy, mid)
-			cancelMembers = append(cancelMembers, mid)
+			releasedMembers = append(releasedMembers, mid)
 			notifySessions = append(notifySessions, mid)
 			if !wsSeen[m.wsKey] {
 				wsSeen[m.wsKey] = true
@@ -2668,6 +3287,7 @@ func (tc *teamCoordinator) OnSessionClosing(sessionID string) {
 				}
 			}
 		}
+		cancelTeamDrainLocked(ts)
 		ts.broadcastLocked()
 		delete(tc.teams, sessionID)
 	}
@@ -2702,9 +3322,11 @@ func (tc *teamCoordinator) OnSessionClosing(sessionID string) {
 		}
 	}
 
-	for _, mid := range cancelMembers {
+	// Closing a Team Lead stops only its dispatched Team turns; human turns on
+	// released members keep running.
+	tc.cancelClaimedTeamTurns(cancelTargets)
+	for _, mid := range releasedMembers {
 		if ms, err := tc.srv.lookupSession(mid); err == nil {
-			ms.CancelTurn("")
 			ms.mu.Lock()
 			ms.maybeArmOrphanTimerLocked()
 			ms.mu.Unlock()
@@ -2753,11 +3375,18 @@ func (tc *teamCoordinator) EnrichStatus(ms *managedSession, snap *protocol.Statu
 		allowCreate     bool
 		turnsUsed       int
 		maxTurns        int
+		pauseState      string
+		pauseWaitingOn  string
+		pausedAt        string
+		pauseNote       string
 		grants          []teamGrant
 		memberRefs      []memberRef
 		leasedCopy      *memberLease
 		projectLockLead string
-		activeTurnMap   map[string]string
+		// leasedTeamTurnActive is snapshotted under tc.mu because
+		// activeTurn is a shared pointer mutated by Send/await paths.
+		leasedTeamTurnActive bool
+		activeTurnMap        map[string]string
 	)
 
 	tc.mu.Lock()
@@ -2768,6 +3397,15 @@ func (tc *teamCoordinator) EnrichStatus(ms *managedSession, snap *protocol.Statu
 		allowCreate = ts.allowCreateMembers
 		turnsUsed = ts.memberTurnsUsed
 		maxTurns = ts.maxMemberTurns
+		if ts.pausing {
+			pauseState = teamPauseStatePausing
+			pauseWaitingOn = pauseWaitingSummaryLocked(ts)
+			pauseNote = ts.pauseNote
+		} else if ts.pauseSnap != nil {
+			pauseState = teamPauseStatePaused
+			pausedAt = ts.pauseSnap.PausedAt
+			pauseNote = ts.pauseSnap.Note
+		}
 		grants = make([]teamGrant, 0, len(ts.grants))
 		for _, g := range ts.grants {
 			grants = append(grants, g)
@@ -2784,6 +3422,7 @@ func (tc *teamCoordinator) EnrichStatus(ms *managedSession, snap *protocol.Statu
 	if l := tc.leasedBy[ms.id]; l != nil {
 		cp := *l
 		leasedCopy = &cp
+		leasedTeamTurnActive = l.activeTurn.claimedTeamTurn()
 		if ts := tc.teams[l.leadID]; ts != nil {
 			reqPlan = ts.requirePlanBeforeEdits
 			teamID = ts.teamID
@@ -2804,8 +3443,11 @@ func (tc *teamCoordinator) EnrichStatus(ms *managedSession, snap *protocol.Statu
 			MemberName:             leasedCopy.name,
 			RequirePlanBeforeEdits: reqPlan,
 			PlanApproved:           leasedCopy.planApproved,
+			LeadBusy:               tc.IsLeadBusy(leasedCopy.leadID),
+			TeamTurnActive:         leasedTeamTurnActive,
+			Adopted:                leasedCopy.adopted,
 		}
-	} else if projectLockLead != "" {
+	} else if projectLockLead != "" && tc.IsLeadBusy(projectLockLead) {
 		snap.ProjectLockedBy = &protocol.ProjectLockInfo{
 			LeadSessionID: projectLockLead,
 			LeadTitle:     tc.leadTitle(projectLockLead),
@@ -2869,6 +3511,8 @@ func (tc *teamCoordinator) EnrichStatus(ms *managedSession, snap *protocol.Statu
 			PlanApproved:     info.PlanApproved,
 			ApprovedPlanPath: info.ApprovedPlanPath,
 			PendingApprovals: len(confirms),
+			Adopted:          info.Adopted,
+			UserConfigured:   info.UserConfigured,
 		})
 	}
 
@@ -2881,6 +3525,10 @@ func (tc *teamCoordinator) EnrichStatus(ms *managedSession, snap *protocol.Statu
 		Grants:                 protoGrants,
 		Members:                protoMembers,
 		PendingConfirms:        pendingConfirms,
+		PauseState:             pauseState,
+		PauseWaitingOn:         pauseWaitingOn,
+		PausedAt:               pausedAt,
+		PauseNote:              pauseNote,
 	}
 }
 
@@ -3017,6 +3665,7 @@ func (tc *teamCoordinator) onMemberTurnFinished(
 
 	leadMS.emitCurrentStatus()
 	memberMS.emitCurrentStatus()
+	tc.OnSessionTurnStateChanged(leadMS.id)
 }
 
 func (tc *teamCoordinator) isWorkspaceGranted(leadID, wsKey string) bool {
@@ -3101,12 +3750,16 @@ func (tc *teamCoordinator) memberInfoSnapshot(memberMS *managedSession, lease *m
 	planApproved := lease.planApproved
 	approvedPath := lease.approvedPlanPath
 	scratchRel := lease.teamScratchRel
+	adopted := lease.adopted
+	userConfigured := lease.userConfigured
 	if l := tc.leasedBy[memberMS.id]; l != nil {
 		memberName = l.name
 		memberDesc = l.description
 		planApproved = l.planApproved
 		approvedPath = l.approvedPlanPath
 		scratchRel = l.teamScratchRel
+		adopted = l.adopted
+		userConfigured = l.userConfigured
 		if !active && l.activeTurn != nil && l.activeTurn.outcome == "error" {
 			state = "error"
 		}
@@ -3130,6 +3783,8 @@ func (tc *teamCoordinator) memberInfoSnapshot(memberMS *managedSession, lease *m
 		PlanApproved:     planApproved,
 		ApprovedPlanPath: approvedPath,
 		PendingApprovals: confirms,
+		Adopted:          adopted,
+		UserConfigured:   userConfigured,
 	}
 }
 
@@ -3255,12 +3910,13 @@ func (s *Server) handleTeamTakeOver(ctx context.Context, raw json.RawMessage) (a
 
 // Helpers for workspace team folder, .git/info/exclude, member config, and turn facts.
 
-func isSpectatorAllowedSlashOp(path []string) bool {
+func isBusyMemberAllowedSlashOp(path []string) bool {
 	if len(path) == 0 {
 		return false
 	}
 	switch strings.ToLower(strings.TrimSpace(path[0])) {
-	case "takeover", "btw", "team", "stats", "diff", "copy", "help", "about", "theme", "mouse", "screen", "quit", "exit":
+	case "takeover", "btw", "team", "stats", "diff", "copy", "help", "about", "theme", "mouse", "screen", "quit", "exit",
+		"model", "models", "orchestrator", "modes", "subagents", "reasoning", "thinking", "system-prompt", "yolo", "tools", "providers", "settings":
 		return true
 	default:
 		return false

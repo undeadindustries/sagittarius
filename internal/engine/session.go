@@ -629,6 +629,18 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 		}
 		initialGrants = result.Record.SessionGrants
 		initialGoal = result.Record.Goal
+		if initialGoal != nil && initialGoal.Status == string(goal.StatusInterviewing) &&
+			!result.Record.CleanExit &&
+			result.Record.Outcome != session.OutcomeDone &&
+			result.Record.Outcome != session.OutcomePaused {
+			cp := *initialGoal
+			cp.Status = string(goal.StatusPaused)
+			cp.InterviewPending = true
+			if strings.TrimSpace(cp.Note) == "" {
+				cp.Note = "Interview interrupted — resume to continue"
+			}
+			initialGoal = &cp
+		}
 		initialGrill = result.Record.Grill
 		initialConstraints = result.Record.Constraints
 		initialReadOnly = result.Record.ReadOnly

@@ -26,6 +26,7 @@ import (
 	"github.com/undeadindustries/sagittarius/internal/session"
 	"github.com/undeadindustries/sagittarius/internal/snapshot"
 	"github.com/undeadindustries/sagittarius/internal/tools"
+	"github.com/undeadindustries/sagittarius/internal/ui"
 )
 
 // errProviderUnavailable is surfaced when a turn runs without a usable provider
@@ -262,6 +263,13 @@ type Runner struct {
 	approval   ApprovalMode
 	teamMu     sync.RWMutex
 	teamCtrl   TeamController
+	// pauseMu guards graceful drain-and-park state for Team Lead turns.
+	pauseMu         sync.Mutex
+	pauseRequested  bool
+	pauseNote       string
+	pauseDrainHook  func(ctx context.Context, emit func(ui.StreamEvent)) error
+	seedWroteInTurn bool
+	lastPause       PauseOutcome
 	// initialApproval is the approval mode the session started with, so
 	// turning yolo off restores autoEdit rather than forcing default.
 	initialApproval     ApprovalMode
@@ -720,8 +728,16 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 	if cfg.InitialGoal != nil {
 		runner.activeGoal = goal.FromSnapshot(cfg.InitialGoal)
 		if runner.activeGoal != nil {
-			runner.activeGoal.TurnCount = 0
-			// Token baseline will be reset to current session tokens at end of setup or on Resume
+			// Preserve TurnCount across daemon/OS restarts so Goal N/M progress
+			// survives pause/resume and crash recovery. Normalize any orphaned
+			// StatusActive (left behind by an abrupt crash or kill -9) to
+			// StatusPaused since no turn is running on a freshly opened Runner.
+			if runner.activeGoal.Status == goal.StatusActive {
+				runner.activeGoal.Status = goal.StatusPaused
+				if strings.TrimSpace(runner.activeGoal.Note) == "" {
+					runner.activeGoal.Note = "Interrupted by restart — resume to continue"
+				}
+			}
 			runner.activeGoal.TokensBaseline = runner.TotalSessionTokens()
 		}
 	}
@@ -825,6 +841,14 @@ func (r *Runner) IsLeasedMember() bool {
 	return tc != nil && tc.IsLeasedMember()
 }
 
+// IsLeadBusyForMember reports whether this leased Team Member's owning Team
+// Lead is currently active (mid-turn, pausing, or running a delegated member
+// turn). Returns false for unleased chats or when Team Lead is idle/paused.
+func (r *Runner) IsLeadBusyForMember() bool {
+	tc := r.TeamController()
+	return tc != nil && tc.IsLeadBusyForMember()
+}
+
 // DebugRequest returns the most recent request as indented JSON for /chat debug.
 // When the active generator owns its serialization (openai-chat, openai-responses)
 // the exact wire body is returned; otherwise the provider-neutral GenerateRequest
@@ -896,7 +920,7 @@ func (r *Runner) CompressionModel() string {
 	}
 	settings := r.settingsSnapshot()
 	pid := r.activeProviderID()
-	wire := config.ResolveProviderWireFormat(settings, pid)
+	wire := config.ResolveModelWireFormat(settings, pid, live)
 	if compressionModelBelongsElsewhere(override, pid, wire, settings) {
 		return live
 	}
@@ -905,7 +929,9 @@ func (r *Runner) CompressionModel() string {
 
 func compressionModelBelongsElsewhere(override, activeProvider string, activeWire config.WireFormat, settings *config.Settings) bool {
 	normActive := config.NormalizeProviderID(activeProvider)
-	isAggregator := normActive == "openrouter"
+	isAggregator := normActive == "openrouter" ||
+		normActive == string(config.BuiltInGeminiVertex) ||
+		normActive == string(config.BuiltInGeminiEnterprise)
 	if !isAggregator && settings != nil {
 		if inst := settings.ProviderInstance(normActive); inst != nil && strings.Contains(strings.ToLower(inst.BaseURL), "openrouter.ai") {
 			isAggregator = true

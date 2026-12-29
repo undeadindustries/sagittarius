@@ -23,7 +23,7 @@ func (r *Runner) dropUnreplayedReasoning() {
 	r.modelMu.RUnlock()
 	settings := r.settingsSnapshot()
 	pid := config.NormalizeProviderID(r.activeProviderID())
-	if config.ResolveProviderWireFormat(settings, pid) == config.WireFormatAnthropic {
+	if config.ResolveModelWireFormat(settings, pid, model) == config.WireFormatAnthropic {
 		// Anthropic tool loops must always keep thinking + redacted_thinking
 		// blocks in history; a "none" policy only omits completed earlier
 		// turns on the wire (see messagesToAnthropicMessages).

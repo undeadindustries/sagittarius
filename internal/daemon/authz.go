@@ -150,8 +150,10 @@ var daemonMethodPolicies = map[string]methodPolicy{
 	protocol.MethodSessionDelete:  {kind: policyCap, cap: tlsca.CapAdmin},
 	protocol.MethodSessionArchive: {kind: policyCap, cap: tlsca.CapAdmin},
 
-	protocol.MethodSessionPrompt: {kind: policyCap, cap: tlsca.CapPrompt},
-	protocol.MethodSessionCancel: {kind: policyCap, cap: tlsca.CapPrompt},
+	protocol.MethodSessionPrompt:       {kind: policyCap, cap: tlsca.CapPrompt},
+	protocol.MethodSessionCancel:       {kind: policyCap, cap: tlsca.CapPrompt},
+	protocol.MethodSessionPause:        {kind: policyCap, cap: tlsca.CapPrompt},
+	protocol.MethodSessionResumePaused: {kind: policyCap, cap: tlsca.CapPrompt},
 
 	protocol.MethodInteractionRespond: {kind: policyCap, cap: tlsca.CapPrompt},
 
@@ -643,7 +645,7 @@ func (s *Server) requiredCapsForCall(method string, base tlsca.Cap, raw json.Raw
 		} else if slash.IsSlashInput(prompt.Text) {
 			if isApproveOp(nil, prompt.Text, "") {
 				require(tlsca.CapApprove)
-			} else if !isPromptSafeOp(nil, prompt.Text) {
+			} else if !isPromptSafeOp(nil, prompt.Text, "") {
 				require(tlsca.CapAdmin)
 			}
 		}
@@ -673,7 +675,7 @@ func (s *Server) requiredCapsForCall(method string, base tlsca.Cap, raw json.Raw
 		}
 		if isApproveOp(in.Path, in.Op, in.Args) {
 			needed = []tlsca.Cap{tlsca.CapApprove}
-		} else if isPromptSafeOp(in.Path, in.Op) {
+		} else if isPromptSafeOp(in.Path, in.Op, in.Args) {
 			needed = []tlsca.Cap{tlsca.CapPrompt}
 		} else {
 			needed = []tlsca.Cap{tlsca.CapAdmin}
@@ -721,12 +723,26 @@ func isElevatedApproval(raw string) bool {
 	return v != "" && v != "default"
 }
 
-func isPromptSafeOp(path []string, rawOp string) bool {
+func isPromptSafeOp(path []string, rawOp, rawArgs string) bool {
 	parts := parseOpParts(path, rawOp)
-	if len(parts) != 1 {
+	if extra := strings.Fields(strings.TrimSpace(rawArgs)); len(extra) > 0 && len(parts) == 1 {
+		combined := make([]string, 0, len(parts)+len(extra))
+		combined = append(combined, parts...)
+		combined = append(combined, extra...)
+		parts = combined
+	}
+	if len(parts) == 0 {
 		return false
 	}
-	return promptSafeOps[strings.ToLower(strings.TrimSpace(parts[0]))]
+	head := strings.ToLower(strings.TrimSpace(parts[0]))
+	if len(parts) == 1 {
+		return promptSafeOps[head]
+	}
+	sub := strings.ToLower(strings.TrimSpace(parts[1]))
+	if (head == "team" || head == "goal") && (sub == "pause" || sub == "resume" || sub == "status") {
+		return true
+	}
+	return false
 }
 
 // isApproveOp reports whether the invoked slash operation mutates workspace
@@ -834,6 +850,8 @@ func isMutatingSessionMethod(method string) bool {
 	switch method {
 	case protocol.MethodSessionPrompt,
 		protocol.MethodSessionCancel,
+		protocol.MethodSessionPause,
+		protocol.MethodSessionResumePaused,
 		protocol.MethodSessionClose,
 		protocol.MethodSessionResume,
 		protocol.MethodSessionPromote,

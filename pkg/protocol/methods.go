@@ -53,8 +53,10 @@ const (
 	MethodSessionPromote  = "session/promote"
 	MethodSessionRewind   = "session/rewind"
 
-	MethodSessionPrompt = "session/prompt"
-	MethodSessionCancel = "session/cancel"
+	MethodSessionPrompt       = "session/prompt"
+	MethodSessionCancel       = "session/cancel"
+	MethodSessionPause        = "session/pause"
+	MethodSessionResumePaused = "session/resumePaused"
 
 	MethodInteractionRespond = "interaction/respond"
 

@@ -1788,6 +1788,26 @@ func (s *Service) Cancel(ctx context.Context, sessionID, turnID string) error {
 	return cli.Cancel(ctx, sessionID, turnID)
 }
 
+func (s *Service) Pause(ctx context.Context, sessionID, turnID, note string) (string, error) {
+	cli, _, err := s.ensureClient(ctx)
+	if err != nil {
+		return "", err
+	}
+	return cli.Pause(ctx, sessionID, turnID, note)
+}
+
+func (s *Service) ResumePaused(ctx context.Context, sessionID, note string) (string, error) {
+	cli, _, err := s.ensureClient(ctx)
+	if err != nil {
+		return "", err
+	}
+	return cli.ResumePaused(ctx, protocol.ResumePausedParams{
+		SessionID: sessionID,
+		Note:      note,
+		ClientID:  s.clientID,
+	})
+}
+
 // RespondInteraction answers a pending approval or question. The local pending
 // entry is cleared only when the daemon accepted the answer or reports the
 // interaction as already gone; on a transport failure the prompt is still

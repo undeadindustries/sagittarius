@@ -199,3 +199,30 @@ func TestRemoveActiveCustomProviderPreservesOrchestrator(t *testing.T) {
 		t.Fatalf("RemoveCustomProvider wrote orchestrator.enabled=false: %+v", orch)
 	}
 }
+
+func TestRemoveGlobalActiveCustomProviderWhileChatPinnedElsewherePromotesFallback(t *testing.T) {
+	app, docs := setupSwitchIntegrityApp(t, false)
+	ctx := context.Background()
+
+	// Global active is "anthropic" (custom). Pin the current chat to a different
+	// provider ("gemini-apikey") so d.ActiveProviderID() != "anthropic".
+	if _, _, err := app.selectLiveModel(ctx, string(config.BuiltInGeminiAPIKey), "gemini-4-carbon", config.ScopeChat, false); err != nil {
+		t.Fatalf("selectLiveModel(chat): %v", err)
+	}
+	if got := docs.Global.ActiveProvider(); got != "anthropic" {
+		t.Fatalf("precondition: global active = %q, want anthropic", got)
+	}
+	if got := app.ProviderDialogDeps().ActiveProviderID(); got != string(config.BuiltInGeminiAPIKey) {
+		t.Fatalf("precondition: chat active = %q, want gemini-apikey", got)
+	}
+
+	// Removing the globally active custom provider must promote a surviving
+	// configured provider into global settings.json instead of leaving
+	// providers.active == "" and triggering First-Run Onboarding on next launch.
+	if err := app.ProviderDialogDeps().RemoveCustomProvider(ctx, "anthropic"); err != nil {
+		t.Fatalf("RemoveCustomProvider(anthropic): %v", err)
+	}
+	if got := docs.Global.ActiveProvider(); got != string(config.BuiltInGeminiAPIKey) {
+		t.Fatalf("global active after remove = %q, want gemini-apikey", got)
+	}
+}

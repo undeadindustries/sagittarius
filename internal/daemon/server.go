@@ -884,6 +884,8 @@ func (s *Server) registerHandlers(conn *jsonrpc.Conn, connID string) {
 
 	s.registerSessionAware(conn, protocol.MethodSessionPrompt, s.handleSessionPrompt)
 	s.registerSessionAware(conn, protocol.MethodSessionCancel, s.handleSessionCancel)
+	s.registerSessionAware(conn, protocol.MethodSessionPause, s.handleSessionPause)
+	s.registerSessionAware(conn, protocol.MethodSessionResumePaused, s.handleSessionResumePaused)
 	s.registerSessionAware(conn, protocol.MethodInteractionRespond, s.handleInteractionRespond)
 
 	s.registerSessionAware(conn, protocol.MethodOpsList, s.handleOpsList)
@@ -1685,8 +1687,12 @@ func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (an
 				continue
 			}
 			isLead, leasedByID, memberName := s.team.SummaryBadges(listID)
+			isPaused := s.team.IsPaused(listID)
 			if !live && !isLead && info.IsTeamLead {
 				isLead = true
+			}
+			if !live && info.IsPaused {
+				isPaused = true
 			}
 			if !live && info.IsTeamLead && !info.Archived && !isTemp {
 				for _, m := range info.TeamMembers {
@@ -1723,6 +1729,7 @@ func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (an
 				RunAsUser:           s.resolveRunAsUser(projKey),
 				General:             ws.HostID == "" && storage.IsGeneralWorkspace(ws.Root),
 				IsTeamLead:          isLead,
+				IsPaused:            isPaused,
 				LeasedBySessionID:   leasedByID,
 				TeamMemberName:      memberName,
 				GoogleChatBridged:   s.gchat != nil && s.gchat.IsSessionBridged(listID),
@@ -1769,6 +1776,7 @@ func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (an
 			msgCount = len(ms.eng.Runner.History())
 		}
 		isLead, leasedByID, memberName := s.team.SummaryBadges(id)
+		isPaused := s.team.IsPaused(id)
 		out = append(out, protocol.SessionSummary{
 			SessionID:           id,
 			RecordID:            recordID,
@@ -1789,6 +1797,7 @@ func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (an
 			RunAsUser:           s.resolveRunAsUser(msKey),
 			General:             ms.eng.Workspace.HostID == "" && storage.IsGeneralWorkspace(ms.eng.Root),
 			IsTeamLead:          isLead,
+			IsPaused:            isPaused,
 			LeasedBySessionID:   leasedByID,
 			TeamMemberName:      memberName,
 			GoogleChatBridged:   s.gchat != nil && s.gchat.IsSessionBridged(id),
@@ -2594,6 +2603,7 @@ func (s *Server) handleSessionPrompt(ctx context.Context, raw json.RawMessage) (
 	if err := s.team.CheckHumanPromptAllowed(ms); err != nil {
 		return nil, err
 	}
+	sanitizeExternalPromptMeta(ctx, &in.ClientID, &in.Origin)
 	if prompt, decErr := decodePromptBlocksNoStage(in.Content); decErr == nil {
 		if slash.IsBangInput(prompt.Text) {
 			if principalFrom(ctx).isGoogleChat() {
@@ -2620,7 +2630,101 @@ func (s *Server) handleSessionPrompt(ctx context.Context, raw json.RawMessage) (
 			}
 		}
 	}
+	if s.team != nil && s.team.IsPaused(ms.id) && !ms.HasActiveTurn() {
+		if prompt, decErr := decodePromptBlocksNoStage(in.Content); decErr == nil {
+			if slash.IsSlashInput(prompt.Text) {
+				parts := parseOpParts(nil, prompt.Text)
+				if len(parts) >= 2 && strings.EqualFold(parts[0], "team") && strings.EqualFold(parts[1], "resume") {
+					note := strings.TrimSpace(strings.Join(parts[2:], " "))
+					turnID, err := s.team.ResumePaused(ctx, ms, nil, note, in.ClientID, in.Origin, false)
+					if err != nil {
+						return nil, err
+					}
+					return protocol.PromptResult{TurnID: turnID}, nil
+				}
+				if len(parts) >= 2 && strings.EqualFold(parts[0], "goal") && strings.EqualFold(parts[1], "resume") {
+					note := strings.TrimSpace(strings.Join(parts[2:], " "))
+					turnID, err := s.team.ResumePaused(ctx, ms, nil, note, in.ClientID, in.Origin, true)
+					if err != nil {
+						return nil, err
+					}
+					return protocol.PromptResult{TurnID: turnID}, nil
+				}
+				if len(parts) >= 1 && strings.EqualFold(parts[0], "clear") {
+					s.team.ClearPausedState(ms)
+				}
+				// Non-turn slash commands (e.g. /diff, /stats, /team status) run below
+				// without clearing Paused.
+			} else if !slash.IsBangInput(prompt.Text) {
+				// Route all user prompts (including ContentImage and ContentResource
+				// attachments) through ResumePaused so response chaining, wroteInTurn,
+				// and /goal reactivation are preserved while staging files normally.
+				turnID, err := s.team.ResumePaused(ctx, ms, in.Content, "", in.ClientID, in.Origin, false)
+				if err != nil {
+					return nil, err
+				}
+				return protocol.PromptResult{TurnID: turnID}, nil
+			}
+		}
+	}
 	turnID, err := ms.StartPromptWithMeta(ctx, in.Content, in.ClientID, in.Origin)
+	if err != nil {
+		return nil, err
+	}
+	return protocol.PromptResult{TurnID: turnID}, nil
+}
+
+func sanitizeExternalPromptMeta(ctx context.Context, clientID, origin *string) {
+	p := principalFrom(ctx)
+	if clientID != nil && p.transport == transportTCP {
+		*clientID = p.certName
+	}
+	if origin == nil {
+		return
+	}
+	switch strings.ToLower(strings.TrimSpace(*origin)) {
+	case session.OriginHarness, session.OriginTeamLead:
+		*origin = ""
+	case session.OriginGoogleChat:
+		if !p.isGoogleChat() {
+			*origin = ""
+		}
+	}
+}
+
+func (s *Server) handleSessionPause(_ context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.PauseParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	ms, err := s.lookupSession(in.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.team.CheckHumanMutationAllowed(ms); err != nil {
+		return nil, err
+	}
+	state, err := s.team.RequestPause(ms, in.TurnID, in.Note)
+	if err != nil {
+		return nil, err
+	}
+	return protocol.PauseResult{State: state}, nil
+}
+
+func (s *Server) handleSessionResumePaused(ctx context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.ResumePausedParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	sanitizeExternalPromptMeta(ctx, &in.ClientID, &in.Origin)
+	ms, err := s.lookupSession(in.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.team.CheckHumanMutationAllowed(ms); err != nil {
+		return nil, err
+	}
+	turnID, err := s.team.ResumePaused(ctx, ms, nil, in.Note, in.ClientID, in.Origin, false)
 	if err != nil {
 		return nil, err
 	}
@@ -2636,10 +2740,25 @@ func (s *Server) handleSessionCancel(_ context.Context, raw json.RawMessage) (an
 	if err != nil {
 		return nil, err
 	}
-	if err := s.team.CheckHumanMutationAllowed(ms); err != nil {
-		return nil, err
+	if s.team == nil || !s.team.IsLeased(ms.id) {
+		ms.CancelTurn(in.TurnID)
+		return map[string]bool{"ok": true}, nil
 	}
-	ms.CancelTurn(in.TurnID)
+	// Leased member: resolve the exact turn the human is stopping, refuse it
+	// if the Team Lead owns it, and cancel strictly by ID so a queued Team
+	// turn that dispatches after this check is never cancelled by accident.
+	target := in.TurnID
+	if target == "" {
+		target = ms.ActiveTurnID()
+	}
+	if s.team.OwnsTeamTurn(ms.id, target) {
+		title := s.team.LeasedByTitle(ms.id)
+		return nil, &jsonrpc.RPCError{
+			Code:    protocol.ErrCodePermissionDenied,
+			Message: fmt.Sprintf("this turn was started by Team Lead %q — pause/stop Team Lead or click Detach from Team", title),
+		}
+	}
+	ms.CancelTurnStrict(target)
 	return map[string]bool{"ok": true}, nil
 }
 

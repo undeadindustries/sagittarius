@@ -22,6 +22,7 @@ import (
 	"github.com/undeadindustries/sagittarius/internal/agent"
 	"github.com/undeadindustries/sagittarius/internal/config"
 	"github.com/undeadindustries/sagittarius/internal/engine"
+	"github.com/undeadindustries/sagittarius/internal/modes"
 	"github.com/undeadindustries/sagittarius/internal/planflow"
 	"github.com/undeadindustries/sagittarius/internal/promptimg"
 	"github.com/undeadindustries/sagittarius/internal/session"
@@ -112,6 +113,7 @@ type managedSession struct {
 	pending              []pendingEntry
 	activeTurnID         string
 	turnCancel           context.CancelFunc
+	turnIdleCh           chan struct{}
 	opSeq                atomic.Uint64
 	opCancels            map[uint64]context.CancelFunc
 	rebuildPending       bool
@@ -400,10 +402,11 @@ func (ms *managedSession) Handle() protocol.SessionHandle {
 		}
 	}
 	sideQ, parentID, preview, duringTurn := ms.sideQuestionMeta()
-	var isTeamLead bool
+	var isTeamLead, isPaused bool
 	var leasedByID, teamMemberName string
 	if ms.team != nil {
 		isTeamLead, leasedByID, teamMemberName = ms.team.SummaryBadges(ms.id)
+		isPaused = ms.team.IsPaused(ms.id)
 	}
 	return protocol.SessionHandle{
 		SessionID:           ms.id,
@@ -425,6 +428,7 @@ func (ms *managedSession) Handle() protocol.SessionHandle {
 		RunAsUser:           ms.runAsUser,
 		General:             ms.eng.Workspace.HostID == "" && storage.IsGeneralWorkspace(ms.eng.Root),
 		IsTeamLead:          isTeamLead,
+		IsPaused:            isPaused,
 		LeasedBySessionID:   leasedByID,
 		TeamMemberName:      teamMemberName,
 	}
@@ -605,6 +609,9 @@ func (ms *managedSession) RewindSession(
 		}
 	}
 	ms.transcripts.invalidate()
+	if ms.team != nil {
+		ms.team.ClearPausedState(ms)
+	}
 	if len(res.RevertedFiles) > 0 {
 		ms.emit(protocol.Event{
 			Type:  protocol.EventFilesChanged,
@@ -706,6 +713,9 @@ func (ms *managedSession) StartPromptWithMeta(ctx context.Context, blocks []prot
 	}
 
 	onClaimed := func() {
+		if prompt.Origin == session.OriginHarness {
+			return
+		}
 		ms.mu.Lock()
 		claimedTurnID := ms.activeTurnID
 		ms.mu.Unlock()
@@ -791,6 +801,9 @@ func (ms *managedSession) canStartTurnLocked() error {
 	if busy {
 		return &jsonrpc.RPCError{Code: protocol.ErrCodeTurnInProgress, Message: "a turn is already in progress"}
 	}
+	if ms.team != nil && ms.team.IsPausing(ms.id) {
+		return &jsonrpc.RPCError{Code: protocol.ErrCodeTurnInProgress, Message: "session is currently pausing"}
+	}
 	return nil
 }
 
@@ -816,6 +829,15 @@ func (ms *managedSession) startTurnOpWithHooksLocked(
 	onFinished func(turnID string, streamErr error, userCanceled bool),
 	start func(context.Context) (<-chan ui.StreamEvent, error),
 ) (string, error) {
+	return ms.startTurnOpInternalLocked(onClaimed, onFinished, false, start)
+}
+
+func (ms *managedSession) startTurnOpInternalLocked(
+	onClaimed func(),
+	onFinished func(turnID string, streamErr error, userCanceled bool),
+	isTeamTurn bool,
+	start func(context.Context) (<-chan ui.StreamEvent, error),
+) (string, error) {
 	var unlockTurnStart func()
 	if ms.turnStartRLock != nil {
 		unlockTurnStart = ms.turnStartRLock()
@@ -826,9 +848,27 @@ func (ms *managedSession) startTurnOpWithHooksLocked(
 		}
 		return "", err
 	}
+
+	var releaseHumanGate func()
+	if !isTeamTurn && ms.team != nil {
+		rel, gateErr := ms.team.TryAcquireHumanWorkspaceGate(ms)
+		if gateErr != nil {
+			if unlockTurnStart != nil {
+				unlockTurnStart()
+			}
+			return "", gateErr
+		}
+		if rel != nil {
+			releaseHumanGate = sync.OnceFunc(rel)
+		}
+	}
+
 	ms.mu.Lock()
 	if ms.closed {
 		ms.mu.Unlock()
+		if releaseHumanGate != nil {
+			releaseHumanGate()
+		}
 		if unlockTurnStart != nil {
 			unlockTurnStart()
 		}
@@ -836,6 +876,9 @@ func (ms *managedSession) startTurnOpWithHooksLocked(
 	}
 	if ms.activeTurnID != "" {
 		ms.mu.Unlock()
+		if releaseHumanGate != nil {
+			releaseHumanGate()
+		}
 		if unlockTurnStart != nil {
 			unlockTurnStart()
 		}
@@ -845,6 +888,7 @@ func (ms *managedSession) startTurnOpWithHooksLocked(
 	turnCtx, turnCancel := context.WithCancel(ms.ctx)
 	ms.activeTurnID = turnID
 	ms.turnCancel = turnCancel
+	ms.turnIdleCh = make(chan struct{})
 	ms.mu.Unlock()
 	if unlockTurnStart != nil {
 		unlockTurnStart()
@@ -853,8 +897,47 @@ func (ms *managedSession) startTurnOpWithHooksLocked(
 	if onClaimed != nil {
 		onClaimed()
 	}
-	go ms.runSupervisedTurn(turnCtx, turnCancel, turnID, onFinished, start)
+	if ms.team != nil {
+		ms.team.OnSessionTurnStateChanged(ms.id)
+	}
+	go ms.runSupervisedTurn(turnCtx, turnCancel, turnID, releaseHumanGate, onFinished, start)
 	return turnID, nil
+}
+
+// WaitForTurnIdle blocks until ms has no active turn, ms closes, or ctx is
+// canceled. It never holds ms.mu or ms.opMu while waiting.
+func (ms *managedSession) WaitForTurnIdle(ctx context.Context) error {
+	for {
+		ms.mu.Lock()
+		if ms.closed {
+			ms.mu.Unlock()
+			return errors.New("session is closed")
+		}
+		busy := ms.activeTurnID != ""
+		ch := ms.turnIdleCh
+		ms.mu.Unlock()
+		if !busy || ch == nil {
+			return nil
+		}
+		select {
+		case <-ch:
+		case <-ms.ctx.Done():
+			return ms.ctx.Err()
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+func (ms *managedSession) clearActiveTurnLocked(turnID string) {
+	if turnID == "" || ms.activeTurnID == turnID {
+		ms.activeTurnID = ""
+		ms.turnCancel = nil
+		if ms.turnIdleCh != nil {
+			close(ms.turnIdleCh)
+			ms.turnIdleCh = nil
+		}
+	}
 }
 
 // StartTeamPrompt dispatches a prompt from a Team Lead into this leased Team
@@ -889,7 +972,7 @@ func (ms *managedSession) StartTeamPrompt(
 			Text:           promptText,
 		})
 	}
-	return ms.startTurnOpWithHooksLocked(onClaimed, onFinished, func(turnCtx context.Context) (<-chan ui.StreamEvent, error) {
+	return ms.startTurnOpInternalLocked(onClaimed, onFinished, true, func(turnCtx context.Context) (<-chan ui.StreamEvent, error) {
 		if err := ms.waitWarmup(turnCtx); err != nil {
 			return nil, err
 		}
@@ -911,6 +994,7 @@ func (ms *managedSession) runSupervisedTurn(
 	turnCtx context.Context,
 	turnCancel context.CancelFunc,
 	turnID string,
+	releaseHumanGate func(),
 	onFinished func(turnID string, streamErr error, userCanceled bool),
 	start func(context.Context) (<-chan ui.StreamEvent, error),
 ) {
@@ -920,12 +1004,12 @@ func (ms *managedSession) runSupervisedTurn(
 	// send StreamDone first (several error paths just return), so turn_done is
 	// guaranteed here exactly once per turn.
 	turnDoneSent := false
-	emitTurnDone := func() {
+	emitTurnDone := func(paused bool) {
 		if turnDoneSent {
 			return
 		}
 		turnDoneSent = true
-		ms.emit(protocol.Event{TurnID: turnID, Type: protocol.EventTurnDone})
+		ms.emit(protocol.Event{TurnID: turnID, Type: protocol.EventTurnDone, Paused: paused})
 	}
 
 	defer func() {
@@ -934,14 +1018,18 @@ func (ms *managedSession) runSupervisedTurn(
 		turnCancel()
 		if r != nil {
 			ms.mu.Lock()
-			if ms.activeTurnID == turnID {
-				ms.activeTurnID = ""
-				ms.turnCancel = nil
-			}
+			ms.clearActiveTurnLocked(turnID)
 			ms.rebuildPending = false
 			ms.pendingMCPReload = nil
 			ms.pendingMCPReloadReason = ""
 			ms.mu.Unlock()
+
+			if releaseHumanGate != nil {
+				releaseHumanGate()
+			}
+			if ms.team != nil {
+				ms.team.OnSessionTurnStateChanged(ms.id)
+			}
 
 			stack := string(debug.Stack())
 			ms.logger.Error("session turn panicked; isolating crash to session",
@@ -953,7 +1041,7 @@ func (ms *managedSession) runSupervisedTurn(
 				Type:   protocol.EventError,
 				Text:   fmt.Sprintf("internal session crash: %v", r),
 			})
-			emitTurnDone()
+			emitTurnDone(false)
 			if onFinished != nil {
 				onFinished(turnID, fmt.Errorf("panic: %v", r), false)
 			}
@@ -965,6 +1053,19 @@ func (ms *managedSession) runSupervisedTurn(
 				ms.onTurnEnd()
 			}
 			return
+		}
+
+		var pauseOut agent.PauseOutcome
+		if ms.eng != nil && ms.eng.Runner != nil {
+			pauseOut = ms.eng.Runner.LastTurnPauseOutcome()
+		}
+		if pauseOut.Paused {
+			ms.clearPendingModeSwitch()
+			if ms.team != nil {
+				ms.team.CompletePause(ms, pauseOut)
+			}
+		} else if ms.team != nil {
+			ms.team.AbortPauseOnCancel(ms.id)
 		}
 
 		// Flush any staged next-turn configuration and deferred settings
@@ -981,18 +1082,22 @@ func (ms *managedSession) runSupervisedTurn(
 			ms.flushPendingMCPReloadLocked()
 		}
 		ms.mu.Lock()
-		if ms.activeTurnID == turnID {
-			ms.activeTurnID = ""
-			ms.turnCancel = nil
-		}
+		ms.clearActiveTurnLocked(turnID)
 		ms.rebuildPending = false
 		ms.pendingMCPReload = nil
 		ms.pendingMCPReloadReason = ""
 		ms.mu.Unlock()
 		ms.opMu.Unlock()
 
+		if releaseHumanGate != nil {
+			releaseHumanGate()
+		}
+		if ms.team != nil {
+			ms.team.OnSessionTurnStateChanged(ms.id)
+		}
+
 		ms.emitCurrentStatus()
-		emitTurnDone()
+		emitTurnDone(pauseOut.Paused)
 		if onFinished != nil {
 			if wasTurnCanceled {
 				turnUserCanceled = true
@@ -1371,10 +1476,10 @@ func (ms *managedSession) RespondInteraction(in protocol.InteractionRespondParam
 		by = "client"
 	}
 	if pi.payload.Kind == protocol.InteractionAsk {
-		if ms.team != nil && ms.team.IsLeased(ms.id) {
+		if ms.team != nil && ms.team.IsTeamTurnActive(ms.id) {
 			return &jsonrpc.RPCError{
 				Code:    protocol.ErrCodePermissionDenied,
-				Message: "clarifying questions on leased Team Members are answered by the Team Lead (click Take Over to answer manually)",
+				Message: "Team Lead is answering this clarifying question — click Detach from Team or run /team detach to answer directly",
 			}
 		}
 		ans := protocol.AskAnswerPayload{Index: -1}
@@ -1550,8 +1655,35 @@ func (ms *managedSession) trackCancellableOp(ctx context.Context) (context.Conte
 	}
 }
 
+// CancelTurn cancels the active turn. An empty turnID (or one matching the
+// active turn) cancels whatever is running plus, when empty, in-flight slash
+// operations; a stale non-empty turnID while another turn runs is a no-op.
 func (ms *managedSession) CancelTurn(turnID string) {
+	ms.cancelTurn(turnID, false)
+}
+
+// CancelTurnStrict cancels only when turnID names the exact active turn, or
+// when turnID is empty and the session is idle (cancelling slash operations
+// only). It closes the check-then-act window on Team-leased members where a
+// queued Team Lead turn can dispatch between the caller's ownership check and
+// the cancel, so a human Stop can never land on a turn it did not observe.
+func (ms *managedSession) CancelTurnStrict(turnID string) {
+	ms.cancelTurn(turnID, true)
+}
+
+// ActiveTurnID returns the ID of the running turn, or "" when idle.
+func (ms *managedSession) ActiveTurnID() string {
 	ms.mu.Lock()
+	defer ms.mu.Unlock()
+	return ms.activeTurnID
+}
+
+func (ms *managedSession) cancelTurn(turnID string, strict bool) {
+	ms.mu.Lock()
+	if strict && ms.activeTurnID != turnID {
+		ms.mu.Unlock()
+		return
+	}
 	if turnID != "" && ms.activeTurnID != "" && ms.activeTurnID != turnID {
 		ms.mu.Unlock()
 		return
@@ -1565,6 +1697,12 @@ func (ms *managedSession) CancelTurn(turnID string) {
 		}
 	}
 	ms.mu.Unlock()
+	if ms.eng != nil && ms.eng.Runner != nil {
+		ms.eng.Runner.ClearPauseRequest()
+	}
+	if ms.team != nil {
+		ms.team.AbortPauseOnCancel(ms.id)
+	}
 	if cancel != nil {
 		cancel()
 	}
@@ -1573,6 +1711,31 @@ func (ms *managedSession) CancelTurn(turnID string) {
 	}
 	if ms.team != nil {
 		ms.team.OnLeadCancel(ms.id)
+	}
+}
+
+// clearPendingModeSwitch removes any staged mid-turn mode switch so pausing a
+// Team Lead turn never accidentally triggers DeactivateLead during teardown.
+func (ms *managedSession) clearPendingModeSwitch() {
+	if ms == nil {
+		return
+	}
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+	if len(ms.pending) == 0 {
+		return
+	}
+	kept := ms.pending[:0]
+	for _, e := range ms.pending {
+		if e.kind == pendingKindMode {
+			continue
+		}
+		kept = append(kept, e)
+	}
+	if len(kept) == 0 {
+		ms.pending = nil
+	} else {
+		ms.pending = kept
 	}
 }
 
@@ -1665,6 +1828,34 @@ func (ms *managedSession) InvokeOperation(ctx context.Context, path []string, ar
 		if err := opCtx.Err(); err != nil {
 			return protocol.OpsInvokeResult{}, err
 		}
+		sub, subArgs := splitTeamSubcommand(path, args)
+		switch sub {
+		case "pause":
+			if ms.team == nil {
+				return protocol.OpsInvokeResult{}, fmt.Errorf("team pause requires the multi-session daemon")
+			}
+			state, err := ms.team.RequestPause(ms, "", subArgs)
+			if err != nil {
+				return protocol.OpsInvokeResult{}, err
+			}
+			msg := "Team Lead paused."
+			if state == teamPauseStatePausing {
+				msg = "Pausing Team Lead after the current step finishes…"
+			}
+			ms.emit(protocol.Event{Type: protocol.EventInfo, Text: msg + "\n"})
+			snap := ms.statusSnapshot()
+			ms.emit(protocol.Event{Type: protocol.EventStatus, Status: &snap})
+			return protocol.OpsInvokeResult{Handled: true, Messages: msg}, nil
+		case "resume":
+			if ms.team == nil {
+				return protocol.OpsInvokeResult{}, fmt.Errorf("team resume requires the multi-session daemon")
+			}
+			turnID, err := ms.team.ResumePaused(opCtx, ms, nil, subArgs, "", "", false)
+			if err != nil {
+				return protocol.OpsInvokeResult{}, err
+			}
+			return protocol.OpsInvokeResult{Handled: true, TurnID: turnID}, nil
+		}
 		res := ms.app.InvokeOperation(opCtx, path, args)
 		if res.Err != nil {
 			return protocol.OpsInvokeResult{}, res.Err
@@ -1680,6 +1871,32 @@ func (ms *managedSession) InvokeOperation(ctx context.Context, path []string, ar
 		ms.emit(protocol.Event{Type: protocol.EventStatus, Status: &snap})
 		return out, nil
 	}
+	// Unify /goal pause and /goal resume with Team Lead Pause/Resume so a
+	// Team Lead running /goal drains at the current tool round and never has
+	// split-brain resume paths.
+	if len(path) >= 2 && strings.EqualFold(strings.TrimSpace(path[0]), "goal") && ms.team != nil && ms.eng != nil && ms.eng.Runner != nil {
+		sub := strings.ToLower(strings.TrimSpace(path[1]))
+		if sub == "pause" && ms.eng.Runner.InteractionMode() == modes.ModeTeamLead {
+			if _, err := ms.team.RequestPause(ms, "", args); err != nil {
+				return protocol.OpsInvokeResult{}, err
+			}
+			msg := "Pausing Team Lead and /goal after the current step finishes…"
+			if !ms.HasActiveTurn() {
+				msg = "Team Lead and /goal paused."
+			}
+			ms.emit(protocol.Event{Type: protocol.EventInfo, Text: msg + "\n"})
+			snap := ms.statusSnapshot()
+			ms.emit(protocol.Event{Type: protocol.EventStatus, Status: &snap})
+			return protocol.OpsInvokeResult{Handled: true, Messages: msg}, nil
+		}
+		if sub == "resume" && ms.team.IsPaused(ms.id) {
+			turnID, err := ms.team.ResumePaused(opCtx, ms, nil, args, "", "", true)
+			if err != nil {
+				return protocol.OpsInvokeResult{}, err
+			}
+			return protocol.OpsInvokeResult{Handled: true, TurnID: turnID}, nil
+		}
+	}
 
 	ms.opMu.Lock()
 	opLocked := true
@@ -1691,8 +1908,8 @@ func (ms *managedSession) InvokeOperation(ctx context.Context, path []string, ar
 	if err := opCtx.Err(); err != nil {
 		return protocol.OpsInvokeResult{}, err
 	}
-	if ms.team != nil && ms.team.IsLeased(ms.id) && !isSpectatorAllowedSlashOp(path) {
-		return protocol.OpsInvokeResult{}, ms.team.CheckHumanMutationAllowed(ms)
+	if ms.team != nil && ms.team.IsLeadBusyForMember(ms.id) && !isBusyMemberAllowedSlashOp(path) {
+		return protocol.OpsInvokeResult{}, ms.team.CheckHumanPromptAllowed(ms)
 	}
 	if ms.team != nil && isProjectWriteSlashOp(path) {
 		if err := ms.team.CheckProjectWriteAllowed(ms); err != nil {
@@ -1762,6 +1979,9 @@ func (ms *managedSession) InvokeOperation(ctx context.Context, path []string, ar
 		Clipboard:  res.Clipboard,
 	}
 	if res.ClearScrollback {
+		if ms.team != nil {
+			ms.team.ClearPausedState(ms)
+		}
 		ms.emit(protocol.Event{Type: protocol.EventScrollbackReset})
 	}
 	for _, entry := range res.Scrollback {
@@ -1785,6 +2005,7 @@ func (ms *managedSession) InvokeOperation(ctx context.Context, path []string, ar
 			if err := ms.team.CheckHumanPromptAllowed(ms); err != nil {
 				return protocol.OpsInvokeResult{}, err
 			}
+			ms.team.ClearPausedState(ms)
 		}
 		submit := res.SubmitPrompt
 		completeGrill := res.CompleteGrillAfter
@@ -1927,6 +2148,7 @@ func (ms *managedSession) Close(reason string) error {
 	}
 	ms.mu.Lock()
 	ms.closed = true
+	ms.clearActiveTurnLocked("")
 	ms.pending = nil
 	ms.cancelOrphanTimerLocked()
 	ms.cancelChangesTimerLocked()

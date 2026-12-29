@@ -526,7 +526,12 @@ func (h *appHooks) SetInteractionMode(ctx context.Context, mode modes.Mode) (str
 		if tc := h.app.runner.TeamController(); tc != nil && tc.LeasedByTitle() != "" {
 			title = tc.LeasedByTitle()
 		}
-		return "", fmt.Errorf("session is controlled by %s; click Take Over or run /takeover first", title)
+		if mode == modes.ModeTeamLead {
+			return "", fmt.Errorf("this chat is attached to Team Lead %q; click Detach from Team or run /team detach before switching to Team Lead mode", title)
+		}
+		if h.app.runner.IsLeadBusyForMember() {
+			return "", fmt.Errorf("team lead %q is actively working — wait for it to pause or finish, or click Detach from Team first", title)
+		}
 	}
 	return h.app.setInteractionModeInternal(ctx, mode)
 }

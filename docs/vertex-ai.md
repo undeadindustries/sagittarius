@@ -1,9 +1,10 @@
-# Google Cloud Vertex AI (`gemini-vertex`)
+# Google Cloud Vertex AI & Model Garden (`gemini-vertex`)
 
-Sagittarius can reach Gemini through Google Cloud Vertex AI
-(`aiplatform.googleapis.com`). Use this provider (`gemini-vertex`, alias
-`vertex`) when your organization bills Gemini pay-as-you-go to a Google Cloud
-project via a service account or user Application Default Credentials.
+Sagittarius can reach **Gemini** and **Model Garden partner models** through
+Google Cloud Vertex AI (`aiplatform.googleapis.com`). Use this provider
+(`gemini-vertex`, alias `vertex`) when your organization bills Gemini or
+serverless Model Garden models pay-as-you-go to a Google Cloud project via a
+service account or user Application Default Credentials.
 
 > [!IMPORTANT]
 > If you hold a per-user **Gemini Enterprise Standard or Plus** (Agentspace)
@@ -13,9 +14,28 @@ project via a service account or user Application Default Credentials.
 > Enterprise licenses.
 
 The regular **Gemini** provider (`gemini-apikey`, API key from Google AI Studio)
-stays available next to both. `gemini-apikey` and `gemini-vertex` share the
-Google Gen AI SDK (`google.golang.org/genai`), so native tool calls, thinking,
-and retries behave the same way on both.
+stays available next to both, but Google AI Studio serves Google's own
+`gemini-*` and `gemma-*` models only. Partner Model Garden models (Anthropic
+Claude, OpenAI `gpt-oss`, DeepSeek, Meta Llama, Mistral, xAI Grok, Z.ai GLM, and
+custom deployed endpoints) require **Vertex AI** (`gemini-vertex`).
+
+## Supported Model Garden routes
+
+Sagittarius automatically routes each model selected on `gemini-vertex` to the
+matching Vertex AI protocol over an auto-refreshing GCP OAuth2 client:
+
+| Model specifier | Vertex AI endpoint & wire protocol |
+| --- | --- |
+| `gemini-*`, `gemma-*`, `google/*` | `google.golang.org/genai` (`BackendVertexAI`) |
+| `anthropic/claude-*`, `claude-*` | `publishers/anthropic/models/{model}:streamRawPredict` (`anthropic_version: "vertex-2023-10-16"`) |
+| `mistralai/*` | `publishers/mistralai/models/{model}:streamRawPredict` (OpenAI-compatible chat body) |
+| `openai/*`, `deepseek-ai/*`, `meta/*`, `xai/*`, `zai-org/*`, `*-maas` | `endpoints/openapi/chat/completions` (OpenMaaS OpenAI-compatible chat) |
+| `endpoints/{endpoint_id}` | `endpoints/{endpoint_id}/chat/completions` (self-deployed OSS endpoints) |
+
+Partner models such as Anthropic Claude and Meta Llama require one-time
+enablement on their Model Garden card in Google Cloud Console before calling.
+Some OpenMaaS models (for example `openai/gpt-oss-120b-maas`) serve on regional
+locations such as `us-central1` rather than `global`.
 
 ## What the project needs
 

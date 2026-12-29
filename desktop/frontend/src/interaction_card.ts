@@ -131,7 +131,7 @@ export function buildInteractionCardDom(
       askChildren.push(
         el("p", {
           className: "small text-info mb-0",
-          text: "Team Lead is answering this question. Click Take Over below to cancel its turn and answer directly.",
+          text: "Team Lead is answering this question. Click Detach from Team below to cancel its turn and answer directly.",
         }),
       );
     } else {

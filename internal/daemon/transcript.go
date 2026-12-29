@@ -494,7 +494,7 @@ func appendModelEntries(
 
 // historicalTool builds a bounded tool card from a persisted call/response.
 func historicalTool(fc *session.FunctionCallPart, res historicalToolResult, found bool) *protocol.TranscriptTool {
-	summary := tools.FormatToolSummary(fc.Name, fc.Args)
+	summary := tools.FormatTeamToolSummary(fc.Name, fc.Args)
 	if summary == "" {
 		summary = toolArgSummary(fc.Args)
 	}

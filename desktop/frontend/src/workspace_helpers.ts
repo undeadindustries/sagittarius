@@ -174,19 +174,191 @@ export function goalBadgeModalBody(goalText: string, busy: boolean, goalReason?:
   return parts.join("\n\n");
 }
 
+export interface CancelButtonDisplay {
+  label: string;
+  disabled: boolean;
+  title: string;
+  useWarningStyle: boolean;
+}
+
+/**
+ * Computes the composer Stop / Pause / Stop Now / Stopping… / Force Stop button
+ * presentation from pure session state.
+ */
+export function resolveCancelButtonDisplay(opts: {
+  cancelRequestedAtMs: number;
+  nowMs: number;
+  forceStopDelayMs: number;
+  mode: string;
+  hasActiveTurn: boolean;
+  pauseState?: string;
+}): CancelButtonDisplay {
+  const requested = opts.cancelRequestedAtMs;
+  const isPausing = opts.mode === "team-lead" && opts.pauseState === "pausing";
+  const isTeamLeadRunning = opts.mode === "team-lead" && opts.hasActiveTurn;
+
+  if (requested > 0 && opts.nowMs - requested >= opts.forceStopDelayMs) {
+    return {
+      label: "Force Stop",
+      disabled: false,
+      title: "Stop waiting for this turn (Esc again)",
+      useWarningStyle: false,
+    };
+  }
+  if (requested > 0) {
+    return {
+      label: "Stopping…",
+      disabled: true,
+      title: "Waiting for the turn to stop",
+      useWarningStyle: false,
+    };
+  }
+  if (isPausing) {
+    return {
+      label: "Stop Now",
+      disabled: false,
+      title: "Abort immediately instead of waiting for current step to finish",
+      useWarningStyle: false,
+    };
+  }
+  if (isTeamLeadRunning) {
+    return {
+      label: "Pause",
+      disabled: false,
+      title: "Pause or stop Team Lead (Esc)",
+      useWarningStyle: true,
+    };
+  }
+  return {
+    label: "Stop",
+    disabled: false,
+    title: "Cancel active turn (Esc)",
+    useWarningStyle: false,
+  };
+}
+
+/**
+ * Reports whether a turn_done event ended via Cancel or Pause so queued
+ * follow-up prompts are restored to the composer instead of auto-draining.
+ */
+export function shouldRestoreQueueOnTurnDone(
+  wasCancelRequested: boolean,
+  eventPaused?: boolean,
+  pauseState?: string,
+): boolean {
+  return wasCancelRequested || Boolean(eventPaused) || pauseState === "paused";
+}
+
+/** Outcome of {@link resolveQueueDrain}. */
+export type QueueDrainDecision = "empty" | "wait" | "restore" | "send";
+
+/** Inputs for {@link resolveQueueDrain}, read from the session at drain time. */
+export interface QueueDrainInput {
+  queuedCount: number;
+  /** A turn or local slash op is still running; its completion re-drains. */
+  busy: boolean;
+  /** This chat is a Team Member and its Team Lead is actively working. */
+  leadBusy: boolean;
+  /** A sibling Team Lead holds the project write lock. */
+  projectLocked: boolean;
+  /** Effective interaction mode, including a staged next-turn mode. */
+  effectiveMode: string;
+}
+
+/**
+ * Decides what to do with queued prompts when a session goes idle. Team holds
+ * restore the queue to the composer instead of waiting, because no later event
+ * re-drains it and a delayed send would land out of order behind the Team
+ * Lead's work. Ask mode is read-only, so a project write lock never holds it.
+ */
+export function resolveQueueDrain(input: QueueDrainInput): QueueDrainDecision {
+  if (input.queuedCount === 0) return "empty";
+  if (input.busy) return "wait";
+  if (input.leadBusy) return "restore";
+  if (input.projectLocked && input.effectiveMode.trim().toLowerCase() !== "ask") return "restore";
+  return "send";
+}
+
+/** Composer gating for a chat that may be attached to a Team Lead. */
+export interface LeasedComposerState {
+  /** Composer text and Send are locked (only /btw side questions pass). */
+  lockInput: boolean;
+  /** Stop is offered: something is running and the human owns it. */
+  canStop: boolean;
+}
+
+/**
+ * Resolves composer lock and Stop visibility for a possibly attached Team
+ * Member. Input locks only while the Team Lead is working; Stop is hidden
+ * only for turns the Team Lead started, so a human can always stop their own
+ * turn or answer their own questions.
+ */
+export function resolveLeasedComposerState(input: {
+  leadBusy: boolean;
+  teamTurnActive: boolean;
+  hasRunningWork: boolean;
+  isBtw: boolean;
+}): LeasedComposerState {
+  return {
+    lockInput: input.leadBusy && !input.isBtw,
+    canStop: input.hasRunningWork && !input.teamTurnActive,
+  };
+}
+
+/**
+ * Returns the target interaction mode if a slash operation switches away from
+ * `team-lead` mode (e.g. `/mode agent` or `/agent`), or null otherwise.
+ */
+export function parseLeavingTeamLeadModeOp(
+  cleanOp: string,
+  trimmedArgs: string,
+): string | null {
+  const op = cleanOp.trim().toLowerCase();
+  if (op === "mode") {
+    const target = trimmedArgs.trim().toLowerCase();
+    if (target && target !== "team-lead" && isCanonicalMode(target)) {
+      return target;
+    }
+    return null;
+  }
+  if (op === "agent" || op === "plan" || op === "ask" || op === "debug") {
+    return op;
+  }
+  return null;
+}
+
+/** Builds action choices for the Team Lead Pause / Stop / Continue confirmation modal. */
+export function teamPauseModalChoices(): ChoiceButton[] {
+  return [
+    { id: "pause", label: "Pause", className: "btn btn-sm btn-warning" },
+    { id: "stop", label: "Stop immediately", className: "btn btn-sm btn-danger" },
+    { id: "continue", label: "Continue working", className: "btn btn-sm btn-outline-light" },
+  ];
+}
+
 /** Builds action choices for an active `/goal` posture strip badge. */
-export function goalBadgeChoices(goalText: string, busy = false, specPath?: string): ChoiceButton[] {
+export function goalBadgeChoices(
+  goalText: string,
+  busy = false,
+  specPath?: string,
+  teamPauseState?: "" | "pausing" | "paused",
+): ChoiceButton[] {
   const choices: ChoiceButton[] = [];
   if (specPath) {
     choices.push({ id: "open_spec", label: "Open Spec", className: "btn btn-sm btn-outline-info" });
   }
   if (busy) {
-    choices.push({ id: "pause", label: "Pause", className: "btn btn-sm btn-outline-light" });
+    if (teamPauseState !== "pausing") {
+      choices.push({ id: "pause", label: "Pause", className: "btn btn-sm btn-outline-light" });
+    }
     return choices;
   }
   const lower = goalText.toLowerCase();
   const isPausedOrBlocked =
-    lower.includes("paused") || lower.includes("blocked") || lower.includes("budget_limited");
+    teamPauseState === "paused" ||
+    lower.includes("paused") ||
+    lower.includes("blocked") ||
+    lower.includes("budget_limited");
   choices.push(
     isPausedOrBlocked
       ? { id: "resume", label: "Resume", className: "btn btn-sm btn-primary" }

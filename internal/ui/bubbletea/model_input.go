@@ -601,7 +601,7 @@ func (m *model) handleBusyEnter() (tea.Model, tea.Cmd) {
 
 func isConcurrentSafeSlash(line string) bool {
 	l := strings.ToLower(line)
-	return l == "/goal pause" || l == "/goal status" || l == "/stats" ||
+	return l == "/goal pause" || strings.HasPrefix(l, "/goal pause ") || l == "/goal status" || l == "/stats" ||
 		l == "/grill pause" || l == "/grill status" ||
 		l == "/constraints list" ||
 		// Reading the scratchpad mid-turn is the point: it shows what the model
@@ -767,6 +767,24 @@ func (m *model) popQueuedIntoInput() bool {
 	m.syncInputLayout()
 	m.refreshSuggestions()
 	return true
+}
+
+// restoreQueuedIntoInput merges all pending queued messages into the input box
+// (preserving any draft text the user was typing) when a turn parks via Pause.
+func (m *model) restoreQueuedIntoInput() {
+	if len(m.queue) == 0 {
+		return
+	}
+	queued := strings.Join(m.queue, "\n\n")
+	m.queue = nil
+	existing := strings.TrimSpace(m.input.Value())
+	if existing != "" {
+		m.input.SetValue(queued + "\n\n" + existing)
+	} else {
+		m.input.SetValue(queued)
+	}
+	m.syncInputLayout()
+	m.refreshSuggestions()
 }
 
 // flushQueue submits any messages queued during the just-finished turn, joined

@@ -463,7 +463,7 @@ func fetchGeminiModels(ctx context.Context, listURL string, client *http.Client)
 				continue
 			}
 			id := geminiModelID(entry.Name)
-			if id == "" || !strings.HasPrefix(id, "gemini-") {
+			if id == "" || !isGoogleChatModelID(id) {
 				continue
 			}
 			all = append(all, ModelInfo{ID: id, ContextLimit: entry.InputTokenLimit})
@@ -517,20 +517,23 @@ func ModelsURL(baseURL string) string {
 // response omits a context field. Keys are matched exact-first, then by the
 // ordered prefix list below for versioned ids (e.g. gpt-4o-2024-08-06).
 var staticModelContextLimits = map[string]int{
-	"gpt-4o":        128_000,
-	"gpt-4o-mini":   128_000,
-	"gpt-4.1":       1_047_576,
-	"gpt-4.1-mini":  1_047_576,
-	"gpt-4-turbo":   128_000,
-	"gpt-4":         8_192,
-	"gpt-3.5-turbo": 16_385,
-	"gpt-5":         400_000,
-	"gpt-5-codex":   400_000,
-	"o1":            200_000,
-	"o3":            200_000,
-	"o3-mini":       200_000,
-	"o4-mini":       200_000,
+	"gpt-4o":            128_000,
+	"gpt-4o-mini":       128_000,
+	"gpt-4.1":           1_047_576,
+	"gpt-4.1-mini":      1_047_576,
+	"gpt-4-turbo":       128_000,
+	"gpt-4":             8_192,
+	"gpt-3.5-turbo":     16_385,
+	"gpt-5":             400_000,
+	"gpt-5-codex":       400_000,
+	"gpt-oss-120b-maas": 131_072,
+	"o1":                200_000,
+	"o3":                200_000,
+	"o3-mini":           200_000,
+	"o4-mini":           200_000,
 	// Anthropic Claude (verified against platform.claude.com/docs/en/models/overview)
+	"claude-opus-5-6":   1_000_000,
+	"claude-sonnet-5-6": 1_000_000,
 	"claude-opus-5-5":   1_000_000,
 	"claude-sonnet-5-5": 1_000_000,
 	"claude-haiku-5-5":  1_000_000,
@@ -562,6 +565,9 @@ var staticContextPrefixes = []struct {
 	{"gpt-4.1", 1_047_576},
 	{"gpt-4-turbo", 128_000},
 	{"gpt-5", 400_000},
+	{"gpt-oss", 131_072},
+	{"llama-4", 1_048_576},
+	{"llama-3.3", 131_072},
 	{"o4-mini", 200_000},
 	{"o3-mini", 200_000},
 	{"o3", 200_000},

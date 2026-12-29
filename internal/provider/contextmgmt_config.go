@@ -110,10 +110,6 @@ func ResolveContextManagement(settings *config.Settings, liveModel string) Conte
 	if err != nil {
 		return cm
 	}
-	cm.Enabled = endpoint.WireFormat == config.WireFormatOpenAIChat ||
-		endpoint.WireFormat == config.WireFormatGemini ||
-		endpoint.WireFormat == config.WireFormatAnthropic
-
 	providerID := endpoint.ProviderID
 	// Use the caller-supplied live model for per-model lookup; fall back to the
 	// endpoint's persisted default when the caller passes "".
@@ -121,6 +117,14 @@ func ResolveContextManagement(settings *config.Settings, liveModel string) Conte
 	if modelForLookup == "" {
 		modelForLookup = endpoint.Model
 	}
+	effectiveWire := config.ResolveModelWireFormat(settings, providerID, modelForLookup)
+	if effectiveWire == "" {
+		effectiveWire = endpoint.WireFormat
+	}
+	cm.Enabled = effectiveWire == config.WireFormatOpenAIChat ||
+		effectiveWire == config.WireFormatGemini ||
+		effectiveWire == config.WireFormatAnthropic
+
 	staticLimit := 0
 	if isCloudStaticContextEndpoint(endpoint.ProviderID, endpoint.BaseURL) {
 		staticLimit = StaticContextLimit(modelForLookup)
@@ -130,11 +134,11 @@ func ResolveContextManagement(settings *config.Settings, liveModel string) Conte
 	// Adaptive tightening is tuned for small local windows; disable it on
 	// large-context (>= 128k) cloud models so weak tool-heavy compressions do
 	// not prematurely crush usable context down to 30%.
-	cm.Adaptive = endpoint.WireFormat == config.WireFormatOpenAIChat && cm.ContextLimit < largeContextWindowThreshold
-	if endpoint.WireFormat == config.WireFormatGemini {
+	cm.Adaptive = effectiveWire == config.WireFormatOpenAIChat && cm.ContextLimit < largeContextWindowThreshold
+	if effectiveWire == config.WireFormatGemini {
 		cm.EstimateScale = geminiColdStartTokenizerScale
 	}
-	if endpoint.WireFormat == config.WireFormatAnthropic {
+	if effectiveWire == config.WireFormatAnthropic {
 		cm.ReservedResponseTokens = resolveAnthropicReservedResponseTokens(settings, providerID, modelForLookup, cm.ContextLimit)
 		if isAnthropicDenseTokenizerModel(modelForLookup) {
 			cm.EstimateScale = anthropicDenseTokenizerScale
@@ -142,7 +146,7 @@ func ResolveContextManagement(settings *config.Settings, liveModel string) Conte
 	}
 	applyInstanceContextKnobs(&cm, providerInstance(settings, providerID))
 	if !cm.CompressionThresholdUserSet {
-		if endpoint.WireFormat == config.WireFormatGemini {
+		if effectiveWire == config.WireFormatGemini {
 			cm.CompressionThreshold = 0.5
 		} else {
 			// Seed an unpinned threshold from the system-prompt variant and
@@ -280,7 +284,11 @@ func CloudStaticContextLimit(settings *config.Settings, providerID, modelID stri
 }
 
 func isCloudStaticContextEndpoint(providerID, baseURL string) bool {
-	if _, ok := config.LookupProviderPreset(config.NormalizeProviderID(providerID)); !ok {
+	norm := config.NormalizeProviderID(providerID)
+	if norm == string(config.BuiltInGeminiVertex) || norm == string(config.BuiltInGeminiEnterprise) {
+		return true
+	}
+	if _, ok := config.LookupProviderPreset(norm); !ok {
 		return false
 	}
 	return !isLocalEndpointURL(baseURL)

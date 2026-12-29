@@ -1085,14 +1085,23 @@ func RemoveCustomProvider(settings *config.Settings, id string) error {
 	if _, ok := settings.Providers.Custom[id]; !ok {
 		return fmt.Errorf("remove custom provider: %q not found", id)
 	}
+	wasActive := settings.Providers.Active == id
 	delete(settings.Providers.Custom, id)
 	if settings.Providers.Extra != nil {
 		delete(settings.Providers.Extra, id)
 	}
-	if settings.Providers.Active == id {
+	if wasActive {
 		settings.Providers.Active = ""
 	}
 	PruneModelOverrides(settings)
+	if wasActive {
+		if pairs := AllActiveModels(settings); len(pairs) > 0 {
+			settings.Providers.Active = pairs[0].ProviderID
+			if inst := providerInstance(settings, pairs[0].ProviderID); inst == nil || strings.TrimSpace(inst.Model) == "" {
+				_ = SetProviderModel(settings, pairs[0].ProviderID, pairs[0].Model)
+			}
+		}
+	}
 	return nil
 }
 

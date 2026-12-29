@@ -184,6 +184,20 @@ export function resolveWorkingIndicator(
     return { visible: true, spinning: true, isError: false, text: `${label} (${secs}s)` };
   }
 
+  const isPausing = cur.handle.status.team?.pauseState === "pausing";
+  if (isPausing) {
+    const waitingOn = (cur.handle.status.team?.pauseWaitingOn ?? "").trim();
+    const text = waitingOn
+      ? `Pausing — waiting on ${waitingOn}…`
+      : "Pausing after current step…";
+    return {
+      visible: true,
+      spinning: true,
+      isError: false,
+      text,
+    };
+  }
+
   if (cur.activeTurnId) {
     if (remoteReconnecting) {
       const started = cur.hostReconnectStartedAtMs || cur.turnStartedAtMs || nowMs;
@@ -251,13 +265,15 @@ export function resolveWorkingIndicator(
 
 export type SessionDotState =
   | "disconnected"
+  | "paused"
   | "waiting"
   | "working"
   | "error"
   | "done";
 
 /**
- * Computes the 5-state sidebar status dot for a session row:
+ * Computes the sidebar status dot for a session row:
+ * - "paused": Team Lead session parked in a durable Paused state (live or cold)
  * - "disconnected": session is not live in the daemon (hollow circle)
  * - "waiting": live session awaiting user input (approval, ask_user, plan review, or /grill)
  * - "working": live session actively running a turn or operation
@@ -265,9 +281,19 @@ export type SessionDotState =
  * - "done": live session that is connected and idle
  */
 export function computeSessionDotState(
-  summary: Pick<SessionSummary, "live">,
+  summary: Pick<SessionSummary, "live" | "isPaused">,
   localState?: SessionViewState,
 ): SessionDotState {
+  if (localState?.handle.status.team?.pauseState === "pausing") {
+    return "working";
+  }
+  const isPaused =
+    summary.live && localState !== undefined
+      ? localState.handle.status.team?.pauseState === "paused"
+      : Boolean(summary.isPaused) || localState?.handle.status.team?.pauseState === "paused";
+  if (isPaused && !localState?.activeTurnId && !localState?.pendingOpLabel) {
+    return "paused";
+  }
   if (!summary.live) {
     return "disconnected";
   }
@@ -753,6 +779,11 @@ function updateStatus(handle: SessionHandle, status: StatusSnapshot): void {
     handle.model = status.model;
   }
   handle.isTeamLead = status.mode === "team-lead" || Boolean(status.team);
+  if (status.team?.pauseState === "paused") {
+    handle.isPaused = true;
+  } else {
+    delete handle.isPaused;
+  }
   if (status.leasedBy) {
     handle.leasedBySessionId = status.leasedBy.leadSessionId;
     if (status.leasedBy.memberName) {

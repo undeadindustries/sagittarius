@@ -1036,6 +1036,9 @@
           },
           "type": "array"
         },
+        "paused": {
+          "type": "boolean"
+        },
         "pendingFiles": {
           "type": "integer"
         },
@@ -4452,6 +4455,36 @@
       ],
       "type": "object"
     },
+    "PauseParams": {
+      "additionalProperties": false,
+      "properties": {
+        "note": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        },
+        "turnId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "PauseResult": {
+      "additionalProperties": false,
+      "properties": {
+        "state": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "state"
+      ],
+      "type": "object"
+    },
     "PeerInfo": {
       "additionalProperties": false,
       "properties": {
@@ -5871,6 +5904,27 @@
       ],
       "type": "object"
     },
+    "ResumePausedParams": {
+      "additionalProperties": false,
+      "properties": {
+        "clientId": {
+          "type": "string"
+        },
+        "note": {
+          "type": "string"
+        },
+        "origin": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId"
+      ],
+      "type": "object"
+    },
     "SessionArchiveParams": {
       "additionalProperties": false,
       "properties": {
@@ -6015,6 +6069,9 @@
         },
         "hostId": {
           "type": "string"
+        },
+        "isPaused": {
+          "type": "boolean"
         },
         "isTeamLead": {
           "type": "boolean"
@@ -6467,6 +6524,9 @@
         },
         "hostId": {
           "type": "string"
+        },
+        "isPaused": {
+          "type": "boolean"
         },
         "isTeamLead": {
           "type": "boolean"
@@ -7114,6 +7174,18 @@
           },
           "type": "array"
         },
+        "pauseNote": {
+          "type": "string"
+        },
+        "pauseState": {
+          "type": "string"
+        },
+        "pauseWaitingOn": {
+          "type": "string"
+        },
+        "pausedAt": {
+          "type": "string"
+        },
         "pendingConfirms": {
           "items": {
             "$ref": "#/$defs/TeamPendingConfirm"
@@ -7139,6 +7211,12 @@
     "TeamLeaseInfo": {
       "additionalProperties": false,
       "properties": {
+        "adopted": {
+          "type": "boolean"
+        },
+        "leadBusy": {
+          "type": "boolean"
+        },
         "leadSessionId": {
           "type": "string"
         },
@@ -7156,6 +7234,9 @@
         },
         "teamId": {
           "type": "string"
+        },
+        "teamTurnActive": {
+          "type": "boolean"
         }
       },
       "required": [
@@ -7168,6 +7249,9 @@
     "TeamMemberSummary": {
       "additionalProperties": false,
       "properties": {
+        "adopted": {
+          "type": "boolean"
+        },
         "approvedPlanPath": {
           "type": "string"
         },
@@ -7212,6 +7296,9 @@
         },
         "title": {
           "type": "string"
+        },
+        "userConfigured": {
+          "type": "boolean"
         }
       },
       "required": [

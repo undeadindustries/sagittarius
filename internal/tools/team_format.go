@@ -12,10 +12,10 @@ const (
 	teamResponseCapGap = 1
 )
 
-// formatTeamToolSummary builds a concise, human-readable one-line summary for
+// FormatTeamToolSummary builds a concise, human-readable one-line summary for
 // Team Lead orchestration tool calls so UI cards show who is being directed or
 // configured instead of bare wire names.
-func formatTeamToolSummary(toolName string, args map[string]any) string {
+func FormatTeamToolSummary(toolName string, args map[string]any) string {
 	switch canonicalToolName(toolName) {
 	case TeamSendToolName:
 		return formatTeamSendSummary(args)

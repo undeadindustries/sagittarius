@@ -249,6 +249,12 @@ func (a *AttachedApp) runDelivery() {
 // goroutine.
 func (a *AttachedApp) deliver(out chan ui.StreamEvent, tUI ui.UI, ev ui.StreamEvent, terminal, forwardIdle bool) {
 	if out != nil {
+		a.mu.Lock()
+		_, open := a.openOuts[out]
+		a.mu.Unlock()
+		if !open {
+			return
+		}
 		select {
 		case out <- ev:
 		case <-a.deliverStop:
@@ -421,12 +427,12 @@ func (a *AttachedApp) HandlePrompt(ctx context.Context, prompt ui.Prompt) (<-cha
 	a.mu.Lock()
 	leased := a.statusSnap.LeasedBy
 	a.mu.Unlock()
-	if leased != nil {
+	if leased != nil && leased.LeadBusy {
 		leadLabel := strings.TrimSpace(leased.LeadTitle)
 		if leadLabel == "" {
 			leadLabel = leased.LeadSessionID
 		}
-		return nil, fmt.Errorf("session is controlled by Team Lead %q; run /takeover to resume manual control or /btw <question> for a side question", leadLabel)
+		return nil, fmt.Errorf("team lead %q is actively working — wait for it to pause/finish, use /btw <question>, or run /team detach", leadLabel)
 	}
 
 	var blocks []protocol.ContentBlock
@@ -667,23 +673,29 @@ func (a *AttachedApp) AskBtw(ctx context.Context, question string) (<-chan ui.St
 }
 
 func (a *AttachedApp) invokeSlash(ctx context.Context, line string) (<-chan ui.StreamEvent, error) {
-	out := make(chan ui.StreamEvent, 16)
-	go func() {
-		defer close(out)
-		defer a.refreshOpsAsync()
-		raw := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "/"))
-		fields := strings.Fields(raw)
-		if len(fields) == 0 {
-			out <- ui.StreamEvent{Type: ui.StreamDone}
-			return
-		}
-		if strings.EqualFold(fields[0], "sudo") {
-			a.invokeSudo(ctx, line, out)
-			return
-		}
-		if strings.EqualFold(fields[0], "takeover") {
-			cli := a.currentClient()
-			sid := a.currentSessionID()
+	raw := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "/"))
+	fields := strings.Fields(raw)
+
+	// Client-side slash handlers (/sudo, /takeover, bare /) never start a daemon
+	// turn and /sudo intentionally closes + reattaches the session; keep their
+	// stream private so EventSessionClosed cannot close out underneath them.
+	if len(fields) == 0 || strings.EqualFold(fields[0], "sudo") || strings.EqualFold(fields[0], "takeover") {
+		out := make(chan ui.StreamEvent, 64)
+		a.mu.Lock()
+		sid := a.sessionID
+		cli := a.client
+		a.mu.Unlock()
+		go func() {
+			defer close(out)
+			defer a.refreshOpsAsync()
+			if len(fields) == 0 {
+				out <- ui.StreamEvent{Type: ui.StreamDone}
+				return
+			}
+			if strings.EqualFold(fields[0], "sudo") {
+				a.invokeSudo(ctx, line, out)
+				return
+			}
 			res, err := cli.TeamTakeOver(ctx, protocol.TeamTakeOverParams{
 				SessionID:  sid,
 				CancelTurn: true,
@@ -706,45 +718,117 @@ func (a *AttachedApp) invokeSlash(ctx context.Context, line string) (<-chan ui.S
 			}
 			out <- ui.StreamEvent{Type: ui.StreamInfo, Text: "Manual control restored. Team Lead lease released.\n"}
 			out <- ui.StreamEvent{Type: ui.StreamDone}
+		}()
+		return out, nil
+	}
+
+	out := make(chan ui.StreamEvent, turnStreamBuffer)
+	a.mu.Lock()
+	preRegistered := false
+	if a.turnOut == nil && !a.closed {
+		a.turnOut = out
+		a.openOuts[out] = struct{}{}
+		preRegistered = true
+	}
+	sid := a.sessionID
+	cli := a.client
+	a.mu.Unlock()
+
+	emitSlash := func(ev ui.StreamEvent, mustKeep bool) {
+		if !preRegistered {
+			select {
+			case out <- ev:
+			case <-ctx.Done():
+			}
 			return
 		}
+		a.enqueue(func() { a.deliver(out, nil, ev, false, false) }, mustKeep)
+	}
+	closeNonTurnOut := func() {
+		if !preRegistered {
+			close(out)
+			return
+		}
+		a.mu.Lock()
+		if a.turnOut == out {
+			a.turnOut = nil
+		}
+		a.mu.Unlock()
+		a.enqueue(func() { a.closeOut(out) }, true)
+	}
+
+	go func() {
+		defer a.refreshOpsAsync()
 		path, args := a.matchOpPath(fields)
-		cli := a.currentClient()
 		res, err := cli.OpsInvoke(ctx, protocol.OpsInvokeParams{
-			SessionID: a.currentSessionID(),
+			SessionID: sid,
 			Path:      path,
 			Args:      args,
 		})
 		if err != nil {
-			out <- ui.StreamEvent{Type: ui.StreamError, Err: err}
-			out <- ui.StreamEvent{Type: ui.StreamDone}
+			emitSlash(ui.StreamEvent{Type: ui.StreamError, Err: err}, true)
+			emitSlash(ui.StreamEvent{Type: ui.StreamDone}, true)
+			closeNonTurnOut()
 			return
 		}
 		if res.UpdateNeedsSudo != nil {
-			a.handleSudoUpdate(ctx, res.UpdateNeedsSudo, out)
+			defer closeNonTurnOut()
+			sudoCh := make(chan ui.StreamEvent, 16)
+			go func() {
+				defer close(sudoCh)
+				a.handleSudoUpdate(ctx, res.UpdateNeedsSudo, sudoCh)
+			}()
+			for ev := range sudoCh {
+				emitSlash(ev, ev.Type == ui.StreamDone || ev.Type == ui.StreamError)
+			}
 			return
 		}
 		if res.Quit {
-			out <- ui.StreamEvent{Type: ui.StreamQuit}
-			out <- ui.StreamEvent{Type: ui.StreamDone}
+			emitSlash(ui.StreamEvent{Type: ui.StreamQuit}, true)
+			emitSlash(ui.StreamEvent{Type: ui.StreamDone}, true)
+			closeNonTurnOut()
 			return
 		}
 		if res.Clipboard != "" {
-			out <- ui.StreamEvent{Type: ui.StreamCopyToClipboard, Text: res.Clipboard}
+			emitSlash(ui.StreamEvent{Type: ui.StreamCopyToClipboard, Text: res.Clipboard}, true)
 		}
 		if res.ThemeName != "" {
-			out <- ui.StreamEvent{Type: ui.StreamSetTheme, Text: res.ThemeName}
+			emitSlash(ui.StreamEvent{Type: ui.StreamSetTheme, Text: res.ThemeName}, true)
 		}
 		if res.Messages != "" {
-			out <- ui.StreamEvent{Type: ui.StreamInfo, Text: res.Messages + "\n"}
+			emitSlash(ui.StreamEvent{Type: ui.StreamInfo, Text: res.Messages + "\n"}, true)
 		}
 		if res.OpenDialog != "" {
-			out <- ui.StreamEvent{
+			emitSlash(ui.StreamEvent{
 				Type: ui.StreamInfo,
 				Text: fmt.Sprintf("Dialog %q is managed by the host session; pass arguments directly (see /help) or run in-process without --attach.\n", res.OpenDialog),
-			}
+			}, true)
 		}
-		out <- ui.StreamEvent{Type: ui.StreamDone}
+		// Turn-starting slash operations (such as /team resume, /goal resume,
+		// /goal <new>, /proceed) stream until EventTurnDone closes out.
+		if preRegistered && res.TurnID != "" {
+			turnID := res.TurnID
+			a.mu.Lock()
+			stillOpen := a.turnOut == out
+			if stillOpen {
+				a.activeTurn = turnID
+			}
+			a.mu.Unlock()
+			if stillOpen {
+				go func() {
+					<-ctx.Done()
+					a.mu.Lock()
+					stillActive := a.activeTurn == turnID && a.sessionID == sid && a.client == cli
+					a.mu.Unlock()
+					if stillActive {
+						_ = cli.Cancel(context.Background(), sid, turnID)
+					}
+				}()
+			}
+			return
+		}
+		emitSlash(ui.StreamEvent{Type: ui.StreamDone}, true)
+		closeNonTurnOut()
 	}()
 	return out, nil
 }
@@ -1196,7 +1280,7 @@ func (a *AttachedApp) toStreamEvent(ev protocol.Event) (ui.StreamEvent, bool) {
 			MirroredConfirm: targetSessID != a.currentSessionID(),
 		}, true
 	case protocol.EventTurnDone, protocol.EventSessionClosed:
-		return ui.StreamEvent{Type: ui.StreamDone}, true
+		return ui.StreamEvent{Type: ui.StreamDone, Paused: ev.Paused}, true
 	default:
 		return ui.StreamEvent{}, false
 	}
@@ -1330,6 +1414,16 @@ func (a *AttachedApp) ComposerStatus() ui.ComposerStatus {
 		teamText = fmt.Sprintf("Team: %d %s · %d %s",
 			mCount, pluralWord(mCount, "member", "members"),
 			gCount, pluralWord(gCount, "project", "projects"))
+		switch st.Team.PauseState {
+		case "pausing":
+			if w := strings.TrimSpace(st.Team.PauseWaitingOn); w != "" {
+				teamText = fmt.Sprintf("Team: Pausing (waiting on %s)…", w)
+			} else {
+				teamText = "Team: Pausing…"
+			}
+		case "paused":
+			teamText = "Team: Paused (/team resume)"
+		}
 	}
 	leasedText := ""
 	if st.LeasedBy != nil {

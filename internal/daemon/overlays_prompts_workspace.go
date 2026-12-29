@@ -106,7 +106,7 @@ func (s *Server) handlePromptsGet(_ context.Context, raw json.RawMessage) (any, 
 	return protocol.PromptsGetResult{Name: in.Name, Body: body}, nil
 }
 
-func (s *Server) handlePromptsSelect(ctx context.Context, raw json.RawMessage) (any, error) {
+func (s *Server) handlePromptsSelect(ctx context.Context, raw json.RawMessage) (_ any, retErr error) {
 	var in protocol.PromptsSelectParams
 	if err := json.Unmarshal(raw, &in); err != nil {
 		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
@@ -115,14 +115,12 @@ func (s *Server) handlePromptsSelect(ctx context.Context, raw json.RawMessage) (
 	if err != nil {
 		return nil, err
 	}
-	if err := s.team.CheckHumanMutationAllowed(ms); err != nil {
-		return nil, err
-	}
 	deps := ms.app.SystemPromptDialogDeps()
 	scope, err := resolveChatAwareScope(in.Scope, deps.ProjectAvailable())
 	if err != nil {
 		return nil, err
 	}
+	defer s.markMemberConfiguredOnSuccess(ms, scope == config.ScopeChat, &retErr)
 	// Validate preset / custom prompt file outside session locks so disk I/O
 	// never holds opMu or ms.mu and invalid names fail synchronously mid-turn.
 	validatedPreset, err := validatePresetID(deps, in.PresetID)
@@ -181,9 +179,6 @@ func (s *Server) handlePromptsSave(ctx context.Context, raw json.RawMessage) (an
 	if err != nil {
 		return nil, err
 	}
-	if err := s.team.CheckHumanMutationAllowed(ms); err != nil {
-		return nil, err
-	}
 	deps := ms.app.SystemPromptDialogDeps()
 	var info string
 	var fanFrom, fanTo string
@@ -239,9 +234,6 @@ func (s *Server) handlePromptsDelete(ctx context.Context, raw json.RawMessage) (
 	}
 	ms, err := s.lookupSession(in.SessionID)
 	if err != nil {
-		return nil, err
-	}
-	if err := s.team.CheckHumanMutationAllowed(ms); err != nil {
 		return nil, err
 	}
 	normName, _ := customprompt.NormalizeName(in.Name)
@@ -356,9 +348,6 @@ func (s *Server) handleMemoryMutate(ctx context.Context, raw json.RawMessage) (a
 	}
 	ms, err := s.lookupSession(in.SessionID)
 	if err != nil {
-		return nil, err
-	}
-	if err := s.team.CheckHumanMutationAllowed(ms); err != nil {
 		return nil, err
 	}
 	h := ms.app.SlashHooks()

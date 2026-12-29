@@ -340,6 +340,7 @@ func (ps *proxiedRemoteSession) onRemoteEvent(ev protocol.Event) {
 		stampBrainRemoteStatus(&cp, ps.ws.HostID, state, ps.id, ps.gchat)
 		ev.Status = &cp
 		ps.handle.Status = cp
+		ps.handle.IsPaused = cp.Team != nil && cp.Team.PauseState == teamPauseStatePaused
 		if cp.Mode != "" {
 			ps.handle.Mode = cp.Mode
 		}
@@ -1233,10 +1234,20 @@ func shouldReconnectProxiedMethod(method string) bool {
 
 func proxiedMethodStartsTurn(method string, opPath []string) bool {
 	switch method {
-	case protocol.MethodSessionPrompt, protocol.MethodPlanRespond:
+	case protocol.MethodSessionPrompt, protocol.MethodSessionResumePaused, protocol.MethodPlanRespond:
 		return true
 	case protocol.MethodOpsInvoke:
-		return len(opPath) > 0 && strings.EqualFold(strings.TrimSpace(opPath[0]), "proceed")
+		if len(opPath) == 0 {
+			return false
+		}
+		head := strings.ToLower(strings.TrimSpace(opPath[0]))
+		if head == "proceed" {
+			return true
+		}
+		if len(opPath) >= 2 && (head == "team" || head == "goal") && strings.EqualFold(strings.TrimSpace(opPath[1]), "resume") {
+			return true
+		}
+		return false
 	default:
 		return false
 	}

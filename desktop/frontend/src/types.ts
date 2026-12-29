@@ -46,6 +46,7 @@ export interface ProjectRef {
   runAsUser?: string;
   general?: boolean;
   isTeamLead?: boolean;
+  isPaused?: boolean;
   leasedBySessionId?: string;
   teamMemberName?: string;
 }
@@ -97,6 +98,7 @@ export interface SessionSummary {
   runAsUser?: string;
   general?: boolean;
   isTeamLead?: boolean;
+  isPaused?: boolean;
   leasedBySessionId?: string;
   teamMemberName?: string;
   googleChatBridged?: boolean;
@@ -233,6 +235,8 @@ export interface TeamMemberSummary {
   planApproved?: boolean;
   approvedPlanPath?: string;
   pendingApprovals?: number;
+  adopted?: boolean;
+  userConfigured?: boolean;
 }
 
 export interface TeamPendingConfirm {
@@ -252,6 +256,10 @@ export interface TeamLeadStatus {
   grants?: TeamWorkspaceGrant[];
   members?: TeamMemberSummary[];
   pendingConfirms?: TeamPendingConfirm[];
+  pauseState?: "" | "pausing" | "paused";
+  pauseWaitingOn?: string;
+  pausedAt?: string;
+  pauseNote?: string;
 }
 
 export interface TeamLeaseInfo {
@@ -261,6 +269,9 @@ export interface TeamLeaseInfo {
   memberName?: string;
   requirePlanBeforeEdits?: boolean;
   planApproved?: boolean;
+  leadBusy?: boolean;
+  teamTurnActive?: boolean;
+  adopted?: boolean;
 }
 
 export interface ProjectLockInfo {
@@ -333,6 +344,7 @@ export interface SessionHandle {
   runAsUser?: string;
   general?: boolean;
   isTeamLead?: boolean;
+  isPaused?: boolean;
   leasedBySessionId?: string;
   teamMemberName?: string;
   googleChatBridged?: boolean;
@@ -995,6 +1007,7 @@ export interface DaemonEvent {
   badge?: string;
   exitCode?: number;
   isError?: boolean;
+  paused?: boolean;
   diff?: string;
   scrollbackRole?: string;
   origin?: string;

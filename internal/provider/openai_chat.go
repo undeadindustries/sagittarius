@@ -18,6 +18,8 @@ import (
 type OpenAIChatGenerator struct {
 	client          *http.Client
 	url             string
+	urlForModel     func(model string) (targetURL, wireModel string, err error)
+	mapHTTPError    func(statusCode int, bodyPreview string) error
 	model           string
 	timeout         time.Duration
 	bearer          string
@@ -37,6 +39,8 @@ type OpenAIChatGenerator struct {
 // OpenAIChatConfig holds runtime options for an OpenAIChatGenerator.
 type OpenAIChatConfig struct {
 	BaseURL         string
+	URLForModel     func(model string) (targetURL, wireModel string, err error)
+	MapHTTPError    func(statusCode int, bodyPreview string) error
 	Model           string
 	Timeout         time.Duration
 	Bearer          string
@@ -54,10 +58,10 @@ type OpenAIChatConfig struct {
 
 // NewOpenAIChatGenerator constructs an OpenAIChatGenerator.
 func NewOpenAIChatGenerator(cfg OpenAIChatConfig) (*OpenAIChatGenerator, error) {
-	if strings.TrimSpace(cfg.BaseURL) == "" {
+	if strings.TrimSpace(cfg.BaseURL) == "" && cfg.URLForModel == nil {
 		return nil, fmt.Errorf("openai chat generator: base url is required")
 	}
-	if cfg.Model == "" {
+	if cfg.Model == "" && cfg.URLForModel == nil {
 		return nil, fmt.Errorf("openai chat generator: model is required")
 	}
 	client := cfg.HTTPClient
@@ -75,9 +79,15 @@ func NewOpenAIChatGenerator(cfg OpenAIChatConfig) (*OpenAIChatGenerator, error) 
 			"url", cfg.BaseURL,
 		)
 	}
+	var staticURL string
+	if strings.TrimSpace(cfg.BaseURL) != "" {
+		staticURL = ChatCompletionsURL(cfg.BaseURL)
+	}
 	return &OpenAIChatGenerator{
 		client:            client,
-		url:               ChatCompletionsURL(cfg.BaseURL),
+		url:               staticURL,
+		urlForModel:       cfg.URLForModel,
+		mapHTTPError:      cfg.MapHTTPError,
 		model:             cfg.Model,
 		timeout:           cfg.Timeout,
 		bearer:            cfg.Bearer,
@@ -88,6 +98,13 @@ func NewOpenAIChatGenerator(cfg OpenAIChatConfig) (*OpenAIChatGenerator, error) 
 		connectTimeout:    cfg.ConnectTimeout,
 		firstTokenTimeout: cfg.FirstTokenTimeout,
 	}, nil
+}
+
+func (g *OpenAIChatGenerator) resolveTarget(model string) (targetURL, wireModel string, err error) {
+	if g.urlForModel != nil {
+		return g.urlForModel(model)
+	}
+	return g.url, model, nil
 }
 
 // DebugWireRequest implements WireRequestDebugger: it builds the chat-completions
@@ -101,7 +118,11 @@ func (g *OpenAIChatGenerator) DebugWireRequest(req *GenerateRequest) ([]byte, er
 	if req.Model != "" {
 		model = req.Model
 	}
-	chatReq := BuildOpenAIChatRequest(g.effectiveRequest(req), model, g.toolCallParsing, g.temperature)
+	_, wireModel, err := g.resolveTarget(model)
+	if err != nil {
+		return nil, err
+	}
+	chatReq := BuildOpenAIChatRequest(g.effectiveRequest(req), wireModel, g.toolCallParsing, g.temperature)
 	return json.MarshalIndent(chatReq, "", "  ")
 }
 
@@ -130,9 +151,13 @@ func (g *OpenAIChatGenerator) GenerateContentStream(
 	if req.Model != "" {
 		model = req.Model
 	}
+	targetURL, wireModel, err := g.resolveTarget(model)
+	if err != nil {
+		return nil, err
+	}
 
 	effReq := g.effectiveRequest(req)
-	chatReq := BuildOpenAIChatRequest(effReq, model, g.toolCallParsing, g.temperature)
+	chatReq := BuildOpenAIChatRequest(effReq, wireModel, g.toolCallParsing, g.temperature)
 	body, err := encodeChatRequestBody(chatReq)
 	if err != nil {
 		return nil, fmt.Errorf("encode openai request: %w", err)
@@ -144,7 +169,7 @@ func (g *OpenAIChatGenerator) GenerateContentStream(
 	go func() {
 		defer close(ch)
 		err := runWithPreOutputRetry(ctx, g.providerID, ch, g.retryBackoffs, func() preOutputAttempt {
-			res := g.streamOnce(ctx, body, requireArgs, ch)
+			res := g.streamOnce(ctx, targetURL, body, requireArgs, ch)
 			res.onTransportRetry = func() { closeIdleConnections(g.client) }
 			return res
 		})
@@ -157,6 +182,7 @@ func (g *OpenAIChatGenerator) GenerateContentStream(
 
 func (g *OpenAIChatGenerator) streamOnce(
 	ctx context.Context,
+	targetURL string,
 	body []byte,
 	requireArgs map[string]bool,
 	ch chan<- StreamResponse,
@@ -173,7 +199,7 @@ func (g *OpenAIChatGenerator) streamOnce(
 	streamCtx = guard.ctx
 
 	guard.armConnect()
-	resp, err := postSSE(streamCtx, g.client, g.url, g.bearer, body)
+	resp, err := postSSE(streamCtx, g.client, targetURL, g.bearer, body)
 	if err != nil {
 		return preOutputAttempt{err: err}
 	}
@@ -182,7 +208,12 @@ func (g *OpenAIChatGenerator) streamOnce(
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		preview := readBodyPreview(resp.Body, 2048)
-		mapped := mapHTTPError(resp.StatusCode, preview)
+		var mapped error
+		if g.mapHTTPError != nil {
+			mapped = g.mapHTTPError(resp.StatusCode, preview)
+		} else {
+			mapped = mapHTTPError(resp.StatusCode, preview)
+		}
 		retryable, retryAfter := classifyRetryableHTTPStatus(resp.StatusCode, preview, resp.Header.Get("Retry-After"))
 		return preOutputAttempt{
 			retryable:  retryable,
@@ -195,7 +226,7 @@ func (g *OpenAIChatGenerator) streamOnce(
 	if !isSSEContentType(contentType) {
 		preview := readBodyPreview(resp.Body, 2048)
 		return preOutputAttempt{err: fmt.Errorf("provider at %s returned unexpected Content-Type %q (expected text/event-stream). Body preview: %s",
-			g.url, contentType, preview)}
+			targetURL, contentType, preview)}
 	}
 
 	emitted := false
@@ -213,23 +244,27 @@ func (g *OpenAIChatGenerator) streamOnce(
 		// A non-streaming reply sends headers only after the whole generation,
 		// so neither stall budget applies to it.
 		guard.firstOutput()
-		return preOutputAttempt{emitted: emitted, err: g.retryNonStreaming(streamCtx, body, ch)}
+		return preOutputAttempt{emitted: emitted, err: g.retryNonStreaming(streamCtx, targetURL, body, ch)}
 	}
 	return preOutputAttempt{emitted: emitted}
 }
 
-func (g *OpenAIChatGenerator) retryNonStreaming(ctx context.Context, streamBody []byte, ch chan<- StreamResponse) error {
+func (g *OpenAIChatGenerator) retryNonStreaming(ctx context.Context, targetURL string, streamBody []byte, ch chan<- StreamResponse) error {
 	retryBody, err := cloneRequestBodyForRetry(streamBody)
 	if err != nil {
 		return err
 	}
-	resp, err := postSSE(ctx, g.client, g.url, g.bearer, retryBody)
+	resp, err := postSSE(ctx, g.client, targetURL, g.bearer, retryBody)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return mapHTTPError(resp.StatusCode, readBodyPreview(resp.Body, 2048))
+		preview := readBodyPreview(resp.Body, 2048)
+		if g.mapHTTPError != nil {
+			return g.mapHTTPError(resp.StatusCode, preview)
+		}
+		return mapHTTPError(resp.StatusCode, preview)
 	}
 	raw, err := io.ReadAll(resp.Body)
 	if err != nil {

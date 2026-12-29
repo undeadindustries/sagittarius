@@ -13,6 +13,7 @@ import (
 type TeamHooks interface {
 	HasTeamController() bool
 	IsLeasedMember() bool
+	IsLeadBusyForMember() bool
 	LeasedByTitle() string
 	TeamStatusText(ctx context.Context) (string, error)
 	TeamGrantProject(ctx context.Context, hostID, root string) (string, error)
@@ -47,6 +48,18 @@ func isLeasedSession(ctx *Context) (bool, string) {
 	return true, title
 }
 
+func isLeadBusyOnSession(ctx *Context) (bool, string) {
+	th, ok := teamHooksOf(ctx)
+	if !ok || !th.IsLeadBusyForMember() {
+		return false, ""
+	}
+	title := strings.TrimSpace(th.LeasedByTitle())
+	if title == "" {
+		title = "Team Lead"
+	}
+	return true, title
+}
+
 func teamLeadCommand() Command {
 	return Command{
 		Name:        "team-lead",
@@ -62,20 +75,22 @@ func handleModeSetTeamLead(ctx *Context) Result {
 func takeOverCommand() Command {
 	return Command{
 		Name:        "takeover",
-		Description: "Revoke Team Lead control of this chat and resume manual input",
+		Description: "Detach this chat from Team Lead's roster",
 		MidTurn:     true,
-		Handler: func(ctx *Context) Result {
-			th, ok := teamHooksOf(ctx)
-			if !ok {
-				return InfoResult("Team takeover requires a daemon-managed session ('sagittarius' or 'sagittarius --attach').")
-			}
-			msg, err := th.TeamTakeOver(ctx.Ctx)
-			if err != nil {
-				return ErrorResult(err)
-			}
-			return InfoResult(msg)
-		},
+		Handler:     handleTeamDetach,
 	}
+}
+
+func handleTeamDetach(ctx *Context) Result {
+	th, ok := teamHooksOf(ctx)
+	if !ok {
+		return InfoResult("Team detach requires a daemon-managed session ('sagittarius' or 'sagittarius --attach').")
+	}
+	msg, err := th.TeamTakeOver(ctx.Ctx)
+	if err != nil {
+		return ErrorResult(err)
+	}
+	return InfoResult(msg)
 }
 
 func teamCommand() Command {
@@ -118,6 +133,12 @@ func teamCommand() Command {
 				Handler:     handleTeamRelease,
 			},
 			{
+				Name:        "detach",
+				Description: "Detach this chat from its Team Lead's roster (alias for /takeover)",
+				MidTurn:     true,
+				Handler:     handleTeamDetach,
+			},
+			{
 				Name:        "plan-gate",
 				Description: "Require plan review before member edits (on|off)",
 				Args:        "<on|off>",
@@ -131,8 +152,22 @@ func teamCommand() Command {
 				MidTurn:     true,
 				Handler:     handleTeamCreateMembers,
 			},
+			{
+				Name:        "pause",
+				Description: "Gracefully pause Team Lead after active team members finish their current step",
+				Args:        "[note]",
+				MidTurn:     true,
+				Handler:     handleTeamPauseStub,
+			},
+			{
+				Name:        "resume",
+				Description: "Resume a paused Team Lead session where it left off",
+				Args:        "[note]",
+				MidTurn:     false,
+				Handler:     handleTeamResumeStub,
+			},
 		},
-		Args:    "[status|grant <path>|revoke <path>|attach <id> [role] [--desc <text>]|release <ref>|plan-gate <on|off>|create-members <on|off>]",
+		Args:    "[status|pause [note]|resume [note]|grant <path>|revoke <path>|attach <id> [role] [--desc <text>]|release <ref>|plan-gate <on|off>|create-members <on|off>]",
 		MidTurn: true,
 		Handler: handleTeamRoot,
 	}
@@ -151,12 +186,18 @@ func handleTeamRoot(ctx *Context) Result {
 	switch head {
 	case "grant":
 		return handleTeamGrant(&subCtx)
+	case "pause":
+		return handleTeamPauseStub(&subCtx)
+	case "resume":
+		return handleTeamResumeStub(&subCtx)
 	case "revoke":
 		return handleTeamRevoke(&subCtx)
 	case "attach":
 		return handleTeamAttach(&subCtx)
 	case "release":
 		return handleTeamRelease(&subCtx)
+	case "detach":
+		return handleTeamDetach(&subCtx)
 	case "plan-gate":
 		return handleTeamPlanGate(&subCtx)
 	case "create-members":
@@ -375,4 +416,12 @@ func handleTeamCreateMembers(ctx *Context) Result {
 	default:
 		return InfoResult("Usage: /team create-members <on|off>")
 	}
+}
+
+func handleTeamPauseStub(_ *Context) Result {
+	return InfoResult("Graceful Team Lead pause requires the multi-session daemon (Desktop app or 'sagittarius --attach').")
+}
+
+func handleTeamResumeStub(_ *Context) Result {
+	return InfoResult("Team Lead resume requires the multi-session daemon (Desktop app or 'sagittarius --attach').")
 }

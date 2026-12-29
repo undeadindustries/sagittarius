@@ -333,9 +333,6 @@ func (s *Server) handleSessionYolo(ctx context.Context, raw json.RawMessage) (an
 	if err != nil {
 		return nil, err
 	}
-	if err := s.team.CheckHumanMutationAllowed(ms); err != nil {
-		return nil, err
-	}
 	if principalFrom(ctx).isGoogleChat() && ms.eng != nil && ms.eng.Runner != nil && ms.eng.Runner.ApprovalMode() != agent.ApprovalYolo {
 		return nil, &jsonrpc.RPCError{
 			Code:    protocol.ErrCodePermissionDenied,

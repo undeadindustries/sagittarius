@@ -205,27 +205,38 @@ func (conn VertexConnection) NewClient(ctx context.Context) (*genai.Client, erro
 	return client, err
 }
 
+func (conn VertexConnection) newAuthHTTPClient(ctx context.Context) (*http.Client, error) {
+	if conn.credentials == nil {
+		return newProviderHTTPClient(), nil
+	}
+	quotaProjectID, err := conn.credentials.QuotaProjectID(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("create Vertex AI client: resolve quota project: %w", err)
+	}
+	var hdr http.Header
+	if quotaProjectID != "" {
+		hdr = http.Header{"X-Goog-User-Project": []string{quotaProjectID}}
+	}
+	baseRT := sharedProviderTransport()
+	built, err := httptransport.NewClient(&httptransport.Options{
+		Credentials:      conn.credentials,
+		BaseRoundTripper: baseRT,
+		Headers:          hdr,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("create Vertex AI HTTP client: %w", err)
+	}
+	return wrapHTTPClientForStreamErrorsWithIdleCloser(built, baseRT), nil
+}
+
 func (conn VertexConnection) newClientWithHTTP(ctx context.Context) (*genai.Client, *http.Client, error) {
 	var hc *http.Client
 	if conn.credentials != nil {
-		quotaProjectID, err := conn.credentials.QuotaProjectID(ctx)
+		var err error
+		hc, err = conn.newAuthHTTPClient(ctx)
 		if err != nil {
-			return nil, nil, fmt.Errorf("create Vertex AI client: resolve quota project: %w", err)
+			return nil, nil, err
 		}
-		var hdr http.Header
-		if quotaProjectID != "" {
-			hdr = http.Header{"X-Goog-User-Project": []string{quotaProjectID}}
-		}
-		baseRT := sharedProviderTransport()
-		built, err := httptransport.NewClient(&httptransport.Options{
-			Credentials:      conn.credentials,
-			BaseRoundTripper: baseRT,
-			Headers:          hdr,
-		})
-		if err != nil {
-			return nil, nil, fmt.Errorf("create Vertex AI HTTP client: %w", err)
-		}
-		hc = wrapHTTPClientForStreamErrorsWithIdleCloser(built, baseRT)
 	}
 	client, err := genai.NewClient(ctx, &genai.ClientConfig{
 		Backend:     genai.BackendVertexAI,
@@ -238,6 +249,12 @@ func (conn VertexConnection) newClientWithHTTP(ctx context.Context) (*genai.Clie
 		return nil, nil, fmt.Errorf("create Vertex AI client: %w", err)
 	}
 	return client, hc, nil
+}
+
+type genaiContentAlias = genai.Content
+
+func newVertexPingContent() *genai.Content {
+	return genai.NewContentFromText("ping", genai.RoleUser)
 }
 
 // vertexCacheIdentity identifies the Vertex inputs for the generator cache
@@ -284,19 +301,27 @@ func newGeminiVertexGenerator(ctx context.Context, endpoint EndpointConfig) (Con
 	return gen, nil
 }
 
-// DiscoverVertexModels lists the Gemini publisher models available to the
-// configured project and location.
+// DiscoverVertexModels lists the Google chat models (Gemini/Gemma) and
+// serverless Model Garden partner models (Anthropic Claude, OpenAI, DeepSeek,
+// Meta Llama, Mistral, xAI Grok, Z.ai GLM, etc.) available on Vertex AI.
 func DiscoverVertexModels(ctx context.Context, ep *VertexEndpoint) ([]ModelInfo, error) {
 	conn, err := ResolveVertexConnection(ctx, ep)
 	if err != nil {
 		return nil, err
 	}
-	client, err := conn.NewClient(ctx)
+	client, hc, err := conn.newClientWithHTTP(ctx)
 	if err != nil {
 		return nil, err
 	}
 	listCtx, cancel := context.WithTimeout(ctx, defaultDiscoveryTimeout)
 	defer cancel()
+
+	// Kick off best-effort partner catalog discovery in parallel with Google's
+	// base model list so total discovery latency stays bounded.
+	partnerCh := make(chan []ModelInfo, 1)
+	go func() {
+		partnerCh <- discoverVertexPartnerModels(listCtx, conn, hc, vertexPartnerCatalogBase)
+	}()
 
 	queryBase := true
 	page, err := client.Models.List(listCtx, &genai.ListModelsConfig{QueryBase: &queryBase})
@@ -308,7 +333,7 @@ func DiscoverVertexModels(ctx context.Context, ep *VertexEndpoint) ([]ModelInfo,
 				continue
 			}
 			id := m.Name[strings.LastIndex(m.Name, "/")+1:]
-			if !strings.HasPrefix(id, "gemini-") || seen[id] {
+			if !isGoogleChatModelID(id) || seen[id] {
 				continue
 			}
 			seen[id] = true
@@ -319,11 +344,19 @@ func DiscoverVertexModels(ctx context.Context, ep *VertexEndpoint) ([]ModelInfo,
 		}
 		page, err = page.Next(listCtx)
 	}
+	partnerModels := <-partnerCh
 	if err != nil && !errors.Is(err, genai.ErrPageDone) {
 		return nil, explainVertexError(err, conn)
 	}
+	for _, pm := range partnerModels {
+		if seen[pm.ID] {
+			continue
+		}
+		seen[pm.ID] = true
+		out = append(out, pm)
+	}
 	if len(out) == 0 {
-		return nil, fmt.Errorf("no Gemini models listed for project %s in %s; add a model id manually", conn.Project, conn.Location)
+		return nil, fmt.Errorf("no models listed for project %s in %s; add a model id manually", conn.Project, conn.Location)
 	}
 	sortModelInfos(out)
 	return out, nil
@@ -348,28 +381,36 @@ func (r VertexTestResult) Summary() string {
 }
 
 // TestVertexConnection checks credentials, project access, IAM, and model
-// availability with a CountTokens call, which costs nothing and fails the same
-// way generation would.
+// availability with a zero-cost token-count call, which fails the same way
+// generation would without billing tokens.
 func TestVertexConnection(ctx context.Context, ep *VertexEndpoint, model string) (VertexTestResult, error) {
 	conn, err := ResolveVertexConnection(ctx, ep)
-	if err != nil {
-		return VertexTestResult{}, err
-	}
-	client, err := conn.NewClient(ctx)
 	if err != nil {
 		return VertexTestResult{}, err
 	}
 	if strings.TrimSpace(model) == "" {
 		model = config.BuiltInProviders[config.BuiltInGeminiVertex].DefaultModel
 	}
+	spec := config.ParseVertexModelSpec(model)
+	if spec.Backend != config.VertexBackendGemini {
+		hc, hErr := conn.newAuthHTTPClient(ctx)
+		if hErr != nil {
+			return VertexTestResult{}, hErr
+		}
+		return testVertexPartnerConnection(ctx, conn, hc, "", spec)
+	}
+	client, err := conn.NewClient(ctx)
+	if err != nil {
+		return VertexTestResult{}, err
+	}
 	contents := []*genai.Content{genai.NewContentFromText("ping", genai.RoleUser)}
-	if _, err := client.Models.CountTokens(ctx, model, contents, nil); err != nil {
+	if _, err := client.Models.CountTokens(ctx, spec.LeafModel, contents, nil); err != nil {
 		return VertexTestResult{}, explainVertexError(err, conn)
 	}
 	return VertexTestResult{
 		Project:   conn.Project,
 		Location:  conn.Location,
-		Model:     model,
+		Model:     spec.CanonicalID,
 		Source:    conn.Source,
 		Principal: conn.Principal,
 	}, nil

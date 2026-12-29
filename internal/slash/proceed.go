@@ -54,8 +54,8 @@ func handleProceed(ctx *Context) Result {
 	}
 
 	mode, _ := ctx.Deps.Hooks.InteractionMode()
-	if leased, title := isLeasedSession(ctx); leased {
-		return ErrorResult(fmt.Errorf("session is controlled by Team Lead %q; click Take Over or run /takeover first", title))
+	if busy, title := isLeadBusyOnSession(ctx); busy {
+		return ErrorResult(fmt.Errorf("team lead %q is actively working — wait for it to pause or finish, or click Detach from Team first", title))
 	}
 	if mode == modes.ModeTeamLead {
 		return ErrorResult(fmt.Errorf("/proceed is for workspace execution chats; in Team Lead mode, approve member plans via team_configure_member"))
