@@ -2120,9 +2120,13 @@ func (g *googleChatSupervisor) handleCardClick(ctx context.Context, ev *gcapi.Ev
 		g.mu.Unlock()
 		if openPlan != nil && openPlan.msgName != "" && client != nil {
 			msgName := openPlan.msgName
+			approvedText := fmt.Sprintf("✅ Plan *%s* approved — executing in Agent mode.", openPlan.title)
+			if res.Mode == "team-lead" {
+				approvedText = fmt.Sprintf("✅ Plan *%s* approved — coordinating Team Members.", openPlan.title)
+			}
 			g.enqueueOut(func() {
 				_, _ = client.PatchMessage(context.Background(), msgName, &gcapi.Message{
-					Text: fmt.Sprintf("✅ Plan *%s* approved — executing in Agent mode.", openPlan.title),
+					Text: approvedText,
 				}, "text,cardsV2")
 			})
 		}

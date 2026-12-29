@@ -410,12 +410,14 @@ func (a *App) ResolveAgentExecutionTargetFor(merged *config.Settings, baseProvid
 	return targetProvider, resolved, fromMode
 }
 
-// SwitchToAgentForPlan transitions the session into ModeAgent to execute an
-// approved plan, optionally applying a session-ephemeral (providerID, model)
-// override without mutating settings.json. It rejects providers whose
-// client-side tools are disabled and returns a rollback function that restores
-// the prior mode, provider, pin state, and ephemeral override if starting the
-// execution turn fails.
+// SwitchToAgentForPlan prepares the session to execute an approved plan.
+// Non-Team-Lead sessions transition into ModeAgent; sessions already in
+// ModeTeamLead stay in ModeTeamLead so adopted/created Team Members and
+// workspace grants are never dropped. An optional session-ephemeral
+// (providerID, model) override may be applied without mutating settings.json.
+// It rejects providers whose client-side tools are disabled and returns a
+// rollback function that restores the prior mode, provider, pin state, and
+// ephemeral override if starting the execution turn fails.
 func (a *App) SwitchToAgentForPlan(ctx context.Context, providerID, model string) (func(context.Context), error) {
 	if a == nil || a.runner == nil || a.deps.Hooks == nil {
 		return nil, fmt.Errorf("runner not available")
@@ -443,14 +445,21 @@ func (a *App) SwitchToAgentForPlan(ctx context.Context, providerID, model string
 		}
 	}
 
+	targetMode := modes.ModeAgent
+	if prevMode == modes.ModeTeamLead {
+		targetMode = modes.ModeTeamLead
+	}
+
 	if providerID == "" {
-		targetProv, _, _ := a.ResolveAgentExecutionTarget()
-		if targetProv != "" && !a.ProviderToolsEnabled(targetProv) {
-			return nil, fmt.Errorf("%w: provider %q has client-side tools disabled; enable tools or choose another execution model", ErrPlanExecRejected, config.ProviderDisplayID(targetProv))
-		}
-		if prevMode != modes.ModeAgent {
-			if _, err := a.SetInteractionMode(ctx, modes.ModeAgent); err != nil {
-				return nil, fmt.Errorf("switch to agent mode: %w", err)
+		if targetMode == modes.ModeAgent {
+			targetProv, _, _ := a.ResolveAgentExecutionTarget()
+			if targetProv != "" && !a.ProviderToolsEnabled(targetProv) {
+				return nil, fmt.Errorf("%w: provider %q has client-side tools disabled; enable tools or choose another execution model", ErrPlanExecRejected, config.ProviderDisplayID(targetProv))
+			}
+			if prevMode != modes.ModeAgent {
+				if _, err := a.SetInteractionMode(ctx, modes.ModeAgent); err != nil {
+					return nil, fmt.Errorf("switch to agent mode: %w", err)
+				}
 			}
 		}
 		if !a.runner.ToolsEnabled() {
@@ -486,7 +495,7 @@ func (a *App) SwitchToAgentForPlan(ctx context.Context, providerID, model string
 	a.runner.UnpinModel()
 	a.runner.SetAgentExecModelOverride(normProv, normModel)
 	a.setRuntimeProvider(nextRuntime)
-	a.runner.SetInteractionMode(modes.ModeAgent)
+	a.runner.SetInteractionMode(targetMode)
 
 	_, resolvedModel, err := a.deps.Hooks.RebuildRunner(ctx)
 	if err != nil {

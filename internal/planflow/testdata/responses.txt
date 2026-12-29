@@ -18,6 +18,22 @@ I approve this plan. Read the plan file and implement it now, step by step, and 
 2. Section: Verification [section changed since comment]
    > Run manual check
    Skip remote QA for now.
+=== proceed-team-lead-no-comments | proceed | Multi-Phase Plan | docs/plans/multi-phase.md | 0 ===
+Proceed with plan: Multi-Phase Plan
+Plan file: docs/plans/multi-phase.md
+Comments: 0
+
+I approve this plan. Read the plan file and coordinate your Team Members to execute and verify it step by step (do not edit source files or run shell commands directly yourself).
+=== proceed-team-lead-with-comments | proceed | Multi-Phase Plan | docs/plans/multi-phase.md | 1 ===
+Proceed with plan: Multi-Phase Plan
+Plan file: docs/plans/multi-phase.md
+Comments: 1
+
+I approve this plan. Read the plan file and coordinate your Team Members to execute and verify it step by step (do not edit source files or run shell commands directly yourself). The comments below are binding: where a comment conflicts with the plan, follow the comment.
+
+1. Section: Phase 1
+   > Skip QA
+   Run QA verification before Phase 2.
 === feedback-with-comments | feedback | Plan Card Flow | docs/plans/plan-card.md | 1 ===
 Feedback on plan: Plan Card Flow
 Plan file: docs/plans/plan-card.md

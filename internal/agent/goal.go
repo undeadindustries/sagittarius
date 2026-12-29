@@ -67,6 +67,65 @@ func (r *Runner) invokeGoalTurnBoundaryHook(ctx context.Context) {
 	}
 }
 
+// parkGoalForPlanReview transitions an active /goal into StatusBlocked when
+// the model called present_plan in this turn so the autonomous goal loop waits
+// for human review rather than immediately evaluating and continuing.
+func (r *Runner) parkGoalForPlanReview(ctx context.Context, out chan<- ui.StreamEvent) bool {
+	r.goalMu.Lock()
+	if r.activeGoal == nil || r.activeGoal.Status != goal.StatusActive {
+		r.goalMu.Unlock()
+		return false
+	}
+	r.activeGoal.Status = goal.StatusBlocked
+	r.activeGoal.Note = "awaiting user plan review"
+	snap := r.activeGoal.ToSnapshot()
+	r.goalMu.Unlock()
+
+	if r.sessionRecorder != nil {
+		_ = r.sessionRecorder.SetGoal(snap)
+	}
+	r.syncContextGauge()
+	emitGoalStream(ctx, out, ui.StreamEvent{Type: ui.StreamStatusSync})
+	return true
+}
+
+// ResumeBlockedGoalForPlanProceed reactivates a goal parked in StatusBlocked
+// when the user explicitly approves a presented plan. It returns a rollback
+// closure that restores the prior status and note if starting the turn fails.
+func (r *Runner) ResumeBlockedGoalForPlanProceed() func() {
+	r.goalMu.Lock()
+	if r.activeGoal == nil || r.activeGoal.Status != goal.StatusBlocked {
+		r.goalMu.Unlock()
+		return nil
+	}
+	prevStatus := r.activeGoal.Status
+	prevNote := r.activeGoal.Note
+	r.activeGoal.Status = goal.StatusActive
+	r.activeGoal.Note = "plan approved by user"
+	snap := r.activeGoal.ToSnapshot()
+	r.goalMu.Unlock()
+
+	if r.sessionRecorder != nil {
+		_ = r.sessionRecorder.SetGoal(snap)
+	}
+	r.syncContextGauge()
+	return func() {
+		r.goalMu.Lock()
+		if r.activeGoal != nil {
+			r.activeGoal.Status = prevStatus
+			r.activeGoal.Note = prevNote
+			snap := r.activeGoal.ToSnapshot()
+			r.goalMu.Unlock()
+			if r.sessionRecorder != nil {
+				_ = r.sessionRecorder.SetGoal(snap)
+			}
+			r.syncContextGauge()
+			return
+		}
+		r.goalMu.Unlock()
+	}
+}
+
 // evaluateGoalTurn evaluates the active goal, if any, and returns true if the
 // loop should continue to the next iteration. It emits appropriate stream events.
 func (r *Runner) evaluateGoalTurn(ctx context.Context, out chan<- ui.StreamEvent, lastAssistantText string, wroteInTurn bool) bool {

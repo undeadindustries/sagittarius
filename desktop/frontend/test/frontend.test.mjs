@@ -12,9 +12,13 @@ import {
   activateTurn,
   applyDaemonEvent,
   applySnapshotToSession,
+  applyStatusSnapshot,
   createSessionState,
   effectiveShowThinking,
   formatInteractionResolved,
+  formatTurnElapsedSec,
+  resolveSnapshotTurnStartedAtMs,
+  resolveWorkingIndicator,
 } from "../src/state.ts";
 
 test("sanitizeHref blocks javascript, data, and file URLs", () => {
@@ -379,4 +383,81 @@ test("effectiveShowThinking preserves session override across snapshots with mod
     transcript: [],
   });
   assert.equal(effectiveShowThinking(state), true);
+});
+
+test("applySnapshotToSession preserves active turn elapsed timer across chat switches", () => {
+  const handle = {
+    sessionId: "s-timer",
+    root: "/tmp/proj",
+    mode: "agent",
+    status: { mode: "agent", goalStatus: "active" },
+    latestSeq: 1,
+  };
+  const startedIso = new Date(Date.now() - 125_000).toISOString();
+  const startedMs = Date.parse(startedIso);
+
+  // 1. Authoritative daemon timestamp works even when prev is undefined (freshly opened chat).
+  const fresh = applySnapshotToSession(undefined, {
+    session: handle,
+    latestSeq: 1,
+    activeTurn: "turn-1",
+    activeTurnStartedAt: startedIso,
+    transcript: [],
+  });
+  assert.equal(fresh.turnStartedAtMs, startedMs);
+  const indicator = resolveWorkingIndicator(fresh, "", startedMs + 125_000);
+  assert.equal(indicator.text, "Pursuing goal… (2m 5s · Esc to stop)");
+
+  // 2. Older daemon without activeTurnStartedAt preserves prev.turnStartedAtMs for same turn.
+  const switchedBack = applySnapshotToSession(fresh, {
+    session: handle,
+    latestSeq: 2,
+    activeTurn: "turn-1",
+    transcript: [],
+  });
+  assert.equal(switchedBack.turnStartedAtMs, startedMs);
+
+  // 3. Different turn ID without daemon timestamp resets to current time, and idle clears to 0.
+  const newTurn = applySnapshotToSession(fresh, {
+    session: handle,
+    latestSeq: 3,
+    activeTurn: "turn-2",
+    transcript: [],
+  });
+  assert.ok(newTurn.turnStartedAtMs > startedMs);
+
+  const idle = applySnapshotToSession(newTurn, {
+    session: handle,
+    latestSeq: 4,
+    activeTurn: "",
+    transcript: [],
+  });
+  assert.equal(idle.turnStartedAtMs, 0);
+
+  // 4. Clock skew clamping: future daemon timestamp clamps to nowMs.
+  const nowMs = 1_800_000_000_000;
+  const futureIso = new Date(nowMs + 30_000).toISOString();
+  assert.equal(
+    resolveSnapshotTurnStartedAtMs({ activeTurnStartedAt: futureIso }, undefined, "turn-1", nowMs),
+    nowMs,
+  );
+
+  // 5. Status-only snapshot self-heals turnStartedAtMs from daemon timestamp.
+  const guessed = createSessionState(handle);
+  activateTurn(guessed, "turn-1", Date.now());
+  applyStatusSnapshot(guessed, {
+    session: handle,
+    latestSeq: 5,
+    activeTurn: "turn-1",
+    activeTurnStartedAt: startedIso,
+    transcript: [],
+  });
+  assert.equal(guessed.turnStartedAtMs, startedMs);
+
+  // 6. Duration formatting for seconds, minutes, and hours.
+  assert.equal(formatTurnElapsedSec(0), "0s");
+  assert.equal(formatTurnElapsedSec(59), "59s");
+  assert.equal(formatTurnElapsedSec(60), "1m 0s");
+  assert.equal(formatTurnElapsedSec(125), "2m 5s");
+  assert.equal(formatTurnElapsedSec(3900), "1h 05m");
 });

@@ -41,6 +41,7 @@ func teamLeadCoreMandates(lite bool) string {
 		"- Never edit source code, assets, or run shell commands yourself. Inspect granted repositories with read-only tools and delegate execution to the appropriate Team Member.",
 		"- Never trust a member's prose summary alone. Verify `daemon_verified` turn facts (`changed_files`, `turn_error`, `plan_path`) and inspect key outputs or run an independent QA/review pass before marking work done.",
 		"- Keep prompts and updates concise. Share detailed specs, plans, and review notes via files under `docs/plans/` or `.sagittarius/team/<team-id>/` rather than pasting long transcripts.",
+		"- When the user asks for a plan or human sign-off before execution, write or update `docs/plans/<short-slug>.md` and call `present_plan`, then stop and wait for approval or feedback.",
 	}
 	if !lite {
 		lines = append(lines,

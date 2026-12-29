@@ -3,6 +3,7 @@ package slash_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/undeadindustries/sagittarius/internal/modes"
@@ -116,6 +117,27 @@ func TestProceedCommand(t *testing.T) {
 		}
 		if len(hooks.setModeCalls) != 0 {
 			t.Errorf("mode must not switch when busy, got %v", hooks.setModeCalls)
+		}
+	})
+
+	t.Run("keeps team-lead mode intact and emits team-lead proceed prompt", func(t *testing.T) {
+		deps, _, hooks := testDeps(t, nil)
+		hooks.interactionMode = modes.ModeTeamLead
+		hooks.latestPlan = &planflow.Card{Path: "docs/plans/lead-plan.md", Title: "Lead Master Plan"}
+		proc := slash.NewProcessor()
+		res := proc.Process(context.Background(), "/proceed", deps)
+		if res.Err != nil {
+			t.Fatalf("unexpected error: %v", res.Err)
+		}
+		if len(hooks.setModeCalls) != 0 {
+			t.Errorf("Team Lead /proceed must not switch mode, got %v", hooks.setModeCalls)
+		}
+		kind, card, count, ok := planflow.ParseResponse(res.SubmitPrompt)
+		if !ok || kind != planflow.ActionProceed || count != 0 || card.Path != "docs/plans/lead-plan.md" {
+			t.Fatalf("ParseResponse = (%q, %+v, %d, %v), prompt=%q", kind, card, count, ok, res.SubmitPrompt)
+		}
+		if !strings.Contains(res.SubmitPrompt, "coordinate your Team Members") {
+			t.Errorf("expected Team Lead coordination preamble, got %q", res.SubmitPrompt)
 		}
 	})
 }

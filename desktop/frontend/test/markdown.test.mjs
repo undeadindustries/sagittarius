@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  classifyMarkdownHref,
   parseInlineTokens,
   parseMarkdownBlocks,
   patchMarkdownInto,
@@ -8,6 +9,7 @@ import {
   renderMarkdownInto,
   renderMathInProse,
 } from "../src/markdown.ts";
+import { resolveWorkspaceLinkTarget } from "../src/workspace_helpers.ts";
 
 class FakeText {
   constructor(data) {
@@ -320,4 +322,119 @@ test("patchMarkdownInto stays coherent with renderMarkdownInto cache updates", (
   assert.equal(container.textContent, "Beta");
   patchMarkdownInto(container, "Alpha", () => {});
   assert.equal(container.textContent, "Alpha");
+});
+
+test("classifyMarkdownHref accepts workspace paths & file URLs and rejects unsafe schemes or traversal", () => {
+  assert.deepEqual(classifyMarkdownHref("https://example.com/docs"), {
+    kind: "external",
+    href: "https://example.com/docs",
+  });
+  assert.deepEqual(classifyMarkdownHref("docs/plans/last-war-pursuit-and-modes.md"), {
+    kind: "workspace_rel",
+    relPath: "docs/plans/last-war-pursuit-and-modes.md",
+  });
+  assert.deepEqual(classifyMarkdownHref("./internal/daemon/plan.go#L96-L110"), {
+    kind: "workspace_rel",
+    relPath: "internal/daemon/plan.go",
+    line: 96,
+  });
+  assert.deepEqual(classifyMarkdownHref("main.go:42:8"), {
+    kind: "workspace_rel",
+    relPath: "main.go",
+    line: 42,
+  });
+  assert.deepEqual(classifyMarkdownHref("file:///workspace/docs/plans/a.md#L12"), {
+    kind: "workspace_abs",
+    absPath: "/workspace/docs/plans/a.md",
+    line: 12,
+  });
+
+  // Security rejections: traversal, dangerous schemes, remote file:// host, bare words.
+  for (const bad of [
+    "../secret.txt",
+    "docs/../../etc/passwd",
+    "javascript:alert(1)",
+    "javascript:123",
+    "data:text/html,<script>alert(1)</script>",
+    "mailto:user@example.com",
+    "custom.scheme:payload",
+    "file://evil.example/share/a.md",
+    "//evil.example/a.md",
+    "#section-anchor",
+    "not-a-file",
+  ]) {
+    assert.equal(classifyMarkdownHref(bad), null, `expected ${bad} to be rejected`);
+  }
+});
+
+test("workspace file link with inline code label renders clickable anchor containing <code>", (t) => {
+  installFakeDom(t);
+  const block = parseMarkdownBlocks(
+    "Written [`docs/plans/last-war-pursuit-and-modes.md`](docs/plans/last-war-pursuit-and-modes.md#L15) now.",
+  )[0];
+  assert.ok(block);
+  const p = renderMarkdownBlock(block, () => {});
+  const anchor = p.childNodes.find((n) => n.tagName === "A");
+  assert.ok(anchor, "expected rendered <a> for workspace file link");
+  assert.equal(anchor.getAttribute("href"), "#");
+  assert.equal(anchor.getAttribute("data-sag-link-kind"), "rel");
+  assert.equal(
+    anchor.getAttribute("data-sag-file-path"),
+    "docs/plans/last-war-pursuit-and-modes.md",
+  );
+  assert.equal(anchor.getAttribute("data-sag-file-line"), "15");
+  assert.equal(anchor.getAttribute("target"), null);
+  const code = anchor.childNodes.find((n) => n.tagName === "CODE");
+  assert.ok(code, "expected nested <code> inside workspace link");
+  assert.equal(code.textContent, "docs/plans/last-war-pursuit-and-modes.md");
+  let prevented = false;
+  anchor.listeners.get("click")?.({
+    preventDefault() {
+      prevented = true;
+    },
+  });
+  assert.equal(prevented, true);
+});
+
+test("resolveWorkspaceLinkTarget enforces workspace root containment on POSIX and Windows", () => {
+  assert.deepEqual(
+    resolveWorkspaceLinkTarget({
+      kind: "rel",
+      path: "./docs/plans/a.md",
+      workspaceRoot: "/repo/dungeon-strafe",
+    }),
+    { ok: true, relPath: "docs/plans/a.md" },
+  );
+  assert.deepEqual(
+    resolveWorkspaceLinkTarget({
+      kind: "abs",
+      path: "/repo/dungeon-strafe/docs/plans/a.md",
+      workspaceRoot: "/repo/dungeon-strafe",
+    }),
+    { ok: true, relPath: "docs/plans/a.md" },
+  );
+  assert.deepEqual(
+    resolveWorkspaceLinkTarget({
+      kind: "abs",
+      path: "/repo/other/docs/plans/a.md",
+      workspaceRoot: "/repo/dungeon-strafe",
+    }),
+    { ok: false, reason: "outside_workspace" },
+  );
+  assert.deepEqual(
+    resolveWorkspaceLinkTarget({
+      kind: "abs",
+      path: "c:/Users/dev/proj/src/app.ts",
+      workspaceRoot: "C:\\Users\\dev\\proj",
+    }),
+    { ok: true, relPath: "src/app.ts" },
+  );
+  assert.deepEqual(
+    resolveWorkspaceLinkTarget({
+      kind: "rel",
+      path: "../escape.md",
+      workspaceRoot: "/repo/dungeon-strafe",
+    }),
+    { ok: false, reason: "invalid_path" },
+  );
 });

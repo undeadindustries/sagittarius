@@ -652,6 +652,25 @@ func TestTeamLeadAndPlanModeToolAndPathGates(t *testing.T) {
 			if gotPlanEdit != tc.wantOK {
 				t.Errorf("ModePlan edit(%q) = %v, want %v", tc.relPath, gotPlanEdit, tc.wantOK)
 			}
+			gotLeadEdit, _ := InteractionModeAllow(modes.ModeTeamLead, EditToolName, map[string]any{
+				ParamFilePath: tc.relPath,
+			}, ws)
+			if gotLeadEdit != tc.wantOK {
+				t.Errorf("ModeTeamLead edit(%q) = %v, want %v", tc.relPath, gotLeadEdit, tc.wantOK)
+			}
+			gotLeadPresent, _ := InteractionModeAllow(modes.ModeTeamLead, PresentPlanToolName, map[string]any{
+				PresentPlanParamPath: tc.relPath,
+			}, ws)
+			if gotLeadPresent != tc.wantOK {
+				t.Errorf("ModeTeamLead present_plan(%q) = %v, want %v", tc.relPath, gotLeadPresent, tc.wantOK)
+			}
 		})
+	}
+
+	if ok, _ := InteractionModeAllow(modes.ModeAgent, PresentPlanToolName, nil, ws); ok {
+		t.Error("ModeAgent must not allow present_plan")
+	}
+	if ok, _ := InteractionModeAllow(modes.ModeTeamLead, PresentPlanToolName, nil, ws); !ok {
+		t.Error("ModeTeamLead must expose present_plan")
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/undeadindustries/sagittarius/internal/agent"
+	"github.com/undeadindustries/sagittarius/internal/modes"
 	"github.com/undeadindustries/sagittarius/internal/planflow"
 	"github.com/undeadindustries/sagittarius/internal/provider"
 	"github.com/undeadindustries/sagittarius/internal/session"
@@ -153,22 +154,10 @@ func (ms *managedSession) PlanRespond(ctx context.Context, in protocol.PlanRespo
 	}
 	card := planflow.Card{Path: rel, Title: title}
 
-	var prompt string
-	if action == planflow.ActionProceed {
-		prompt, err = planflow.ProceedPrompt(card, comments)
-	} else {
-		if strings.TrimSpace(in.ProviderID) != "" || strings.TrimSpace(in.Model) != "" {
-			return protocol.PlanRespondResult{}, &jsonrpc.RPCError{
-				Code:    jsonrpc.ErrInvalidParams,
-				Message: "providerId and model are only supported for proceed action",
-			}
-		}
-		prompt, err = planflow.FeedbackPrompt(card, comments)
-	}
-	if err != nil {
+	if action == planflow.ActionFeedback && (strings.TrimSpace(in.ProviderID) != "" || strings.TrimSpace(in.Model) != "") {
 		return protocol.PlanRespondResult{}, &jsonrpc.RPCError{
 			Code:    jsonrpc.ErrInvalidParams,
-			Message: err.Error(),
+			Message: "providerId and model are only supported for proceed action",
 		}
 	}
 
@@ -182,7 +171,25 @@ func (ms *managedSession) PlanRespond(ctx context.Context, in protocol.PlanRespo
 	ms.applyPendingNextTurnLocked(ctx)
 	ms.refreshIfStaleLocked(ctx)
 
+	var prompt string
+	if action == planflow.ActionProceed {
+		if ms.eng.Runner.InteractionMode() == modes.ModeTeamLead {
+			prompt, err = planflow.ProceedTeamLeadPrompt(card, comments)
+		} else {
+			prompt, err = planflow.ProceedPrompt(card, comments)
+		}
+	} else {
+		prompt, err = planflow.FeedbackPrompt(card, comments)
+	}
+	if err != nil {
+		return protocol.PlanRespondResult{}, &jsonrpc.RPCError{
+			Code:    jsonrpc.ErrInvalidParams,
+			Message: err.Error(),
+		}
+	}
+
 	var rollback func(context.Context)
+	var rollbackGoal func()
 	if action == planflow.ActionProceed {
 		if ms.eng.Runner.ReadOnlyActive() {
 			return protocol.PlanRespondResult{}, &jsonrpc.RPCError{
@@ -200,6 +207,7 @@ func (ms *managedSession) PlanRespond(ctx context.Context, in protocol.PlanRespo
 			}
 			return protocol.PlanRespondResult{}, err
 		}
+		rollbackGoal = ms.eng.Runner.ResumeBlockedGoalForPlanProceed()
 	}
 
 	onClaimed := func() {
@@ -209,6 +217,9 @@ func (ms *managedSession) PlanRespond(ctx context.Context, in protocol.PlanRespo
 		return ms.eng.Runner.RunTurn(turnCtx, prompt)
 	})
 	if err != nil {
+		if rollbackGoal != nil {
+			rollbackGoal()
+		}
 		if rollback != nil {
 			rollback(ctx)
 		}

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/undeadindustries/sagittarius/internal/goal"
 	"github.com/undeadindustries/sagittarius/internal/modes"
 	"github.com/undeadindustries/sagittarius/internal/planflow"
 )
@@ -48,22 +49,29 @@ func handleProceed(ctx *Context) Result {
 		}
 	}
 
-	prompt, err := planflow.ProceedPrompt(card, nil)
-	if err != nil {
-		return ErrorResult(err)
-	}
-
 	mode, _ := ctx.Deps.Hooks.InteractionMode()
 	if busy, title := isLeadBusyOnSession(ctx); busy {
 		return ErrorResult(fmt.Errorf("team lead %q is actively working — wait for it to pause or finish, or click Detach from Team first", title))
 	}
+
+	var prompt string
 	if mode == modes.ModeTeamLead {
-		return ErrorResult(fmt.Errorf("/proceed is for workspace execution chats; in Team Lead mode, approve member plans via team_configure_member"))
+		prompt, err = planflow.ProceedTeamLeadPrompt(card, nil)
+	} else {
+		prompt, err = planflow.ProceedPrompt(card, nil)
 	}
-	if mode != modes.ModeAgent {
+	if err != nil {
+		return ErrorResult(err)
+	}
+
+	if mode != modes.ModeAgent && mode != modes.ModeTeamLead {
 		if _, err := ctx.Deps.Hooks.SetInteractionMode(ctx.Ctx, modes.ModeAgent); err != nil {
 			return ErrorResult(fmt.Errorf("switch to agent mode: %w", err))
 		}
+	}
+
+	if g := ctx.Deps.Hooks.GoalStatus(); g != nil && g.Status == goal.StatusBlocked {
+		_, _ = ctx.Deps.Hooks.ResumeGoal("plan approved by user")
 	}
 
 	return Result{

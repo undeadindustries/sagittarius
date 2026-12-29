@@ -716,14 +716,15 @@ type SessionSnapshotParams struct {
 // clients page older entries with session/history. Daemons that predate
 // paging leave both counters zero and send the whole transcript.
 type SessionSnapshotResult struct {
-	Session         SessionHandle        `json:"session"`
-	LatestSeq       uint64               `json:"latestSeq"`
-	ActiveTurn      string               `json:"activeTurn,omitempty"`
-	Transcript      []TranscriptEntry    `json:"transcript"`
-	TranscriptStart int                  `json:"transcriptStart,omitempty"`
-	TotalTranscript int                  `json:"totalTranscript,omitempty"`
-	Turns           []TurnAnchor         `json:"turns,omitempty"`
-	Pending         []InteractionPayload `json:"pending,omitempty"`
+	Session             SessionHandle        `json:"session"`
+	LatestSeq           uint64               `json:"latestSeq"`
+	ActiveTurn          string               `json:"activeTurn,omitempty"`
+	ActiveTurnStartedAt string               `json:"activeTurnStartedAt,omitempty"`
+	Transcript          []TranscriptEntry    `json:"transcript"`
+	TranscriptStart     int                  `json:"transcriptStart,omitempty"`
+	TotalTranscript     int                  `json:"totalTranscript,omitempty"`
+	Turns               []TurnAnchor         `json:"turns,omitempty"`
+	Pending             []InteractionPayload `json:"pending,omitempty"`
 }
 
 // SessionHistoryParams requests transcript entries strictly before the

@@ -288,6 +288,7 @@ func builtinModeSuffix(mode Mode, toolsEnabled, allowCreateMembers bool) string 
 			createLine +
 			"- Match member mode to the task: use `ask` mode for fast read-only research or design critique (no plan required); use `plan` mode before any code or asset changes so the member writes a concrete plan to `docs/plans/<slug>.md` or `.sagittarius/team/<team-id>/<member>/plan.md`; read and critique that plan yourself, then call `team_configure_member` with `mode=\"agent\"` and `approve_plan_path` before sending execution instructions.\n" +
 			"- Exchange specs, checklists, and QA reports through `.sagittarius/team/<team-id>/` or `docs/plans/` files rather than pasting large transcripts into prompts.\n" +
+			"- When asked to draft a master plan (or before coordinating a major milestone that needs user sign-off), write or revise it under `docs/plans/<short-slug>.md` using `write_file` or `edit` and call `present_plan` with the path, title, and a 1-3 sentence summary, then end your turn and wait for user approval or feedback.\n" +
 			"- Treat member prose summaries as self-reports: always verify `daemon_verified` facts (`changed_files`, `turn_error`, `plan_path`) and run an independent QA/verification pass before declaring work complete.\n" +
 			"- Release finished members with `team_release_member` when your objective is complete so the user regains direct chat control."
 	case ModeAsk:

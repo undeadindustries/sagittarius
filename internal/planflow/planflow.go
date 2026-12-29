@@ -48,9 +48,10 @@ const (
 	planFilePrefix       = "Plan file: "
 	commentsPrefix       = "Comments: "
 
-	proceedPreambleBase = "I approve this plan. Read the plan file and implement it now, step by step, and run the verification it lists."
-	proceedBindingNote  = " The comments below are binding: where a comment conflicts with the plan, follow the comment."
-	feedbackPreamble    = "Revise the plan file to address every comment below. Do not implement anything. When the plan is updated, call present_plan again."
+	proceedPreambleBase         = "I approve this plan. Read the plan file and implement it now, step by step, and run the verification it lists."
+	proceedTeamLeadPreambleBase = "I approve this plan. Read the plan file and coordinate your Team Members to execute and verify it step by step (do not edit source files or run shell commands directly yourself)."
+	proceedBindingNote          = " The comments below are binding: where a comment conflicts with the plan, follow the comment."
+	feedbackPreamble            = "Revise the plan file to address every comment below. Do not implement anything. When the plan is updated, call present_plan again."
 )
 
 // Card is the presentation metadata for a plan the model has finished writing.
@@ -126,6 +127,17 @@ func ValidateComments(cs []Comment) ([]Comment, error) {
 // ProceedPrompt renders the user prompt that approves a plan and starts
 // implementation. Attached comments become binding implementation notes.
 func ProceedPrompt(c Card, cs []Comment) (string, error) {
+	return renderProceedPrompt(c, cs, proceedPreambleBase)
+}
+
+// ProceedTeamLeadPrompt renders the user prompt that approves a plan presented
+// in Team Lead mode, instructing the Team Lead to coordinate its Team Members
+// without editing source files or running shell commands directly.
+func ProceedTeamLeadPrompt(c Card, cs []Comment) (string, error) {
+	return renderProceedPrompt(c, cs, proceedTeamLeadPreambleBase)
+}
+
+func renderProceedPrompt(c Card, cs []Comment, basePreamble string) (string, error) {
 	card, err := Normalize(c)
 	if err != nil {
 		return "", err
@@ -134,7 +146,7 @@ func ProceedPrompt(c Card, cs []Comment) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	preamble := proceedPreambleBase
+	preamble := basePreamble
 	if len(comments) > 0 {
 		preamble += proceedBindingNote
 	}
@@ -261,7 +273,7 @@ func ParseResponse(text string) (kind string, card Card, commentCount int, ok bo
 	body := lines[4]
 	switch kind {
 	case ActionProceed:
-		if !strings.HasPrefix(body, proceedPreambleBase) {
+		if !strings.HasPrefix(body, proceedPreambleBase) && !strings.HasPrefix(body, proceedTeamLeadPreambleBase) {
 			return "", Card{}, 0, false
 		}
 	case ActionFeedback:

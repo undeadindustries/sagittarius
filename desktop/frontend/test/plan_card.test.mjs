@@ -231,6 +231,20 @@ test("resolvePlanExecSelection prioritizes explicit pick > modes.agent > current
   assert.equal(disabledPick.providerId, "anthropic");
   assert.equal(disabledPick.isExplicit, false);
 
+  // 3b. In team-lead mode, default execution target stays on the Team Lead's
+  // active model rather than agentTargetModel and does not show the agent-mode badge.
+  const teamLeadDefault = resolvePlanExecSelection(
+    modelsData,
+    null,
+    "gemini",
+    "gemini-4-neon",
+    "team-lead",
+  );
+  assert.equal(teamLeadDefault.providerId, "gemini-apikey");
+  assert.equal(teamLeadDefault.model, "gemini-4-neon");
+  assert.equal(teamLeadDefault.isExplicit, false);
+  assert.equal(teamLeadDefault.isAgentModeOverride, false);
+
   // 4. filterPlanExecModels places tool-capable models ahead of Tools off models.
   const ordered = filterPlanExecModels(modelsData.models, "");
   assert.equal(ordered[ordered.length - 1]?.providerId, "gemini-enterprise");

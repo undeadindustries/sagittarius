@@ -1023,3 +1023,71 @@ export function isUnknownSessionError(err: unknown): boolean {
   const msg = formatError(err);
   return msg.includes("-32002") || /unknown session/i.test(msg);
 }
+
+export interface WorkspaceLinkInput {
+  kind: "rel" | "abs";
+  path: string;
+  workspaceRoot: string;
+}
+
+export type WorkspaceLinkResolution =
+  | { ok: true; relPath: string }
+  | { ok: false; reason: "no_workspace" | "outside_workspace" | "invalid_path" };
+
+function normalizeWorkspacePathForCompare(raw: string): string {
+  return raw.replace(/\\/g, "/").replace(/\/+$/, "");
+}
+
+/**
+ * Resolves a clicked Markdown file link strictly inside `workspaceRoot`.
+ * Relative paths are checked against `..` traversal; absolute paths (including
+ * decoded `file://` URLs) must lie under `workspaceRoot + "/"` and are stripped
+ * to a workspace-relative path before touching `fsClient`.
+ */
+export function resolveWorkspaceLinkTarget(
+  input: WorkspaceLinkInput,
+): WorkspaceLinkResolution {
+  const rootNorm = normalizeWorkspacePathForCompare(input.workspaceRoot.trim());
+  if (!rootNorm) {
+    return { ok: false, reason: "no_workspace" };
+  }
+
+  const raw = input.path.trim().replace(/\\/g, "/");
+  if (!raw) {
+    return { ok: false, reason: "invalid_path" };
+  }
+
+  if (input.kind === "rel") {
+    let rel = raw;
+    while (rel.startsWith("./")) {
+      rel = rel.slice(2);
+    }
+    rel = rel.replace(/\/+$/, "");
+    if (!rel || rel.startsWith("/")) {
+      return { ok: false, reason: "invalid_path" };
+    }
+    const segs = rel.split("/");
+    if (segs.some((s) => s === "" || s === "." || s === "..")) {
+      return { ok: false, reason: "invalid_path" };
+    }
+    return { ok: true, relPath: rel };
+  }
+
+  const absNorm = raw.replace(/\/+/g, "/").replace(/\/+$/, "");
+  const isWin = /^[a-zA-Z]:\//.test(rootNorm);
+  const rootCmp = isWin ? rootNorm.toLowerCase() : rootNorm;
+  const absCmp = isWin ? absNorm.toLowerCase() : absNorm;
+  const prefix = rootCmp.endsWith("/") ? rootCmp : `${rootCmp}/`;
+  if (!absCmp.startsWith(prefix)) {
+    return { ok: false, reason: "outside_workspace" };
+  }
+  const rel = absNorm.slice(prefix.length).replace(/^\/+|\/+$/g, "");
+  if (!rel) {
+    return { ok: false, reason: "invalid_path" };
+  }
+  const segs = rel.split("/");
+  if (segs.some((s) => s === "" || s === "." || s === "..")) {
+    return { ok: false, reason: "invalid_path" };
+  }
+  return { ok: true, relPath: rel };
+}

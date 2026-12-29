@@ -15,12 +15,23 @@ export type MarkdownBlock =
   | { kind: "table"; headers: string[]; rows: string[][] }
   | { kind: "paragraph"; text: string };
 
+export type ClassifiedMarkdownHref =
+  | { kind: "external"; href: string }
+  | { kind: "workspace_rel"; relPath: string; line?: number }
+  | { kind: "workspace_abs"; absPath: string; line?: number };
+
 export type InlineToken =
   | { kind: "text"; text: string }
   | { kind: "code"; text: string }
   | { kind: "strong"; text: string; children?: InlineToken[] }
   | { kind: "em"; text: string; children?: InlineToken[] }
-  | { kind: "link"; label: string; href: string; children?: InlineToken[] };
+  | {
+      kind: "link";
+      label: string;
+      href: string;
+      fileLink?: { kind: "rel" | "abs"; path: string; line?: number };
+      children?: InlineToken[];
+    };
 
 // sanitizeHref allows only http: and https: URLs. Any javascript:, data:,
 // vbscript:, file:, or malformed URL returns null so it renders as plain text.
@@ -36,6 +47,149 @@ export function sanitizeHref(raw: string): string | null {
   } catch {
     return null;
   }
+}
+
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const HASH_LINE_RE = /^L(\d+)(?:-L?\d+)?$/i;
+const COLON_LINE_RE = /:(\d+)(?::\d+)?$/;
+const BARE_FILE_COLON_LINE_RE = /^[^/:\\]+\.[^/:\\]+:(\d+)(?::\d+)?$/;
+
+function parseLineNumber(raw: string): number | undefined {
+  const n = Number.parseInt(raw, 10);
+  if (!Number.isSafeInteger(n) || n <= 0) return undefined;
+  return n;
+}
+
+function splitPathAndLine(input: string): { path: string; line?: number } {
+  let base = input;
+  let line: number | undefined;
+  const hashIdx = base.indexOf("#");
+  if (hashIdx >= 0) {
+    const frag = base.slice(hashIdx + 1).trim();
+    base = base.slice(0, hashIdx);
+    const m = HASH_LINE_RE.exec(frag);
+    if (m?.[1]) {
+      line = parseLineNumber(m[1]);
+    }
+  }
+  const queryIdx = base.indexOf("?");
+  if (queryIdx >= 0) {
+    base = base.slice(0, queryIdx);
+  }
+  if (line === undefined) {
+    const colonMatch = COLON_LINE_RE.exec(base);
+    if (colonMatch?.[1]) {
+      const candidate = base.slice(0, colonMatch.index);
+      if (candidate.length > 0) {
+        base = candidate;
+        line = parseLineNumber(colonMatch[1]);
+      }
+    }
+  }
+  return line !== undefined ? { path: base, line } : { path: base };
+}
+
+function hasUnsafePathSegments(normalized: string): boolean {
+  const segments = normalized.split("/");
+  return segments.some((seg) => seg === ".." || seg === ".");
+}
+
+function safeDecodeURIComponent(raw: string): string | null {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Classifies a Markdown link destination into either an external http(s) URL,
+ * a workspace-relative file path (e.g. `docs/plans/foo.md`, `./a.go#L42`),
+ * or an absolute path / `file://` URL (which callers only open if it resolves
+ * inside the active workspace root). Rejects dangerous schemes (`javascript:`,
+ * `data:`, `vbscript:`, `mailto:`, etc.) and `..` path traversal.
+ */
+export function classifyMarkdownHref(raw: string): ClassifiedMarkdownHref | null {
+  const trimmed = raw.trim();
+  if (!trimmed || CONTROL_CHAR_RE.test(trimmed)) return null;
+  if (trimmed.startsWith("//") || trimmed.startsWith("#")) return null;
+
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith("http://") || lower.startsWith("https://")) {
+    const safe = sanitizeHref(trimmed);
+    return safe !== null ? { kind: "external", href: safe } : null;
+  }
+
+  if (lower.startsWith("file://")) {
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== "file:") return null;
+      // Reject non-local file:// hosts (e.g. file://evil.example/share).
+      if (parsed.hostname && parsed.hostname.toLowerCase() !== "localhost") {
+        return null;
+      }
+      const decoded = safeDecodeURIComponent(parsed.pathname);
+      if (!decoded || CONTROL_CHAR_RE.test(decoded)) return null;
+      let absPath = decoded;
+      if (/^\/[a-zA-Z]:\//.test(absPath)) {
+        absPath = absPath.slice(1);
+      }
+      let line: number | undefined;
+      if (parsed.hash.startsWith("#")) {
+        const m = HASH_LINE_RE.exec(parsed.hash.slice(1).trim());
+        if (m?.[1]) line = parseLineNumber(m[1]);
+      }
+      if (hasUnsafePathSegments(absPath.replace(/^\/+/, ""))) return null;
+      return line !== undefined
+        ? { kind: "workspace_abs", absPath, line }
+        : { kind: "workspace_abs", absPath };
+    } catch {
+      return null;
+    }
+  }
+
+  // Absolute POSIX path (/Users/..., /home/...): treat like file:// so callers
+  // still enforce active workspace containment before opening.
+  if (trimmed.startsWith("/")) {
+    const { path: rawPath, line } = splitPathAndLine(trimmed);
+    const decoded = safeDecodeURIComponent(rawPath) ?? rawPath;
+    if (!decoded || decoded === "/" || CONTROL_CHAR_RE.test(decoded)) return null;
+    const normalized = decoded.replace(/\/+/g, "/");
+    if (hasUnsafePathSegments(normalized.replace(/^\/+/, ""))) return null;
+    return line !== undefined
+      ? { kind: "workspace_abs", absPath: normalized, line }
+      : { kind: "workspace_abs", absPath: normalized };
+  }
+
+  // Block URI schemes (javascript:, data:, mailto:, custom.scheme:, etc.)
+  // while permitting bare `file.ext:42` or `file.ext:42:10` references.
+  const firstSlash = trimmed.search(/[/\\]/);
+  const firstColon = trimmed.indexOf(":");
+  if (firstColon >= 0 && (firstSlash < 0 || firstColon < firstSlash)) {
+    if (!BARE_FILE_COLON_LINE_RE.test(trimmed)) {
+      return null;
+    }
+  }
+
+  const { path: rawRel, line } = splitPathAndLine(trimmed);
+  const decodedRel = safeDecodeURIComponent(rawRel) ?? rawRel;
+  if (!decodedRel || CONTROL_CHAR_RE.test(decodedRel)) return null;
+  let relPath = decodedRel.replace(/\\/g, "/");
+  while (relPath.startsWith("./")) {
+    relPath = relPath.slice(2);
+  }
+  relPath = relPath.replace(/\/+$/, "");
+  if (!relPath || relPath.startsWith("/") || hasUnsafePathSegments(relPath)) {
+    return null;
+  }
+  // Require at least a path separator or a file extension so stray `[foo](bar)`
+  // prose isn't turned into broken file links.
+  if (!relPath.includes("/") && !relPath.includes(".")) {
+    return null;
+  }
+  return line !== undefined
+    ? { kind: "workspace_rel", relPath, line }
+    : { kind: "workspace_rel", relPath };
 }
 
 const LATEX_GLYPHS: Readonly<Record<string, string>> = {
@@ -890,10 +1044,35 @@ function tokenizeInline(input: string, allowLinks: boolean): InlineToken[] {
     if (allowLinks && ch === "[") {
       const link = scanBalancedLink(chars, i);
       if (link) {
-        const safe = sanitizeHref(link.href);
-        if (safe !== null) {
+        const classified = classifyMarkdownHref(link.href);
+        if (classified !== null) {
           const children = tokenizeInline(link.label, false);
-          const tok: InlineToken = { kind: "link", label: link.label, href: safe };
+          let tok: InlineToken;
+          if (classified.kind === "external") {
+            tok = { kind: "link", label: link.label, href: classified.href };
+          } else if (classified.kind === "workspace_rel") {
+            tok = {
+              kind: "link",
+              label: link.label,
+              href: "#",
+              fileLink: {
+                kind: "rel",
+                path: classified.relPath,
+                ...(classified.line !== undefined ? { line: classified.line } : {}),
+              },
+            };
+          } else {
+            tok = {
+              kind: "link",
+              label: link.label,
+              href: "#",
+              fileLink: {
+                kind: "abs",
+                path: classified.absPath,
+                ...(classified.line !== undefined ? { line: classified.line } : {}),
+              },
+            };
+          }
           if (hasNestedInlineFormatting(children)) {
             tok.children = children;
           }
@@ -1372,14 +1551,37 @@ function renderTokensInto(parent: HTMLElement, tokens: readonly InlineToken[]): 
         break;
       }
       case "link": {
-        const a = el("a", {
-          className: "link-info",
-          attrs: {
-            href: tok.href,
-            target: "_blank",
-            rel: "noopener noreferrer",
-          },
-        });
+        let a: HTMLAnchorElement;
+        if (tok.fileLink) {
+          const attrs: Record<string, string> = {
+            href: "#",
+            "data-sag-link-kind": tok.fileLink.kind,
+            "data-sag-file-path": tok.fileLink.path,
+            title:
+              tok.fileLink.line !== undefined
+                ? `Open ${tok.fileLink.path} at line ${tok.fileLink.line} in editor`
+                : `Open ${tok.fileLink.path} in editor`,
+          };
+          if (tok.fileLink.line !== undefined) {
+            attrs["data-sag-file-line"] = String(tok.fileLink.line);
+          }
+          a = el("a", {
+            className: "link-info sag-workspace-file-link",
+            attrs,
+          });
+          a.addEventListener("click", (ev) => {
+            ev.preventDefault();
+          });
+        } else {
+          a = el("a", {
+            className: "link-info",
+            attrs: {
+              href: tok.href,
+              target: "_blank",
+              rel: "noopener noreferrer",
+            },
+          });
+        }
         if (tok.children) {
           renderTokensInto(a, tok.children);
         } else {

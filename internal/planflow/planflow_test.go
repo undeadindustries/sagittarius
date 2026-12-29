@@ -88,6 +88,20 @@ func TestProceedAndFeedbackRoundTrip(t *testing.T) {
 		}
 	})
 
+	t.Run("proceed team-lead round trip", func(t *testing.T) {
+		prompt, err := ProceedTeamLeadPrompt(card, []Comment{{HeadingTrail: "Phase 1", Body: "Verify with QA."}})
+		if err != nil {
+			t.Fatalf("ProceedTeamLeadPrompt: %v", err)
+		}
+		kind, got, count, ok := ParseResponse(prompt)
+		if !ok || kind != ActionProceed || count != 1 || got.Path != card.Path || got.Title != card.Title {
+			t.Fatalf("ParseResponse = (%q, %+v, %d, %v), want proceed/1", kind, got, count, ok)
+		}
+		if !strings.Contains(prompt, "coordinate your Team Members") {
+			t.Errorf("expected Team Lead coordination guidance in prompt:\n%s", prompt)
+		}
+	})
+
 	t.Run("proceed with CRLF and multiline comment including forged header", func(t *testing.T) {
 		comments := []Comment{
 			{

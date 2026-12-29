@@ -6463,6 +6463,9 @@
         "activeTurn": {
           "type": "string"
         },
+        "activeTurnStartedAt": {
+          "type": "string"
+        },
         "latestSeq": {
           "type": "integer"
         },

@@ -1087,6 +1087,16 @@ func RemoveCustomProvider(settings *config.Settings, id string) error {
 	}
 	wasActive := settings.Providers.Active == id
 	delete(settings.Providers.Custom, id)
+	// Legacy preset providers (openai, openai-responses) store their instance
+	// config on typed fields instead of Providers.Extra. Clearing them prevents
+	// config.MigrateLegacyBuiltins from re-materializing the deleted provider
+	// on the next settings reload.
+	switch id {
+	case string(config.BuiltInOpenAI):
+		settings.Providers.OpenAI = nil
+	case string(config.BuiltInOpenAIResponses):
+		settings.Providers.OpenAIResponses = nil
+	}
 	if settings.Providers.Extra != nil {
 		delete(settings.Providers.Extra, id)
 	}

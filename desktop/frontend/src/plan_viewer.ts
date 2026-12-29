@@ -27,6 +27,7 @@ export interface PlanViewerOptions {
   onOpenExecModelMenu: (anchor: HTMLElement) => void;
   onRespond: (action: "proceed" | "feedback") => Promise<void>;
   onCopyCode: (code: string) => void;
+  onOpenInEditor?: () => void;
 }
 
 /**
@@ -48,6 +49,7 @@ export class PlanViewerTab implements DocTab {
   private readonly onOpenExecModelMenu: (anchor: HTMLElement) => void;
   private readonly onRespond: (action: "proceed" | "feedback") => Promise<void>;
   private readonly onCopyCode: (code: string) => void;
+  private readonly onOpenInEditor: (() => void) | undefined;
 
   private readOnlyLabel: string | null;
   private busy: boolean;
@@ -107,6 +109,7 @@ export class PlanViewerTab implements DocTab {
     this.onOpenExecModelMenu = opts.onOpenExecModelMenu;
     this.onRespond = opts.onRespond;
     this.onCopyCode = opts.onCopyCode;
+    this.onOpenInEditor = opts.onOpenInEditor;
 
     this.keydownHandler = (ev: KeyboardEvent) => this.onKeydown(ev);
   }
@@ -463,14 +466,27 @@ export class PlanViewerTab implements DocTab {
     clearNode(this.scrollEl);
 
     // Path & status subheader
-    const metaRow = el("div", { className: "sag-plan-meta" }, [
-      el("span", { className: "sag-plan-meta-path font-monospace", text: this.path }),
-    ]);
+    const metaRight: HTMLElement[] = [];
     if (this.readOnlyLabel) {
-      metaRow.appendChild(
+      metaRight.push(
         el("span", { className: "badge text-bg-secondary", text: this.readOnlyLabel }),
       );
     }
+    if (this.onOpenInEditor) {
+      const editBtn = btn(
+        "Edit File",
+        "btn btn-sm btn-outline-secondary py-0 px-2 sag-plan-edit-file-btn",
+        () => this.onOpenInEditor?.(),
+      );
+      editBtn.title = `Open ${this.path} in editor`;
+      metaRight.push(editBtn);
+    }
+    const metaRow = el("div", { className: "sag-plan-meta" }, [
+      el("span", { className: "sag-plan-meta-path font-monospace", text: this.path }),
+      ...(metaRight.length > 0
+        ? [el("div", { className: "sag-plan-meta-actions" }, metaRight)]
+        : []),
+    ]);
     this.scrollEl.appendChild(metaRow);
 
     if (this.loading && !this.loaded) {

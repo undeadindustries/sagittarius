@@ -4761,6 +4761,36 @@ mark.sag-fuzzy-hit {
   white-space: nowrap;
 }
 
+.sag-plan-meta-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  flex-shrink: 0;
+}
+
+.sag-workspace-file-link {
+  cursor: pointer;
+  text-decoration: underline;
+  text-decoration-style: dotted;
+  text-underline-offset: 2px;
+}
+
+.sag-workspace-file-link:hover {
+  text-decoration-style: solid;
+}
+
+.sag-workspace-file-link code {
+  color: inherit;
+  cursor: pointer;
+  text-decoration: underline;
+  text-decoration-style: dotted;
+  text-underline-offset: 2px;
+}
+
+.sag-workspace-file-link:hover code {
+  text-decoration-style: solid;
+}
+
 .sag-plan-doc h1 {
   font-size: 1.35rem;
 }

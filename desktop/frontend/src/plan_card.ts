@@ -13,6 +13,8 @@ const PLAN_FILE_PREFIX = "Plan file: ";
 const COMMENTS_PREFIX = "Comments: ";
 const PROCEED_PREAMBLE =
   "I approve this plan. Read the plan file and implement it now, step by step, and run the verification it lists.";
+const PROCEED_TEAM_LEAD_PREAMBLE =
+  "I approve this plan. Read the plan file and coordinate your Team Members to execute and verify it step by step (do not edit source files or run shell commands directly yourself).";
 const FEEDBACK_PREAMBLE =
   "Revise the plan file to address every comment below. Do not implement anything. When the plan is updated, call present_plan again.";
 
@@ -64,7 +66,11 @@ export function parsePlanResponse(text: string): ParsedPlanResponse | null {
 
   if (line3 !== "") return null;
 
-  if (kind === "proceed" && !body.startsWith(PROCEED_PREAMBLE)) {
+  if (
+    kind === "proceed" &&
+    !body.startsWith(PROCEED_PREAMBLE) &&
+    !body.startsWith(PROCEED_TEAM_LEAD_PREAMBLE)
+  ) {
     return null;
   }
   if (kind === "feedback" && !body.startsWith(FEEDBACK_PREAMBLE)) {
@@ -228,8 +234,10 @@ export function resolvePlanExecSelection(
   explicit: PlanExecModelChoice | null,
   fallbackProvider: string,
   fallbackModel: string,
+  sessionMode?: string,
 ): ResolvedPlanExecModel {
-  const hasAgentTarget = Boolean(modelsData?.agentTargetModel?.trim());
+  const isTeamLead = sessionMode?.trim().toLowerCase() === "team-lead";
+  const hasAgentTarget = !isTeamLead && Boolean(modelsData?.agentTargetModel?.trim());
   const defaultProv = (
     (hasAgentTarget ? modelsData?.agentTargetProviderId : modelsData?.currentProviderId) ??
     fallbackProvider

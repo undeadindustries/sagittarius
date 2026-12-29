@@ -134,10 +134,20 @@ func InteractionModeAllowTool(
 ) (allowed bool, reason string) {
 	canonical := canonicalToolName(toolName)
 	if canonical == PresentPlanToolName {
-		if mode != modes.ModePlan {
-			return false, "present_plan is only available in plan mode"
+		if mode != modes.ModePlan && mode != modes.ModeTeamLead {
+			return false, "present_plan is only available in plan or team-lead mode"
 		}
-		return planModeAllow(canonical, args, ws, tool)
+		if args == nil {
+			return true, ""
+		}
+		path, err := stringArg(args, PresentPlanParamPath)
+		if err != nil {
+			return false, err.Error()
+		}
+		if err := validatePlanPresentPath(path, ws); err != nil {
+			return false, mode.String() + " mode: " + err.Error()
+		}
+		return true, ""
 	}
 	if IsTeamTool(canonical) && mode != modes.ModeTeamLead {
 		return false, fmt.Sprintf("%s is only available in team-lead mode", canonical)
@@ -395,11 +405,9 @@ func teamLeadModeAllow(name string, args map[string]any, ws *Workspace, tool Too
 		return false, "team-lead mode: shell execution is disabled on Team Lead; delegate shell/build/test runs to a Team Member"
 	case WaitUntilToolName:
 		return false, "team-lead mode: wait_until is disabled on Team Lead; use team_wait to await Team Member turns"
-	case EditToolName:
-		return false, "team-lead mode: direct source edits are disabled on Team Lead; delegate edits to a Team Member or use write_file under docs/plans/ or .sagittarius/team/"
 	case SaveMemoryToolName:
 		return false, "team-lead mode: modifying MEMORY.md directly is disabled"
-	case WriteFileToolName:
+	case WriteFileToolName, EditToolName:
 		if args == nil {
 			return true, ""
 		}
@@ -408,6 +416,9 @@ func teamLeadModeAllow(name string, args map[string]any, ws *Workspace, tool Too
 			return false, err.Error()
 		}
 		if err := validatePlanWritePath(path, ws); err != nil {
+			if name == EditToolName {
+				return false, "team-lead mode: direct source edits are disabled on Team Lead; delegate edits to a Team Member or use write_file/edit under docs/plans/ or .sagittarius/team/"
+			}
 			return false, "team-lead mode: " + err.Error()
 		}
 		return true, ""

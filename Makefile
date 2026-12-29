@@ -180,7 +180,14 @@ DESKTOP_BIN := $(BIN_DIR)/sagittarius-desktop
 DESKTOP_APP := $(BIN_DIR)/Sagittarius.app
 # Override with a persistent Keychain Code Signing identity (for example
 # "Sagittarius Local Dev") so macOS TCC permissions survive rebuilds.
+# Pass CODESIGN_IDENTITY="Developer ID Application: ..." (or a local self-signed
+# cert) to override ad-hoc signing. Non-ad-hoc identities automatically enable
+# Hardened Runtime and a secure timestamp for Apple notarization.
 CODESIGN_IDENTITY ?= -
+CODESIGN_KEYCHAIN ?=
+CODESIGN_ARGS = --force --sign "$(CODESIGN_IDENTITY)" \
+	$(if $(filter-out -,$(CODESIGN_IDENTITY)),--options runtime --timestamp) \
+	$(if $(CODESIGN_KEYCHAIN),--keychain "$(CODESIGN_KEYCHAIN)")
 # HOST_OS picks per-platform desktop toolchain settings. macOS and Linux need
 # cgo (AppKit / GTK4+WebKitGTK 6); Windows Wails is pure Go. DESKTOP_TAGS=gtk3
 # builds against GTK3 + WebKit2GTK 4.1 for older distributions.
@@ -242,9 +249,25 @@ desktop-app: desktop-build $(BINARY) $(REMOTE_BINARIES) $(DESKTOP_ICNS)
 	@cp $(DESKTOP_ICNS) $(DESKTOP_APP)/Contents/Resources/Sagittarius.icns
 	@test "$$($(DESKTOP_HELPER) --daemon-protocol)" = "2" || { echo "bundled CLI failed the daemon protocol probe"; exit 1; }
 	@if command -v codesign >/dev/null 2>&1; then \
-		codesign --force --sign "$(CODESIGN_IDENTITY)" $(DESKTOP_HELPER) && \
-		codesign --force --sign "$(CODESIGN_IDENTITY)" $(DESKTOP_APP) && \
+		codesign $(CODESIGN_ARGS) $(DESKTOP_HELPER) && \
+		codesign $(CODESIGN_ARGS) $(DESKTOP_APP) && \
 		codesign --verify --strict $(DESKTOP_APP); \
+	fi
+
+# desktop-macos-dmg packages an already-built bin/Sagittarius.app into a
+# drag-and-drop DMG with an /Applications shortcut (macOS only).
+MACOS_DMG ?= dist/macos/sagittarius-desktop_$(patsubst v%,%,$(VERSION))_darwin_arm64.dmg
+desktop-macos-dmg:
+	@test "$(HOST_OS)" = "darwin" || { echo "desktop-macos-dmg must run on macOS (host is $(HOST_OS))"; exit 1; }
+	@test -d "$(DESKTOP_APP)" || { echo "missing $(DESKTOP_APP); run make desktop-app first"; exit 1; }
+	@rm -rf "$(BIN_DIR)/dmg-stage" "$(MACOS_DMG)"
+	@mkdir -p "$(BIN_DIR)/dmg-stage" "$$(dirname "$(MACOS_DMG)")"
+	@ditto "$(DESKTOP_APP)" "$(BIN_DIR)/dmg-stage/Sagittarius.app"
+	@ln -s /Applications "$(BIN_DIR)/dmg-stage/Applications"
+	@hdiutil create -volname "Sagittarius" -srcfolder "$(BIN_DIR)/dmg-stage" -ov -format UDZO "$(MACOS_DMG)"
+	@rm -rf "$(BIN_DIR)/dmg-stage"
+	@if [ "$(CODESIGN_IDENTITY)" != "-" ] && command -v codesign >/dev/null 2>&1; then \
+		codesign --force --sign "$(CODESIGN_IDENTITY)" --timestamp $(if $(CODESIGN_KEYCHAIN),--keychain "$(CODESIGN_KEYCHAIN)") "$(MACOS_DMG)"; \
 	fi
 
 # desktop-linux-dist packages the Linux desktop release (.deb + .tar.gz) for

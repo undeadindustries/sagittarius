@@ -48,3 +48,70 @@ func TestInstanceSettingValuesIncludesPersonality(t *testing.T) {
 		})
 	}
 }
+
+func TestRemoveCustomProviderClearsLegacyTypedInstanceAndPreventsResurrection(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name     string
+		id       string
+		seed     func(*config.Settings)
+		nilCheck func(*config.Settings) bool
+	}{
+		{
+			name: "openai-responses",
+			id:   string(config.BuiltInOpenAIResponses),
+			seed: func(s *config.Settings) {
+				s.Providers.OpenAIResponses = &config.ProviderInstanceConfig{
+					ActiveModels: []string{"gpt-5-codex"},
+				}
+			},
+			nilCheck: func(s *config.Settings) bool { return s.Providers.OpenAIResponses == nil },
+		},
+		{
+			name: "openai",
+			id:   string(config.BuiltInOpenAI),
+			seed: func(s *config.Settings) {
+				s.Providers.OpenAI = &config.ProviderInstanceConfig{
+					ActiveModels: []string{"gpt-5"},
+				}
+			},
+			nilCheck: func(s *config.Settings) bool { return s.Providers.OpenAI == nil },
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			preset, ok := config.LookupProviderPreset(tc.id)
+			if !ok {
+				t.Fatalf("preset %q not found", tc.id)
+			}
+			s := &config.Settings{
+				Providers: &config.ProvidersSettings{
+					Active: tc.id,
+					Custom: map[string]config.CustomProviderDefinition{
+						tc.id: preset.ToCustomProviderDefinition(),
+					},
+				},
+			}
+			tc.seed(s)
+
+			if err := RemoveCustomProvider(s, tc.id); err != nil {
+				t.Fatalf("RemoveCustomProvider(%q): %v", tc.id, err)
+			}
+			if !tc.nilCheck(s) {
+				t.Fatalf("typed instance block for %q was not cleared", tc.id)
+			}
+			if _, exists := s.Providers.Custom[tc.id]; exists {
+				t.Fatalf("custom definition for %q still present after removal", tc.id)
+			}
+			if config.MigrateLegacyBuiltins(s) {
+				t.Fatalf("MigrateLegacyBuiltins resurrected removed provider %q", tc.id)
+			}
+			if _, exists := s.Providers.Custom[tc.id]; exists {
+				t.Fatalf("provider %q reappeared in Providers.Custom after reload migration", tc.id)
+			}
+		})
+	}
+}

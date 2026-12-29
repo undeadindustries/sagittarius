@@ -26,6 +26,7 @@ const (
 	coopWaitSend    = "[LEAD_WAIT_SEND]"
 	coopConfigure   = "[LEAD_CONFIGURE]"
 	coopCreate      = "[LEAD_CREATE]"
+	coopWritePlan   = "[LEAD_WRITE_AND_PRESENT_PLAN]"
 	coopCreatedName = "fresh"
 	// coopTitleSystem identifies the one-shot auto-title request, which
 	// echoes the first user prompt and so would otherwise match a blocking
@@ -126,6 +127,68 @@ func (f *coopFixture) handle(w http.ResponseWriter, r *http.Request) {
 	case strings.Contains(latestUser, coopQuickTeam):
 		f.quickTeamRuns.Add(1)
 		writeSSETextDone(w, flusher, "quick team work done.")
+		return
+	}
+
+	if strings.Contains(latestUser, coopWritePlan) {
+		toolCount := 0
+		for _, m := range req.Messages {
+			if m.Role == "tool" {
+				toolCount++
+			}
+		}
+		switch toolCount {
+		case 0:
+			raw, _ := json.Marshal(map[string]any{
+				"file_path": "docs/plans/master-plan.md",
+				"content":   "# Master Plan\n\n## Phase 1\nBuild core loop.\n",
+			})
+			writeSSEToolCall(w, flusher, "plan-write-1", "write_file", string(raw))
+		case 1:
+			raw, _ := json.Marshal(map[string]any{
+				"path":    "docs/plans/master-plan.md",
+				"title":   "Master Plan",
+				"summary": "Initial multi-phase master plan.",
+			})
+			writeSSEToolCall(w, flusher, "plan-present-1", "present_plan", string(raw))
+		default:
+			writeSSETextDone(w, flusher, "Plan presented for review.")
+		}
+		return
+	}
+	if strings.HasPrefix(latestUser, "Feedback on plan: ") {
+		toolCount := 0
+		for i := len(req.Messages) - 1; i >= 0; i-- {
+			if req.Messages[i].Role == "user" {
+				break
+			}
+			if req.Messages[i].Role == "tool" {
+				toolCount++
+			}
+		}
+		switch toolCount {
+		case 0:
+			raw, _ := json.Marshal(map[string]any{
+				"file_path":  "docs/plans/master-plan.md",
+				"old_string": "Build core loop.",
+				"new_string": "Build core loop and run QA.",
+			})
+			writeSSEToolCall(w, flusher, "plan-edit-1", "edit", string(raw))
+		case 1:
+			raw, _ := json.Marshal(map[string]any{
+				"path":    "docs/plans/master-plan.md",
+				"title":   "Master Plan",
+				"summary": "Updated master plan with QA.",
+			})
+			writeSSEToolCall(w, flusher, "plan-present-2", "present_plan", string(raw))
+		default:
+			writeSSETextDone(w, flusher, "Plan updated and re-presented.")
+		}
+		return
+	}
+	if strings.HasPrefix(latestUser, "Proceed with plan: ") {
+		f.leadToolResult.Store(latestUser)
+		writeSSETextDone(w, flusher, "Coordinating Team Members now.")
 		return
 	}
 
@@ -420,5 +483,121 @@ func TestTeamMemberUserConfiguredOnlyAfterSuccessfulChange(t *testing.T) {
 	}
 	if !createdMember().UserConfigured {
 		t.Fatal("successful per-chat change must mark the member as user-configured")
+	}
+}
+
+// TestTeamLeadPresentPlanFeedbackAndProceedKeepsMembers verifies that a Team
+// Lead can write a plan under docs/plans/, call present_plan, revise it with
+// edit_file on feedback, and approve via PlanRespond(proceed) while staying in
+// team-lead mode with all attached Team Members intact.
+func TestTeamLeadPresentPlanFeedbackAndProceedKeepsMembers(t *testing.T) {
+	f := newCoopFixture(t)
+
+	// 1. Write and present a plan in team-lead mode.
+	f.prompt(t, f.lead.SessionID, coopWritePlan)
+	leadSnap := waitForTurnIdle(t, f.ctx, f.cli, f.lead.SessionID)
+	if leadSnap.Session.Mode != "team-lead" {
+		t.Fatalf("mode after present_plan = %q, want team-lead", leadSnap.Session.Mode)
+	}
+	planDoc, err := f.cli.PlanGet(f.ctx, f.lead.SessionID, "docs/plans/master-plan.md")
+	if err != nil {
+		t.Fatalf("PlanGet: %v", err)
+	}
+	if !strings.Contains(planDoc.Content, "Build core loop.") {
+		t.Fatalf("unexpected plan content: %q", planDoc.Content)
+	}
+
+	// 2. Send feedback; Team Lead edits the plan file with edit_file and re-presents.
+	if _, err := f.cli.PlanRespond(f.ctx, protocol.PlanRespondParams{
+		SessionID: f.lead.SessionID,
+		Path:      "docs/plans/master-plan.md",
+		Action:    "feedback",
+		Comments:  []protocol.PlanComment{{HeadingTrail: "Phase 1", Body: "Add QA."}},
+	}); err != nil {
+		t.Fatalf("PlanRespond(feedback): %v", err)
+	}
+	waitForTurnIdle(t, f.ctx, f.cli, f.lead.SessionID)
+	updatedDoc, err := f.cli.PlanGet(f.ctx, f.lead.SessionID, "docs/plans/master-plan.md")
+	if err != nil {
+		t.Fatalf("PlanGet after feedback: %v", err)
+	}
+	if !strings.Contains(updatedDoc.Content, "Build core loop and run QA.") {
+		t.Fatalf("expected edit_file revision in plan, got: %q", updatedDoc.Content)
+	}
+
+	// 3. Proceed; Team Lead stays in team-lead mode, keeps attached member, and
+	// receives the Team-Lead coordination prompt + plan_proceed chip.
+	procRes, err := f.cli.PlanRespond(f.ctx, protocol.PlanRespondParams{
+		SessionID: f.lead.SessionID,
+		Path:      "docs/plans/master-plan.md",
+		Action:    "proceed",
+	})
+	if err != nil {
+		t.Fatalf("PlanRespond(proceed): %v", err)
+	}
+	if procRes.Mode != "team-lead" {
+		t.Fatalf("PlanRespond(proceed) mode = %q, want team-lead", procRes.Mode)
+	}
+	finalSnap := waitForTurnIdle(t, f.ctx, f.cli, f.lead.SessionID)
+	if finalSnap.Session.Mode != "team-lead" {
+		t.Fatalf("final mode = %q, want team-lead", finalSnap.Session.Mode)
+	}
+	if lease, _ := f.memberLease(t); lease == nil || lease.LeadSessionID != f.lead.SessionID {
+		t.Fatalf("attached member lease was dropped on Team Lead PlanRespond(proceed): %+v", lease)
+	}
+	if gotPrompt, _ := f.leadToolResult.Load().(string); !strings.Contains(gotPrompt, "coordinate your Team Members") {
+		t.Fatalf("expected Team Lead proceed prompt, got %q", gotPrompt)
+	}
+	hasProceedChip := false
+	for _, entry := range finalSnap.Transcript {
+		if entry.Role == "plan_proceed" {
+			hasProceedChip = true
+			break
+		}
+	}
+	if !hasProceedChip {
+		t.Fatalf("expected plan_proceed transcript chip after Team Lead Proceed")
+	}
+}
+
+// TestSessionSnapshotReportsStableActiveTurnStartedAt verifies that the daemon
+// exposes an authoritative RFC3339 ActiveTurnStartedAt timestamp while a turn
+// is running, keeps it constant across repeated snapshots (e.g. chat switches),
+// and clears it once the turn finishes.
+func TestSessionSnapshotReportsStableActiveTurnStartedAt(t *testing.T) {
+	f := newCoopFixture(t)
+	turnID := f.startHumanTurn(t)
+
+	snap1, err := f.cli.SessionSnapshot(f.ctx, f.mem.SessionID)
+	if err != nil {
+		t.Fatalf("SessionSnapshot(1): %v", err)
+	}
+	if snap1.ActiveTurn != turnID {
+		t.Fatalf("ActiveTurn = %q, want %q", snap1.ActiveTurn, turnID)
+	}
+	if snap1.ActiveTurnStartedAt == "" {
+		t.Fatal("expected non-empty ActiveTurnStartedAt while turn is running")
+	}
+	parsed1, err := time.Parse(time.RFC3339Nano, snap1.ActiveTurnStartedAt)
+	if err != nil {
+		t.Fatalf("ActiveTurnStartedAt %q is not valid RFC3339Nano: %v", snap1.ActiveTurnStartedAt, err)
+	}
+	if time.Since(parsed1) > 30*time.Second || time.Since(parsed1) < -2*time.Second {
+		t.Fatalf("ActiveTurnStartedAt %v out of expected bounds", parsed1)
+	}
+
+	time.Sleep(40 * time.Millisecond)
+	snap2, err := f.cli.SessionSnapshot(f.ctx, f.mem.SessionID)
+	if err != nil {
+		t.Fatalf("SessionSnapshot(2): %v", err)
+	}
+	if snap2.ActiveTurnStartedAt != snap1.ActiveTurnStartedAt {
+		t.Fatalf("ActiveTurnStartedAt drifted across snapshots: %q vs %q", snap2.ActiveTurnStartedAt, snap1.ActiveTurnStartedAt)
+	}
+
+	close(f.releaseHuman)
+	idleSnap := waitForTurnIdle(t, f.ctx, f.cli, f.mem.SessionID)
+	if idleSnap.ActiveTurnStartedAt != "" {
+		t.Fatalf("expected empty ActiveTurnStartedAt after turn finished, got %q", idleSnap.ActiveTurnStartedAt)
 	}
 }

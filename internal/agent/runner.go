@@ -1045,15 +1045,15 @@ func (r *Runner) SetAgentExecModelOverride(providerID, model string) {
 }
 
 // resolveModeModel returns the effective model for mode, honoring a
-// session-ephemeral ModeAgent plan-execution override ahead of
-// modes.ResolveModel only when the active provider matches the override's
-// provider.
+// session-ephemeral plan-execution override ahead of modes.ResolveModel in
+// ModeAgent and ModeTeamLead only when the active provider matches the
+// override's provider.
 func (r *Runner) resolveModeModel(mode modes.Mode, providerID, providerDefault string) string {
 	r.modelMu.RLock()
 	overrideProv := r.agentExecOverrideProvider
 	overrideModel := r.agentExecOverrideModel
 	r.modelMu.RUnlock()
-	if mode == modes.ModeAgent && overrideProv != "" && overrideModel != "" &&
+	if (mode == modes.ModeAgent || mode == modes.ModeTeamLead) && overrideProv != "" && overrideModel != "" &&
 		config.NormalizeProviderID(providerID) == overrideProv {
 		return overrideModel
 	}

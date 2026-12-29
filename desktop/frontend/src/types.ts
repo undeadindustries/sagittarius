@@ -486,6 +486,7 @@ export interface SessionSnapshotResult {
   session: SessionHandle;
   latestSeq: number;
   activeTurn?: string;
+  activeTurnStartedAt?: string;
   transcript: TranscriptEntry[];
   /** Absolute index of transcript[0]; omitted when the whole chat is included. */
   transcriptStart?: number;

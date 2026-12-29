@@ -179,7 +179,9 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh release upload "${GITHUB_REF_NAME}" dist/windows/*.zip dist/windows/SHA256SUMS-desktop-windows.txt --clobber
 
-  # The macOS desktop app needs cgo against AppKit/WebKit and ad-hoc codesign.
+  # The macOS desktop app needs cgo against AppKit/WebKit. When Developer ID
+  # signing and App Store Connect API secrets are configured, CI signs with
+  # Hardened Runtime, packages a DMG, notarizes, and staples both artifacts.
   desktop-macos:
     name: Desktop (macOS arm64)
     needs: release
@@ -206,22 +208,118 @@ jobs:
           cache: npm
           cache-dependency-path: desktop/frontend/package-lock.json
 
-      - name: Build and zip Sagittarius.app
+      - name: Import Apple signing certificate & API key
+        id: apple_sign
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
         run: |
+          set -euo pipefail
+          if [[ -z "${MACOS_CERT_P12_BASE64}" || -z "${MACOS_CERT_PASSWORD}" ]]; then
+            echo "enabled=false" >> "${GITHUB_OUTPUT}"
+            echo "notarize=false" >> "${GITHUB_OUTPUT}"
+            echo "identity=-" >> "${GITHUB_OUTPUT}"
+            echo "macOS Developer ID secrets not configured; falling back to ad-hoc signing."
+            exit 0
+          fi
+
+          CERT_PATH="${RUNNER_TEMP}/signing.p12"
+          INTERMEDIATE_PATH="${RUNNER_TEMP}/DeveloperIDG2CA.cer"
+          KEYCHAIN_PATH="${RUNNER_TEMP}/build.keychain-db"
+          KEYCHAIN_PASS="$(openssl rand -hex 24)"
+
+          printf '%s' "${MACOS_CERT_P12_BASE64}" | base64 --decode > "${CERT_PATH}"
+          curl -fsSL "https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer" -o "${INTERMEDIATE_PATH}"
+
+          security create-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+          security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
+          security unlock-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+          security import "${INTERMEDIATE_PATH}" -k "${KEYCHAIN_PATH}" -T /usr/bin/codesign
+          security import "${CERT_PATH}" -k "${KEYCHAIN_PATH}" -P "${MACOS_CERT_PASSWORD}" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+          security list-keychains -d user -s "${KEYCHAIN_PATH}" $(security list-keychains -d user | tr -d '"')
+
+          IDENTITY="$(security find-identity -v -p codesigning "${KEYCHAIN_PATH}" | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' | head -n 1)"
+          if [[ -z "${IDENTITY}" ]]; then
+            echo "::error::No valid Developer ID Application identity found in imported .p12"
+            security find-identity -p codesigning "${KEYCHAIN_PATH}"
+            exit 1
+          fi
+          echo "Using signing identity: ${IDENTITY}"
+          echo "enabled=true" >> "${GITHUB_OUTPUT}"
+          echo "identity=${IDENTITY}" >> "${GITHUB_OUTPUT}"
+          echo "keychain=${KEYCHAIN_PATH}" >> "${GITHUB_OUTPUT}"
+
+          if [[ -n "${APPLE_API_KEY_P8_BASE64}" && -n "${APPLE_API_KEY_ID}" && -n "${APPLE_API_ISSUER_ID}" ]]; then
+            API_KEY_PATH="${RUNNER_TEMP}/AuthKey_${APPLE_API_KEY_ID}.p8"
+            printf '%s' "${APPLE_API_KEY_P8_BASE64}" | base64 --decode > "${API_KEY_PATH}"
+            echo "notarize=true" >> "${GITHUB_OUTPUT}"
+            echo "api_key_path=${API_KEY_PATH}" >> "${GITHUB_OUTPUT}"
+          else
+            echo "notarize=false" >> "${GITHUB_OUTPUT}"
+            echo "App Store Connect API secrets incomplete; skipping notarization."
+          fi
+
+      - name: Build, sign, package, and notarize Sagittarius.app
+        env:
+          SIGN_ENABLED: ${{ steps.apple_sign.outputs.enabled }}
+          SIGN_IDENTITY: ${{ steps.apple_sign.outputs.identity }}
+          SIGN_KEYCHAIN: ${{ steps.apple_sign.outputs.keychain }}
+          NOTARIZE_ENABLED: ${{ steps.apple_sign.outputs.notarize }}
+          API_KEY_PATH: ${{ steps.apple_sign.outputs.api_key_path }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: |
+          set -euo pipefail
           version="${GITHUB_REF_NAME#v}"
-          make desktop-app VERSION="${version}"
           mkdir -p dist/macos
+          dmg="dist/macos/sagittarius-desktop_${version}_darwin_arm64.dmg"
           archive="dist/macos/sagittarius-desktop_${version}_darwin_arm64.zip"
-          ditto -c -k --sequesterRsrc --keepParent bin/Sagittarius.app "$archive"
-          (cd dist/macos && shasum -a 256 -- *.zip > SHA256SUMS-desktop-macos-arm64.txt)
-          ls -l dist/macos
+
+          if [[ "${SIGN_ENABLED}" == "true" ]]; then
+            make desktop-app VERSION="${version}" CODESIGN_IDENTITY="${SIGN_IDENTITY}" CODESIGN_KEYCHAIN="${SIGN_KEYCHAIN}"
+            make desktop-macos-dmg VERSION="${version}" CODESIGN_IDENTITY="${SIGN_IDENTITY}" CODESIGN_KEYCHAIN="${SIGN_KEYCHAIN}" MACOS_DMG="${dmg}"
+          else
+            make desktop-app VERSION="${version}"
+            make desktop-macos-dmg VERSION="${version}" MACOS_DMG="${dmg}"
+          fi
+
+          if [[ "${NOTARIZE_ENABLED}" == "true" ]]; then
+            echo "Submitting ${dmg} for Apple notarization..."
+            xcrun notarytool submit "${dmg}" \
+              --key "${API_KEY_PATH}" \
+              --key-id "${APPLE_API_KEY_ID}" \
+              --issuer "${APPLE_API_ISSUER_ID}" \
+              --wait
+            xcrun stapler staple "${dmg}"
+            xcrun stapler validate "${dmg}"
+            # Staple the app bundle directly before zipping so .zip users get offline Gatekeeper pass too.
+            xcrun stapler staple bin/Sagittarius.app
+            spctl --assess --type execute --verbose=2 bin/Sagittarius.app
+          fi
+
+          ditto -c -k --sequesterRsrc --keepParent bin/Sagittarius.app "${archive}"
+          (cd dist/macos && shasum -a 256 -- *.zip *.dmg > SHA256SUMS-desktop-macos-arm64.txt)
+          cat dist/macos/SHA256SUMS-desktop-macos-arm64.txt
+          ls -lh dist/macos
 
       - name: Attest macOS desktop artifacts
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
-          subject-path: dist/macos/*.zip
+          subject-path: |
+            dist/macos/*.zip
+            dist/macos/*.dmg
 
       - name: Upload to release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release upload "${GITHUB_REF_NAME}" dist/macos/*.zip dist/macos/SHA256SUMS-desktop-macos-arm64.txt --clobber
+        run: gh release upload "${GITHUB_REF_NAME}" dist/macos/*.zip dist/macos/*.dmg dist/macos/SHA256SUMS-desktop-macos-arm64.txt --clobber
+
+      - name: Clean up signing keychain and keys
+        if: always()
+        run: |
+          rm -f "${RUNNER_TEMP}/signing.p12" "${RUNNER_TEMP}/DeveloperIDG2CA.cer" "${RUNNER_TEMP}"/AuthKey_*.p8
+          security delete-keychain "${RUNNER_TEMP}/build.keychain-db" 2>/dev/null || true

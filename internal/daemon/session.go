@@ -112,6 +112,7 @@ type managedSession struct {
 	interactions         map[string]*pendingInteraction
 	pending              []pendingEntry
 	activeTurnID         string
+	activeTurnStartedAt  time.Time
 	turnCancel           context.CancelFunc
 	turnIdleCh           chan struct{}
 	opSeq                atomic.Uint64
@@ -558,15 +559,22 @@ func (ms *managedSession) Snapshot() protocol.SessionSnapshotResult {
 func (ms *managedSession) SnapshotWithParams(p protocol.SessionSnapshotParams) protocol.SessionSnapshotResult {
 	ms.mu.Lock()
 	activeTurn := ms.activeTurnID
+	activeTurnStartedAt := ms.activeTurnStartedAt
 	pending := ms.pendingInteractionsLocked()
 	ms.mu.Unlock()
 
+	startedAtStr := ""
+	if activeTurn != "" && !activeTurnStartedAt.IsZero() {
+		startedAtStr = activeTurnStartedAt.UTC().Format(time.RFC3339Nano)
+	}
+
 	res := protocol.SessionSnapshotResult{
-		Session:    ms.Handle(),
-		LatestSeq:  ms.ring.LatestSeq(),
-		ActiveTurn: activeTurn,
-		Transcript: []protocol.TranscriptEntry{},
-		Pending:    pending,
+		Session:             ms.Handle(),
+		LatestSeq:           ms.ring.LatestSeq(),
+		ActiveTurn:          activeTurn,
+		ActiveTurnStartedAt: startedAtStr,
+		Transcript:          []protocol.TranscriptEntry{},
+		Pending:             pending,
 	}
 	if p.OmitTranscript {
 		return res
@@ -887,6 +895,7 @@ func (ms *managedSession) startTurnOpInternalLocked(
 	turnID := "turn-" + uuid.New().String()
 	turnCtx, turnCancel := context.WithCancel(ms.ctx)
 	ms.activeTurnID = turnID
+	ms.activeTurnStartedAt = time.Now().UTC()
 	ms.turnCancel = turnCancel
 	ms.turnIdleCh = make(chan struct{})
 	ms.mu.Unlock()
@@ -932,6 +941,7 @@ func (ms *managedSession) WaitForTurnIdle(ctx context.Context) error {
 func (ms *managedSession) clearActiveTurnLocked(turnID string) {
 	if turnID == "" || ms.activeTurnID == turnID {
 		ms.activeTurnID = ""
+		ms.activeTurnStartedAt = time.Time{}
 		ms.turnCancel = nil
 		if ms.turnIdleCh != nil {
 			close(ms.turnIdleCh)

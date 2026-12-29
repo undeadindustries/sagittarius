@@ -159,6 +159,50 @@ function syncHostStateTransition(
  * blocked on SSH), and shows a quiet non-spinning "Cannot reach <endpoint>"
  * notice when an idle background reconnect exhausts its retries.
  */
+/**
+ * Formats an elapsed duration in whole seconds for the activity indicator
+ * ("Working…", "Pursuing goal…", etc.): `42s`, `3m 12s`, `1h 05m`.
+ */
+export function formatTurnElapsedSec(secs: number): string {
+  const s = Number.isFinite(secs) && secs > 0 ? Math.floor(secs) : 0;
+  if (s < 60) return `${s}s`;
+  if (s < 3600) {
+    return `${Math.floor(s / 60)}m ${s % 60}s`;
+  }
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  return `${h}h ${String(m).padStart(2, "0")}m`;
+}
+
+function parseSnapshotTurnStartedAtMs(raw: string | undefined, nowMs: number): number {
+  if (!raw) return 0;
+  const parsed = Date.parse(raw);
+  if (!Number.isFinite(parsed) || parsed <= 0) return 0;
+  // Clamp to nowMs so minor clock skew on a remote daemon never yields negative elapsed time.
+  return Math.min(parsed, nowMs);
+}
+
+/**
+ * Resolves the authoritative start timestamp (epoch ms) for an active turn
+ * when applying a session snapshot: prefers the daemon's RFC3339
+ * `activeTurnStartedAt`, falls back to the previous view's timestamp for the
+ * same turn ID (older daemons), and finally `nowMs`.
+ */
+export function resolveSnapshotTurnStartedAtMs(
+  snap: Pick<SessionSnapshotResult, "activeTurnStartedAt">,
+  prev: Pick<SessionViewState, "activeTurnId" | "turnStartedAtMs"> | undefined,
+  activeTurnId: string,
+  nowMs = Date.now(),
+): number {
+  if (!activeTurnId) return 0;
+  const fromDaemon = parseSnapshotTurnStartedAtMs(snap.activeTurnStartedAt, nowMs);
+  if (fromDaemon > 0) return fromDaemon;
+  if (prev && prev.activeTurnId === activeTurnId && prev.turnStartedAtMs > 0) {
+    return Math.min(prev.turnStartedAtMs, nowMs);
+  }
+  return nowMs;
+}
+
 export function resolveWorkingIndicator(
   cur: SessionViewState | undefined,
   endpointName: string,
@@ -206,7 +250,7 @@ export function resolveWorkingIndicator(
         visible: true,
         spinning: true,
         isError: false,
-        text: `Reconnecting to ${targetName}… (${secs}s · Esc to stop)`,
+        text: `Reconnecting to ${targetName}… (${formatTurnElapsedSec(secs)} · Esc to stop)`,
       };
     }
 
@@ -236,7 +280,7 @@ export function resolveWorkingIndicator(
       visible: true,
       spinning: true,
       isError: false,
-      text: `${label} (${secs}s · Esc to stop)`,
+      text: `${label} (${formatTurnElapsedSec(secs)} · Esc to stop)`,
     };
   }
 
@@ -247,7 +291,7 @@ export function resolveWorkingIndicator(
       visible: true,
       spinning: true,
       isError: false,
-      text: `Reconnecting to ${targetName}… (${secs}s)`,
+      text: `Reconnecting to ${targetName}… (${formatTurnElapsedSec(secs)})`,
     };
   }
 
@@ -597,7 +641,7 @@ export function applySnapshotToSession(
   next.queued = prev ? [...prev.queued] : [];
   next.completedTurnIds = new Set<string>(prev?.completedTurnIds ?? []);
   next.showThinkingOverride = prev?.showThinkingOverride ?? null;
-  next.turnStartedAtMs = next.activeTurnId ? Date.now() : 0;
+  next.turnStartedAtMs = resolveSnapshotTurnStartedAtMs(snap, prev, next.activeTurnId);
   next.pendingInteractions = snap.pending ? [...snap.pending] : [];
   next.nextLocalId = (prev?.nextLocalId ?? 1) + 1;
 
@@ -649,6 +693,12 @@ export function applyStatusSnapshot(state: SessionViewState, snap: SessionSnapsh
   state.handle = { ...snap.session, status: cloneStatusSnapshot(snap.session.status) };
   if (snap.latestSeq > state.latestSeq) state.latestSeq = snap.latestSeq;
   state.pendingInteractions = snap.pending ? [...snap.pending] : [];
+  if (state.activeTurnId && snap.activeTurn === state.activeTurnId && snap.activeTurnStartedAt) {
+    const parsed = parseSnapshotTurnStartedAtMs(snap.activeTurnStartedAt, Date.now());
+    if (parsed > 0) {
+      state.turnStartedAtMs = parsed;
+    }
+  }
 }
 
 export function activateTurn(

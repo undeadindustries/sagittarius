@@ -330,6 +330,7 @@ func (r *Runner) runAgentLoop(ctx context.Context, userInput string, out chan<- 
 	// (seeded from pre-pause state when resuming a mid-turn Pause).
 	// emptyNudged limits the follow-up empty-reply nudge to one.
 	toolsRan, wroteInTurn := false, r.takeSeededWroteInTurn()
+	presentedPlanInTurn := false
 	emptyNudged, emptyNudgedFromReasoning := false, false
 	// True while the next round is the suppressed retry after a budget cut. It
 	// disables the budget for exactly that round, so a cut can never be
@@ -834,8 +835,16 @@ outerLoop:
 					out <- ui.StreamEvent{Type: ui.StreamDone}
 					return
 				}
+				if presentedPlanInTurn && r.parkGoalForPlanReview(ctx, out) {
+					r.maybeAutoTitle(ctx, r.firstUserText(), turnReply.String())
+					r.fireAfterAgentHooks(ctx, userInput, turnReply.String(), out)
+					r.setState(StateDone)
+					out <- ui.StreamEvent{Type: ui.StreamDone}
+					return
+				}
 				if r.evaluateGoalTurn(ctx, out, modelText, wroteInTurn) {
 					toolsRan, wroteInTurn = false, false
+					presentedPlanInTurn = false
 					emptyNudged, emptyNudgedFromReasoning = false, false
 					overflowRetried = false
 					verifyHinted = false
@@ -919,6 +928,9 @@ outerLoop:
 			}
 			if containsSuccessfulWrite(responses) || containsSuccessfulCodeTaskWrite(responses) || containsVerifiedTeamMemberWrite(responses) {
 				wroteInTurn = true
+			}
+			if containsSuccessfulPresentPlan(responses) {
+				presentedPlanInTurn = true
 			}
 			if parked, drainErr := r.maybeDrainAndPark(ctx, emit, userInput, wroteInTurn, true); drainErr != nil {
 				r.verboseLog.LogError(drainErr)
@@ -1255,6 +1267,20 @@ const verifyReminder = "Files were written. Verify the changes (lint, format che
 func containsSuccessfulWrite(responses []provider.FunctionResponse) bool {
 	for i := range responses {
 		if !tools.IsFileMutatingTool(responses[i].Name) {
+			continue
+		}
+		if _, failed := responses[i].Response["error"]; !failed {
+			return true
+		}
+	}
+	return false
+}
+
+// containsSuccessfulPresentPlan reports whether any response is a present_plan
+// call that succeeded, used to park an active /goal until the user reviews it.
+func containsSuccessfulPresentPlan(responses []provider.FunctionResponse) bool {
+	for i := range responses {
+		if responses[i].Name != tools.PresentPlanToolName {
 			continue
 		}
 		if _, failed := responses[i].Response["error"]; !failed {

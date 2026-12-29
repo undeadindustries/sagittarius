@@ -156,6 +156,7 @@ import {
   resolveCancelButtonDisplay,
   resolveLeasedComposerState,
   resolveQueueDrain,
+  resolveWorkspaceLinkTarget,
   shouldRestoreQueueOnTurnDone,
   teamPauseModalChoices,
   hostCollapseKey,
@@ -677,6 +678,21 @@ export class WorkspaceController {
   constructor(rootEl: HTMLElement, callbacks: WorkspaceCallbacks) {
     this.rootEl = rootEl;
     this.callbacks = callbacks;
+    this.rootEl.addEventListener("click", (ev) => {
+      const target = ev.target;
+      if (!(target instanceof Element)) return;
+      const anchor = target.closest("a.sag-workspace-file-link");
+      if (!(anchor instanceof HTMLAnchorElement)) return;
+      ev.preventDefault();
+      const rawKind = anchor.getAttribute("data-sag-link-kind");
+      const rawPath = anchor.getAttribute("data-sag-file-path") ?? "";
+      const rawLine = anchor.getAttribute("data-sag-file-line");
+      const parsedLine = rawLine ? Number.parseInt(rawLine, 10) : Number.NaN;
+      const line = Number.isSafeInteger(parsedLine) && parsedLine > 0 ? parsedLine : undefined;
+      if (rawKind === "rel" || rawKind === "abs") {
+        void this.openMarkdownWorkspaceLink(rawKind, rawPath, line);
+      }
+    });
     this.hotExitScheduler = new HotExitScheduler({
       saveRecord: (rec) => rpc.hotExitSave(rec),
       deleteRecord: (wsKey, relPath) => rpc.hotExitDelete(wsKey, relPath),
@@ -6855,6 +6871,9 @@ export class WorkspaceController {
         } else {
           void this.hotExitScheduler.markClean(wsKey, snap.relPath);
           this.autoSave.cancelBuffer(wsKey, snap.relPath);
+          if (!snap.untitled) {
+            this.reloadOpenPlanTabsForPath(wsKey, snap.relPath);
+          }
         }
       },
       onEditorBlur: () => {
@@ -7492,6 +7511,48 @@ export class WorkspaceController {
       }
       this.syncUnsavedEditorCount();
       return true;
+    }
+  }
+
+  private async openMarkdownWorkspaceLink(
+    kind: "rel" | "abs",
+    path: string,
+    line?: number,
+  ): Promise<void> {
+    const root = this.getActiveRoot();
+    const resolved = resolveWorkspaceLinkTarget({ kind, path, workspaceRoot: root });
+    if (!resolved.ok) {
+      if (resolved.reason === "no_workspace") {
+        this.showToast("Open a project workspace before opening file links.", true);
+      } else if (resolved.reason === "outside_workspace") {
+        this.showToast(`Link points outside the current workspace: ${path}`, true);
+      } else {
+        this.showToast(`Invalid workspace file link: ${path}`, true);
+      }
+      return;
+    }
+    if (!this.fsClient.getRef()) {
+      this.showToast("Workspace files are not available for this chat.", true);
+      return;
+    }
+    try {
+      const st = await this.fsClient.stat(resolved.relPath, false);
+      if (!st) {
+        return;
+      }
+      if (st.entry.kind === "dir") {
+        this.rightPanel.openSurfaceTab("files");
+        this.showToast(`Opened Files panel for directory: ${resolved.relPath}`);
+        return;
+      }
+      this.openWorkspaceFile(resolved.relPath, true, line);
+    } catch (err) {
+      const msg = formatError(err);
+      if (/not found|no such file|does not exist/i.test(msg)) {
+        this.showToast(`File not found in workspace: ${resolved.relPath}`, true);
+      } else {
+        this.showToast(`Could not open ${resolved.relPath}: ${msg}`, true);
+      }
     }
   }
 
@@ -14150,6 +14211,16 @@ export class WorkspaceController {
     }
   }
 
+  private reloadOpenPlanTabsForPath(wsKey: string, relPath: string): void {
+    const clean = relPath.replace(/^\/+|\/+$/g, "");
+    if (!clean) return;
+    for (const [sid, state] of this.sessions) {
+      const sessKey = `${state.handle.hostId ?? ""}\0${state.handle.root}`;
+      if (sessKey !== wsKey) continue;
+      this.reloadOpenPlanTab(sid, clean);
+    }
+  }
+
   private invalidateSessionPlanTabs(sessionId: string): void {
     const entry = this.sessionDocTabs.get(sessionId);
     if (!entry) return;
@@ -14218,6 +14289,7 @@ export class WorkspaceController {
       this.selectedPlanExecModel.get(sid) ?? null,
       cur.handle.status.provider ?? "",
       cur.handle.status.model ?? "",
+      cur.handle.mode,
     );
   }
 
@@ -14530,6 +14602,9 @@ export class WorkspaceController {
       getExecModel: () => this.resolvePlanExecForSession(this.sessions.get(sessionId) ?? cur),
       onOpenExecModelMenu: (anchor) => this.openPlanExecModelMenu(sessionId, anchor),
       onRespond: (action) => this.respondToPlan(sessionId, path, action),
+      onOpenInEditor: () => {
+        this.openWorkspaceFile(path, true);
+      },
       onCopyCode: (code) => {
         void rpc
           .copyText(code)
@@ -14689,17 +14764,23 @@ export class WorkspaceController {
       const lockedForPlan = Boolean(cur.handle.status.leasedBy?.leadBusy || cur.handle.status.projectLockedBy);
       const execModel = this.resolvePlanExecForSession(cur);
       const shortcutHint = this.isMac ? "⌘↵" : "Ctrl+↵";
+      const isTeamLead = cur.handle.mode === "team-lead";
+      const proceedTitle = lockedForPlan
+        ? "Managed or write-locked by Team Lead"
+        : isTeamLead
+          ? drafts.length > 0
+            ? `Approve plan (${execModel.label}) and coordinate Team Members with your review comments`
+            : `Approve plan (${execModel.label}) and coordinate Team Members`
+          : drafts.length > 0
+            ? `Switch to agent mode (${execModel.label}) and implement with your review comments`
+            : `Switch to agent mode (${execModel.label}) and implement this plan`;
       const proceedBtn = el(
         "button",
         {
           className: "btn btn-primary btn-sm sag-plan-proceed-btn",
           attrs: {
             type: "button",
-            title: lockedForPlan
-              ? "Managed or write-locked by Team Lead"
-              : drafts.length > 0
-                ? `Switch to agent mode (${execModel.label}) and implement with your review comments`
-                : `Switch to agent mode (${execModel.label}) and implement this plan`,
+            title: proceedTitle,
           },
         },
         [
