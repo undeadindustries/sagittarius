@@ -144,14 +144,20 @@ Mode and model keys do nothing while a turn is running, same as the TUI. A few T
 
 ## macOS
 
-Build the bundle from source:
+Install the signed and Apple-notarized macOS app (`arm64`, macOS 13+) via Homebrew or download the `.dmg` from [GitHub Releases](https://github.com/undeadindustries/sagittarius/releases/latest):
+
+```bash
+brew install --cask undeadindustries/tap/sagittarius
+```
+
+To build the bundle from source instead:
 
 ```bash
 make desktop-app
 open bin/Sagittarius.app
 ```
 
-The bundle carries its own copy of the CLI at `Contents/Helpers/sagittarius`, so the app always starts a daemon from the same build. The app is ad-hoc signed, not notarized.
+The bundle carries its own copy of the CLI at `Contents/Helpers/sagittarius`, so the app always starts a daemon from the same build. Local `make desktop-app` builds are ad-hoc signed by default (pass `CODESIGN_IDENTITY` to use a persistent certificate).
 
 ### macOS Screen Recording and local signing
 

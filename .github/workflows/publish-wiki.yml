@@ -1,0 +1,85 @@
+name: Publish Wiki
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - "docs/**"
+      - "scripts/wikisync/**"
+      - ".github/workflows/publish-wiki.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-wiki
+  cancel-in-progress: false
+
+env:
+  GO_VERSION: "1.27.5"
+  GOTOOLCHAIN: go1.27.5
+
+jobs:
+  publish-wiki:
+    name: Sync docs/ to GitHub Wiki
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: Validate docs manifest and links
+        run: go test -race ./scripts/wikisync/...
+
+      - name: Render and push Wiki
+        env:
+          WIKI_TOKEN: ${{ secrets.WIKI_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          SOURCE_SHA: ${{ github.sha }}
+          SOURCE_BRANCH: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${WIKI_TOKEN:-}" ]]; then
+            echo "::error::No token available to publish Wiki."
+            exit 1
+          fi
+
+          WORKDIR="$(mktemp -d)"
+          trap 'rm -rf "${WORKDIR}"' EXIT
+
+          AUTH_B64="$(printf 'x-access-token:%s' "${WIKI_TOKEN}" | base64 | tr -d '\n')"
+          WIKI_URL="https://github.com/${REPO}.wiki.git"
+          WIKI_DIR="${WORKDIR}/wiki"
+
+          export GIT_TERMINAL_PROMPT=0
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
+            clone --depth=1 "${WIKI_URL}" "${WIKI_DIR}"
+
+          go run ./scripts/wikisync \
+            -repo-root . \
+            -docs docs \
+            -repo-url "https://github.com/${REPO}" \
+            -branch "${SOURCE_BRANCH}" \
+            -out "${WIKI_DIR}"
+
+          cd "${WIKI_DIR}"
+          if [[ -z "$(git status --porcelain)" ]]; then
+            echo "Wiki is already up to date."
+            exit 0
+          fi
+
+          git config user.name "rob"
+          git config user.email "rob@undeadindustries.com"
+          git add -A
+          git commit -m "docs(wiki): sync from ${SOURCE_SHA:0:7}"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
+            push origin HEAD:master

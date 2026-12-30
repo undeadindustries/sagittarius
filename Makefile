@@ -43,7 +43,7 @@ REMOTE_LDFLAGS := -ldflags "-s -w \
 BUILD_TAGS := grammar_set_core
 VERSION_STAMP := $(BIN_DIR)/.version-stamp
 
-.PHONY: build test vet lint race clean tools vulncheck e2e e2e-mock e2e-ssh e2e-desktop prompt-eval release-snapshot atif-smoke atif-harbor-validate harbor-binary bench-smoke desktop-frontend desktop-build desktop-test desktop-app desktop-linux-dist remote-binaries FORCE
+.PHONY: build test vet lint race clean tools vulncheck e2e e2e-mock e2e-ssh e2e-desktop prompt-eval release-snapshot atif-smoke atif-harbor-validate harbor-binary bench-smoke desktop-frontend desktop-build desktop-test desktop-app desktop-linux-dist remote-binaries wiki-check wiki-build FORCE
 
 build: $(BINARY)
 
@@ -284,3 +284,9 @@ desktop-linux-dist: desktop-build $(BINARY)
 	$(GO) run ./scripts/linuxpkg -cli $(BINARY) -desktop $(DESKTOP_BIN) \
 		-desktop-file packaging/linux/com.undeadindustries.sagittarius.desktop \
 		-icons $(LINUX_ICON_DIR) -version $(VERSION) -arch $$($(GO) env GOARCH) -out $(LINUX_DIST_DIR)
+
+wiki-check:
+	$(GO) run ./scripts/wikisync -repo-root . -docs docs -check
+
+wiki-build:
+	$(GO) run ./scripts/wikisync -repo-root . -docs docs -out $(BIN_DIR)/wiki
