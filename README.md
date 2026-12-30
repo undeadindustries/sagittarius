@@ -19,8 +19,11 @@ Sagittarius is an AI harness written in Go. In our tests, it produces better res
 ## Highlights
 
 - **Team Lead and Orchestrator modes:** Assign different providers and models to `agent`, `plan`, `ask`, `debug`, `team-lead`, subagents, and autonomous `/goal` verification loops. Team Lead mode coordinates specialist chats across multiple projects with plan gates, per-project write locks, and pause/resume.
+
 - **100% control over model settings:** Connect self-hosted open-weight servers (vLLM, `llama-server`), Google AI Studio, Vertex AI and Model Garden, Gemini Enterprise, Anthropic, OpenAI, and OpenRouter. Tune temperature, context limits, reasoning effort, and timeouts per model. Settings resolve as `Chat > Project > Global`, while API keys and endpoints stay global so a cloned repository cannot redirect requests.
+
 - **Customizable system prompts for every task:** Built-in personas cover coding, server administration, creative work, and personal assistance, with full and lite variants tuned for large and small context windows. You can also load custom Markdown prompts per chat, per project, or globally.
+
 - **Terminal, Desktop, SSH, and Google Chat:** Work in the terminal, in the native Desktop app (file explorer, editor, diff review, integrated terminal, and plan review), on remote servers over SSH or Google Cloud IAP, in headless CI scripts, or through a 1:1 Google Chat DM bridge. Every file edit is snapshotted so you can inspect changes with `/diff` and revert them with `/undo`.
 
 ## Installation
