@@ -48,19 +48,31 @@ func TestDiscoverModelsParsesProviderContextAndTopProviderFields(t *testing.T) {
 func TestStaticContextLimitOpenWeightAdditions(t *testing.T) {
 	t.Parallel()
 	cases := map[string]int{
-		"mistralai/mistral-5-nano":  262_144,
-		"qwen/qwen3.8-flash":        262_144,
-		"deepseek/deepseek-v3":      131_072,
-		"z-ai/glm-4.6":              131_072,
-		"moonshotai/kimi-k2":        262_144,
-		"x-ai/grok-4":               256_000,
-		"anthropic/claude-opus-4-5": 200_000,
-		"openai/gpt-5":              400_000,
+		"mistralai/mistral-5-nano":          262_144,
+		"qwen/qwen3.8-flash":                262_144,
+		"deepseek-flash":                    1_048_576,
+		"deepseek/deepseek-v4.1-flash-1214": 1_048_576,
+		"deepseek-v4-pro":                   1_048_576,
+		"deepseek/deepseek-v3":              131_072,
+		"deepseek-chat":                     131_072,
+		"deepseek-reasoner":                 131_072,
+		"deepseek-r1":                       131_072,
+		"z-ai/glm-4.6":                      131_072,
+		"moonshotai/kimi-k2":                262_144,
+		"x-ai/grok-4":                       256_000,
+		"anthropic/claude-opus-4-5":         200_000,
+		"openai/gpt-5":                      400_000,
 	}
 	for model, want := range cases {
 		if got := StaticContextLimit(model); got != want {
 			t.Errorf("StaticContextLimit(%q) = %d, want %d", model, got, want)
 		}
+	}
+	// Discovered server max_model_len (e.g. local vLLM serving 256K KV budget)
+	// must win over the static 1M cloud fallback.
+	discovered := []ModelInfo{{ID: "deepseek-v4.1-flash-1214", ContextLimit: 262_144}}
+	if got := ContextLimitForModel(discovered, "deepseek-v4.1-flash-1214"); got != 262_144 {
+		t.Errorf("ContextLimitForModel(discovered) = %d, want 262144", got)
 	}
 }
 

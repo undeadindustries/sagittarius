@@ -764,7 +764,28 @@ func BuildOpenAIChatRequest(req *GenerateRequest, model string, parseMode config
 		body.ChatTemplateKwargs = kwargs
 	}
 	applyThinkingBudgetToChatRequest(&body, req)
+	// Anthropic rejects custom temperature whenever extended thinking is active,
+	// even on Claude 3.7/4.5/4.6 routed through OpenAI-compatible gateways
+	// (OpenRouter, LiteLLM). Omit temperature dynamically when reasoning is on.
+	if body.Reasoning != nil && body.Reasoning.Enabled && isClaudeChatModel(model) {
+		body.Temperature = nil
+	}
 	return body
+}
+
+// isClaudeChatModel reports whether model identifies an Anthropic Claude model,
+// including provider-prefixed gateway slugs such as "anthropic/claude-sonnet-4-5".
+func isClaudeChatModel(model string) bool {
+	m := strings.ToLower(strings.TrimSpace(model))
+	if i := strings.LastIndex(m, "/"); i >= 0 {
+		m = m[i+1:]
+	}
+	return strings.HasPrefix(m, "claude-") ||
+		strings.Contains(m, "opus-") ||
+		strings.Contains(m, "sonnet-") ||
+		strings.Contains(m, "haiku-") ||
+		strings.Contains(m, "fable-") ||
+		strings.Contains(m, "mythos")
 }
 
 // openRouterEffortToMaxTokens maps discrete reasoning effort levels to token

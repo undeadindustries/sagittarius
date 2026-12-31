@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -118,11 +119,14 @@ func (g *OpenAIChatGenerator) DebugWireRequest(req *GenerateRequest) ([]byte, er
 	if req.Model != "" {
 		model = req.Model
 	}
-	_, wireModel, err := g.resolveTarget(model)
+	targetURL, wireModel, err := g.resolveTarget(model)
 	if err != nil {
 		return nil, err
 	}
 	chatReq := BuildOpenAIChatRequest(g.effectiveRequest(req), wireModel, g.toolCallParsing, g.temperature)
+	if isTemperatureRejectedRoute(targetURL, wireModel) {
+		chatReq.Temperature = nil
+	}
 	return json.MarshalIndent(chatReq, "", "  ")
 }
 
@@ -158,6 +162,10 @@ func (g *OpenAIChatGenerator) GenerateContentStream(
 
 	effReq := g.effectiveRequest(req)
 	chatReq := BuildOpenAIChatRequest(effReq, wireModel, g.toolCallParsing, g.temperature)
+	if isTemperatureRejectedRoute(targetURL, wireModel) {
+		chatReq.Temperature = nil
+	}
+	sentTemperature := chatReq.Temperature != nil
 	body, err := encodeChatRequestBody(chatReq)
 	if err != nil {
 		return nil, fmt.Errorf("encode openai request: %w", err)
@@ -168,8 +176,21 @@ func (g *OpenAIChatGenerator) GenerateContentStream(
 	ch := make(chan StreamResponse)
 	go func() {
 		defer close(ch)
+		tempFallbackUsed := false
 		err := runWithPreOutputRetry(ctx, g.providerID, ch, g.retryBackoffs, func() preOutputAttempt {
-			res := g.streamOnce(ctx, targetURL, body, requireArgs, ch)
+			res := g.streamOnce(ctx, targetURL, body, sentTemperature, requireArgs, ch)
+			if !tempFallbackUsed && sentTemperature {
+				if _, ok := errors.AsType[*temperatureRejectedError](res.err); ok {
+					recordTemperatureRejectedRoute(targetURL, wireModel)
+					tempFallbackUsed = true
+					chatReq.Temperature = nil
+					if nextBody, encErr := encodeChatRequestBody(chatReq); encErr == nil {
+						body = nextBody
+						sentTemperature = false
+						res = g.streamOnce(ctx, targetURL, body, sentTemperature, requireArgs, ch)
+					}
+				}
+			}
 			res.onTransportRetry = func() { closeIdleConnections(g.client) }
 			return res
 		})
@@ -184,6 +205,7 @@ func (g *OpenAIChatGenerator) streamOnce(
 	ctx context.Context,
 	targetURL string,
 	body []byte,
+	sentTemperature bool,
 	requireArgs map[string]bool,
 	ch chan<- StreamResponse,
 ) (res preOutputAttempt) {
@@ -213,6 +235,9 @@ func (g *OpenAIChatGenerator) streamOnce(
 			mapped = g.mapHTTPError(resp.StatusCode, preview)
 		} else {
 			mapped = mapHTTPError(resp.StatusCode, preview)
+		}
+		if isUnsupportedTemperatureError(resp.StatusCode, preview, sentTemperature) {
+			return preOutputAttempt{err: &temperatureRejectedError{err: mapped}}
 		}
 		retryable, retryAfter := classifyRetryableHTTPStatus(resp.StatusCode, preview, resp.Header.Get("Retry-After"))
 		return preOutputAttempt{

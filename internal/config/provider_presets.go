@@ -82,8 +82,8 @@ var ProviderPresets = []ProviderPreset{
 		BaseURL:             "https://api.deepseek.com/v1/chat/completions",
 		APIKeyEnvVar:        "DEEPSEEK_API_KEY",
 		WireFormat:          WireFormatOpenAIChat,
-		DefaultModel:        "deepseek-chat",
-		DefaultContextLimit: 131_072,
+		DefaultModel:        "deepseek-flash",
+		DefaultContextLimit: 1_048_576,
 	},
 	{
 		ID:                  "xai",

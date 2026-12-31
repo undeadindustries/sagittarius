@@ -1280,9 +1280,9 @@ func formatPresetInfo(res provider.PresetApplyResult) string {
 	temp := "left to the model"
 	if res.DefaultTemperature != nil {
 		temp = strconv.FormatFloat(*res.DefaultTemperature, 'g', -1, 64)
-		if res.TemperaturePinned {
-			temp += " (kept at your custom value)"
-		}
+	}
+	if res.TemperaturePinned {
+		temp += " (kept at your custom value)"
 	}
 	comp := strconv.FormatFloat(res.CompressionThreshold, 'g', -1, 64)
 	if res.CompressionPinned {

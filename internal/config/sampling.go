@@ -20,14 +20,16 @@ func isGeminiLevelFamily(model string) bool {
 
 // ModelTemperatureRule reports a model-family sampling opinion for a model id.
 //
-//   - omit=true: the family rejects or ignores custom temperature (send none).
-//     Examples: Gemini 3+ (upcoming models error on custom sampling parameters),
-//     Gemini 2.5 (Google recommends the default 1.0; do not send a lower value),
-//     GPT-5 / o3 / o4 reasoning models, Anthropic Opus 4.7+.
-//   - temp!=nil with omit=false: the family has a recommended fixed value
-//     (e.g. Qwen3-Coder -> 1.0).
-//   - matched=false: the family has no opinion; the caller should fall through
-//     to the personality preset default.
+//   - omit=true: the family rejects custom temperature or uses a calibrated
+//     server/model default (send none). Examples: Gemini 3+/4+ (400 on custom
+//     sampling), Gemini 2.5, GPT-5/GPT-6/o1/o3/o4 reasoning models (excluding
+//     non-reasoning gpt-5-chat*), Anthropic Claude 4.7+/5+, DeepSeek R1 /
+//     Reasoner / V4 / Flash, Qwen QwQ / Qwen3-Coder / 3.8 / 4, Kimi K2/K3,
+//     and Mistral 5.
+//   - temp!=nil with omit=false: reserved for any family requiring an explicit
+//     fixed value.
+//   - matched=false: the family has no opinion; the caller falls through to
+//     the personality preset default.
 func ModelTemperatureRule(model string) (temp *float64, omit bool, matched bool) {
 	m := strings.ToLower(strings.TrimSpace(model))
 	if m == "" {
@@ -41,16 +43,24 @@ func ModelTemperatureRule(model string) (temp *float64, omit bool, matched bool)
 	switch {
 	case isGeminiLevelFamily(m), strings.Contains(m, "gemini-2.5"):
 		return nil, true, true
-	case strings.HasPrefix(m, "gpt-5"), strings.HasPrefix(m, "o1"), strings.HasPrefix(m, "o3"), strings.HasPrefix(m, "o4"):
+	case strings.HasPrefix(m, "gpt-6"),
+		(strings.HasPrefix(m, "gpt-5") && !strings.HasPrefix(m, "gpt-5-chat")),
+		strings.HasPrefix(m, "o1"),
+		strings.HasPrefix(m, "o3"),
+		strings.HasPrefix(m, "o4"):
 		return nil, true, true
 	case isClaudeTempOmitModel(m):
 		return nil, true, true
-	case strings.Contains(m, "qwen3-coder"),
-		hasFamilyPrefix(m, "qwen3.8", "qwen-3.8"),
-		hasFamilyPrefix(m, "qwen4", "qwen-4"),
-		hasFamilyPrefix(m, "deepseek-v4"),
+	case strings.Contains(m, "deepseek-r1"),
+		strings.Contains(m, "deepseek-reasoner"),
+		hasFamilyPrefix(m, "deepseek-v4", "deepseek-flash"):
+		return nil, true, true
+	case hasFamilyPrefix(m, "qwq"),
+		strings.Contains(m, "qwen3-coder"),
+		hasFamilyPrefix(m, "qwen3.8", "qwen-3.8", "qwen4", "qwen-4"),
+		hasFamilyPrefix(m, "kimi-k2", "kimi_k2", "kimi-k3", "kimi_k3"),
 		hasFamilyPrefix(m, "mistral-5"):
-		return new(1.0), false, true
+		return nil, true, true
 	default:
 		return nil, false, false
 	}
@@ -70,22 +80,21 @@ func isClaudeTempOmitModel(m string) bool {
 		strings.Contains(m, "mythos")
 }
 
-// PersonalityDefaultTemperature returns the recommended generic temperature for
-// a canonical personality, used when no model-family rule and no user pin apply.
+// PersonalityDefaultTemperature returns a custom temperature only for
+// conversational/creative personas when no user pin or model-family rule
+// applies. Technical personas (programmer, sysadmin, team-lead) return nil so
+// requests omit temperature and let the provider or local server's
+// generation_config.json use the model's calibrated default.
 func PersonalityDefaultTemperature(personality string) *float64 {
 	switch personality {
-	case PersonalitySysadmin:
-		return new(0.25)
 	case PersonalityPersonalAssistant:
 		return new(0.55)
 	case PersonalityCreativeAssistant:
 		return new(0.85)
-	case PersonalityTeamLead:
-		return new(0.35)
-	case PersonalityProgrammer:
-		return new(0.35)
+	case PersonalityProgrammer, PersonalitySysadmin, PersonalityTeamLead:
+		return nil
 	default:
-		return new(0.35)
+		return nil
 	}
 }
 

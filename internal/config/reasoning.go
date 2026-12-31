@@ -110,6 +110,21 @@ func ModelReasoningRule(wireFormat WireFormat, model string) (profile ReasoningP
 		return ReasoningProfile{}, false
 	case WireFormatOpenAIResponses:
 		switch {
+		case strings.HasPrefix(m, "gpt-6-pro"):
+			return ReasoningProfile{
+				Mechanism:     ReasoningMechanismFixedEffort,
+				ValidEfforts:  []string{"high"},
+				DefaultEffort: "high",
+				Mandatory:     true,
+			}, true
+		case strings.HasPrefix(m, "gpt-6"):
+			return ReasoningProfile{
+				Mechanism:     ReasoningMechanismFixedEffort,
+				ValidEfforts:  []string{"none", "low", "medium", "high", "xhigh"},
+				DefaultEffort: "medium",
+			}, true
+		case strings.HasPrefix(m, "gpt-5-chat"):
+			return ReasoningProfile{}, false
 		case strings.HasPrefix(m, "gpt-5-pro"):
 			return ReasoningProfile{
 				Mechanism:     ReasoningMechanismFixedEffort,
@@ -135,7 +150,7 @@ func ModelReasoningRule(wireFormat WireFormat, model string) (profile ReasoningP
 				ValidEfforts:  []string{"minimal", "low", "medium", "high"},
 				DefaultEffort: "medium",
 			}, true
-		case strings.HasPrefix(m, "o3"), strings.HasPrefix(m, "o4"):
+		case strings.HasPrefix(m, "o1"), strings.HasPrefix(m, "o3"), strings.HasPrefix(m, "o4"):
 			return ReasoningProfile{
 				Mechanism:     ReasoningMechanismFixedEffort,
 				ValidEfforts:  []string{"low", "medium", "high"},

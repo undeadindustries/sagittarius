@@ -531,6 +531,7 @@ var staticModelContextLimits = map[string]int{
 	"o3":                200_000,
 	"o3-mini":           200_000,
 	"o4-mini":           200_000,
+	"deepseek-flash":    1_048_576,
 	// Anthropic Claude (verified against platform.claude.com/docs/en/models/overview)
 	"claude-opus-5-6":   1_000_000,
 	"claude-sonnet-5-6": 1_000_000,
@@ -592,6 +593,7 @@ var staticContextPrefixes = []struct {
 	{"qwen3-coder", 262_144},
 	{"qwen3", 262_144},
 	{"qwen-3", 262_144},
+	{"deepseek-flash", 1_048_576},
 	{"deepseek-v4", 1_048_576},
 	{"deepseek-v3", 131_072},
 	{"deepseek-chat", 131_072},

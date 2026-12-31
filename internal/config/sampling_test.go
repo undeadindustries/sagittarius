@@ -17,15 +17,26 @@ func TestModelTemperatureRule(t *testing.T) {
 		{"gemini-2.5-flash", true, true, nil},
 		{"gpt-5-codex", true, true, nil},
 		{"openai/gpt-5", true, true, nil},
+		{"openai/gpt-6", true, true, nil},
+		{"gpt-5-chat-latest", false, false, nil},
+		{"o1-preview", true, true, nil},
 		{"o3-mini", true, true, nil},
 		{"o4-mini", true, true, nil},
 		{"anthropic/claude-opus-4.8", true, true, nil},
-		{"qwen3-coder-next", true, false, new(1.0)},
-		{"qwen/qwen4-35b-a3b", true, false, new(1.0)},
-		{"Qwen/Qwen4-35B-A3B-FP8", true, false, new(1.0)},
-		{"qwen-4-35b", true, false, new(1.0)},
-		{"deepseek/deepseek-v4.1-flash", true, false, new(1.0)},
-		{"deepseek-v4-pro", true, false, new(1.0)},
+		{"deepseek/deepseek-r1", true, true, nil},
+		{"deepseek-reasoner", true, true, nil},
+		{"deepseek-flash", true, true, nil},
+		{"deepseek/deepseek-v4.1-flash-1214", true, true, nil},
+		{"deepseek-v4-pro", true, true, nil},
+		{"deepseek-chat", false, false, nil},
+		{"deepseek/deepseek-v3", false, false, nil},
+		{"qwen/qwq-32b", true, true, nil},
+		{"qwen3-coder-next", true, true, nil},
+		{"qwen/qwen4-35b-a3b", true, true, nil},
+		{"Qwen/Qwen4-35B-A3B-FP8", true, true, nil},
+		{"qwen-4-35b", true, true, nil},
+		{"moonshotai/kimi-k2.5", true, true, nil},
+		{"kimi-k3-thinking", true, true, nil},
 		{"gpt-4o", false, false, nil},
 		{"gpt-4o-mini", false, false, nil},
 		{"", false, false, nil},
@@ -76,17 +87,40 @@ func TestResolveEffectiveTemperature(t *testing.T) {
 		t.Fatalf("omit family should yield nil: got %v", got)
 	}
 
-	// No pin, no family opinion -> programmer personality default 0.35.
-	if got := ResolveEffectiveTemperature(noPin, "openai", "gpt-4o"); got == nil || *got != 0.35 {
-		t.Fatalf("programmer default expected: got %v", got)
+	// Technical personas (programmer, sysadmin, team-lead) omit temperature so
+	// providers and local inference servers use the model's calibrated default.
+	for _, persona := range []string{"", PersonalityProgrammer, PersonalitySysadmin, PersonalityTeamLead} {
+		s := &Settings{Providers: &ProvidersSettings{
+			Active: "openai",
+			OpenAI: &ProviderInstanceConfig{Personality: persona},
+		}}
+		if got := ResolveEffectiveTemperature(s, "openai", "gpt-4o"); got != nil {
+			t.Fatalf("persona %q should omit temperature on generic models, got %v", persona, *got)
+		}
 	}
 
-	// Creative assistant default for a generic model.
+	// Personal and creative assistant personas keep warmer defaults on generic models.
+	personal := &Settings{Providers: &ProvidersSettings{
+		Active: "openai",
+		OpenAI: &ProviderInstanceConfig{Personality: PersonalityPersonalAssistant},
+	}}
+	if got := ResolveEffectiveTemperature(personal, "openai", "gpt-4o"); got == nil || *got != 0.55 {
+		t.Fatalf("personal assistant default expected 0.55: got %v", got)
+	}
+
 	creative := &Settings{Providers: &ProvidersSettings{
 		Active: "openai",
 		OpenAI: &ProviderInstanceConfig{Personality: PersonalityCreativeAssistant},
 	}}
 	if got := ResolveEffectiveTemperature(creative, "openai", "gpt-4o"); got == nil || *got != 0.85 {
-		t.Fatalf("creative default expected: got %v", got)
+		t.Fatalf("creative default expected 0.85: got %v", got)
+	}
+
+	// Omit-family reasoning models still omit temperature even under creative-assistant
+	// so OpenAI-compatible gateways never 400 or loop on custom sampling.
+	for _, model := range []string{"anthropic/claude-opus-5-5", "deepseek/deepseek-r1", "gpt-5-codex"} {
+		if got := ResolveEffectiveTemperature(creative, "openai", model); got != nil {
+			t.Fatalf("creative persona on omit-family %q should yield nil, got %v", model, *got)
+		}
 	}
 }

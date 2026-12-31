@@ -33,9 +33,13 @@ func TestModelTemperatureRuleAdditions(t *testing.T) {
 	}{
 		{"o1", true, 0, true},
 		{"openai/o1-mini", true, 0, true},
-		{"qwen/qwen3.8-flash", false, 1.0, true},
-		{"mistralai/mistral-5-nano", false, 1.0, true},
-		{"mistral-5-large", false, 1.0, true},
+		{"openai/gpt-5-chat-latest", false, 0, false},
+		{"openai/gpt-6", true, 0, true},
+		{"qwen/qwen3.8-flash", true, 0, true},
+		{"mistralai/mistral-5-nano", true, 0, true},
+		{"mistral-5-large", true, 0, true},
+		{"deepseek/deepseek-flash", true, 0, true},
+		{"moonshotai/kimi-k2.5", true, 0, true},
 		{"anthropic/claude-opus-4-5", false, 0, false},
 		{"anthropic/claude-sonnet-4.5", false, 0, false},
 		{"anthropic/claude-opus-5-5", true, 0, true},
@@ -80,7 +84,7 @@ func TestModelReasoningOptionsClaude45WithThinkingTypes(t *testing.T) {
 func TestPresetDefaultContextLimitsForSingleVendorProviders(t *testing.T) {
 	t.Parallel()
 	for id, want := range map[string]int{
-		"deepseek": 131_072,
+		"deepseek": 1_048_576,
 		"xai":      256_000,
 		"zai":      131_072,
 	} {
@@ -91,6 +95,9 @@ func TestPresetDefaultContextLimitsForSingleVendorProviders(t *testing.T) {
 		if p.DefaultContextLimit != want {
 			t.Fatalf("preset %q DefaultContextLimit = %d, want %d", id, p.DefaultContextLimit, want)
 		}
+	}
+	if p, ok := LookupProviderPreset("deepseek"); !ok || p.DefaultModel != "deepseek-flash" {
+		t.Fatalf("deepseek preset DefaultModel = %q, want deepseek-flash", p.DefaultModel)
 	}
 }
 

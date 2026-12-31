@@ -111,7 +111,7 @@ func ModelReasoningHistoryRule(providerID, baseURL, model string) (wireKeep bool
 		return true, map[string]any{"clear_thinking": false}
 	case hasFamilyPrefix(leaf, "glm-4.5", "glm4.5", "glm-4.6", "glm4.6"):
 		return true, nil
-	case hasFamilyPrefix(leaf, "kimi-k2", "kimi_k2"):
+	case hasFamilyPrefix(leaf, "kimi-k2", "kimi_k2", "kimi-k3", "kimi_k3"):
 		return true, nil
 	case hasFamilyPrefix(leaf, "minimax-m2", "minimax_m2"):
 		return true, nil

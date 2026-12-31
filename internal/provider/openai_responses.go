@@ -118,7 +118,7 @@ func (g *OpenAIResponsesGenerator) GenerateContentStream(
 		model = req.Model
 	}
 
-	body, err := g.buildRequestBody(req, model, true)
+	body, sentTemperature, err := g.buildRequestBody(req, model, true)
 	if err != nil {
 		return nil, fmt.Errorf("encode responses request: %w", err)
 	}
@@ -127,17 +127,34 @@ func (g *OpenAIResponsesGenerator) GenerateContentStream(
 	go func() {
 		defer close(ch)
 		summaryFallbackUsed := false
+		tempFallbackUsed := false
 		err := runWithPreOutputRetry(ctx, g.providerID, ch, g.retryBackoffs, func() preOutputAttempt {
-			res := g.streamOnce(ctx, body, ch)
-			if !summaryFallbackUsed {
-				if _, ok := errors.AsType[*reasoningSummaryRejectedError](res.err); ok {
-					g.summaryUnsupported.Store(true)
-					summaryFallbackUsed = true
-					if nextBody, buildErr := g.buildRequestBody(req, model, true); buildErr == nil {
-						body = nextBody
-						res = g.streamOnce(ctx, body, ch)
+			var res preOutputAttempt
+			for {
+				res = g.streamOnce(ctx, body, sentTemperature, ch)
+				if !summaryFallbackUsed {
+					if _, ok := errors.AsType[*reasoningSummaryRejectedError](res.err); ok {
+						g.summaryUnsupported.Store(true)
+						summaryFallbackUsed = true
+						if nextBody, nextSentTemp, buildErr := g.buildRequestBody(req, model, true); buildErr == nil {
+							body = nextBody
+							sentTemperature = nextSentTemp
+							continue
+						}
 					}
 				}
+				if !tempFallbackUsed && sentTemperature {
+					if _, ok := errors.AsType[*temperatureRejectedError](res.err); ok {
+						recordTemperatureRejectedRoute(g.url, model)
+						tempFallbackUsed = true
+						if nextBody, nextSentTemp, buildErr := g.buildRequestBody(req, model, true); buildErr == nil {
+							body = nextBody
+							sentTemperature = nextSentTemp
+							continue
+						}
+					}
+				}
+				break
 			}
 			res.onTransportRetry = func() { closeIdleConnections(g.client) }
 			return res
@@ -175,7 +192,7 @@ func (g *OpenAIResponsesGenerator) lastID() string {
 	return g.lastResponseID
 }
 
-func (g *OpenAIResponsesGenerator) streamOnce(ctx context.Context, body []byte, ch chan<- StreamResponse) (res preOutputAttempt) {
+func (g *OpenAIResponsesGenerator) streamOnce(ctx context.Context, body []byte, sentTemperature bool, ch chan<- StreamResponse) (res preOutputAttempt) {
 	streamCtx := ctx
 	if g.timeout > 0 {
 		var cancel context.CancelFunc
@@ -200,6 +217,9 @@ func (g *OpenAIResponsesGenerator) streamOnce(ctx context.Context, body []byte, 
 		mapped := mapHTTPError(resp.StatusCode, preview)
 		if g.rejectedSummary(resp.StatusCode, preview) {
 			return preOutputAttempt{err: &reasoningSummaryRejectedError{err: mapped}}
+		}
+		if isUnsupportedTemperatureError(resp.StatusCode, preview, sentTemperature) {
+			return preOutputAttempt{err: &temperatureRejectedError{err: mapped}}
 		}
 		retryable, retryAfter := classifyRetryableHTTPStatus(resp.StatusCode, preview, resp.Header.Get("Retry-After"))
 		return preOutputAttempt{
@@ -262,7 +282,7 @@ func (g *OpenAIResponsesGenerator) DebugWireRequest(req *GenerateRequest) ([]byt
 	if req.Model != "" {
 		model = req.Model
 	}
-	body, err := g.buildRequestBody(req, model, true)
+	body, _, err := g.buildRequestBody(req, model, true)
 	if err != nil {
 		return nil, err
 	}
@@ -273,7 +293,7 @@ func (g *OpenAIResponsesGenerator) DebugWireRequest(req *GenerateRequest) ([]byt
 	return pretty.Bytes(), nil
 }
 
-func (g *OpenAIResponsesGenerator) buildRequestBody(req *GenerateRequest, model string, stream bool) ([]byte, error) {
+func (g *OpenAIResponsesGenerator) buildRequestBody(req *GenerateRequest, model string, stream bool) ([]byte, bool, error) {
 	plan := BuildResponsesRequestPlan(req, g.toolsEnabled)
 	input := plan.Input
 	previousID := ""
@@ -294,6 +314,9 @@ func (g *OpenAIResponsesGenerator) buildRequestBody(req *GenerateRequest, model 
 		if _, omit, matched := config.ModelTemperatureRule(model); !matched || !omit {
 			temp = g.temperature
 		}
+	}
+	if isTemperatureRejectedRoute(g.url, model) {
+		temp = nil
 	}
 
 	body := responsesRequestBody{
@@ -326,7 +349,8 @@ func (g *OpenAIResponsesGenerator) buildRequestBody(req *GenerateRequest, model 
 	if g.useResponseChaining && previousID != "" {
 		body.PreviousResponseID = previousID
 	}
-	return json.Marshal(body)
+	raw, err := json.Marshal(body)
+	return raw, body.Temperature != nil, err
 }
 
 func (g *OpenAIResponsesGenerator) assertModelOrLocalhost() error {
@@ -429,7 +453,7 @@ func scanResponsesSSE(
 
 // EncodeResponsesRequestBody exposes the request body for httptest assertions.
 func EncodeResponsesRequestBody(g *OpenAIResponsesGenerator, req *GenerateRequest, model string) (map[string]any, error) {
-	raw, err := g.buildRequestBody(req, model, true)
+	raw, _, err := g.buildRequestBody(req, model, true)
 	if err != nil {
 		return nil, err
 	}

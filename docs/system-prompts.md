@@ -52,12 +52,20 @@ Selecting a preset does **not** persist `temperature` or `compressionThreshold`.
 Those resolve dynamically so model-family rules always win and an unset value is
 distinguishable from a user-pinned one:
 
-- **temperature**: user pin → model-family rule → personality default → omit.
-  Personality defaults (generic openai-chat models): programmer 0.35, sysadmin
-  0.25, personal assistant 0.55, creative assistant 0.85. Model-family rules
-  **omit** temperature for `gemini-3*`/`gemini-2.5*`, `gpt-5*`/`o3*`/`o4*`, and
-  Anthropic Opus 4.7+, and force `1.0` for Qwen3-Coder families.
-- **compressionThreshold**: user pin → variant default (`full` 0.45, `lite`
+- **temperature**: user pin -> model-family rule -> personality default -> omit.
+  Technical personalities (`programmer`, `sysadmin`, and `team-lead`) leave
+  `temperature` unset so cloud APIs and local servers (`vLLM`, `llama-server`)
+  apply each model's calibrated sampling default. `personal-assistant` uses
+  `0.55` and `creative-assistant` uses `0.85` on generic non-reasoning models.
+  Model-family rules omit `temperature` across `gemini-2.5*`/`gemini-3*`/`gemini-4*`,
+  `gpt-5*`/`gpt-6*`/`o1*`/`o3*`/`o4*` (excluding non-reasoning `gpt-5-chat*`),
+  Anthropic Claude 4.7+/5+ (and any Claude model on `openai-chat` when extended
+  thinking is active), `deepseek-r1*`/`deepseek-reasoner`/`deepseek-v4*`/`deepseek-flash*`,
+  `qwq*`/`qwen3-coder*`/`qwen3.8*`/`qwen4*`, `kimi-k2*`/`kimi-k3*`, and
+  `mistral-5*`. On `openai-chat` and `openai-responses`, if an endpoint returns
+  HTTP 400 or 422 rejecting `temperature`, Sagittarius retries once without
+  `temperature` and remembers that endpoint and model for the session.
+- **compressionThreshold**: user pin -> variant default (`full` 0.45, `lite`
   0.38).
 
 When the user applies a preset the wizard shows an info line describing the
