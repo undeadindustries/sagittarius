@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	stdpath "path"
 	"path/filepath"
 	"strings"
 	"unicode/utf8"
@@ -111,21 +112,57 @@ func backgroundOmittedMarker(omitted, totalLines int, logPath string) string {
 	)
 }
 
-func writeSpillFile(h Host, spillDir, output string) string {
-	if strings.TrimSpace(spillDir) == "" {
+// NewSpillPath mints a fresh spill artifact path inside spillDir without
+// performing any filesystem I/O. It returns "" when spillDir is blank. POSIX
+// spill directories (including remote SSH paths on any client OS) join with
+// forward slashes; native Windows paths join with filepath.Join.
+func NewSpillPath(spillDir string) string {
+	spillDir = strings.TrimSpace(spillDir)
+	if spillDir == "" {
 		return ""
+	}
+	name := newSpillFileName()
+	if strings.HasPrefix(spillDir, "/") {
+		return stdpath.Join(spillDir, name)
+	}
+	return filepath.Join(spillDir, name)
+}
+
+// WriteSpillArtifact creates the parent spill directory (0700) on h and writes
+// data exclusively (0600) to artifactPath. Callers mint artifactPath ahead of
+// time with NewSpillPath so pure in-memory passes never perform I/O under locks.
+func WriteSpillArtifact(h Host, artifactPath string, data []byte) error {
+	artifactPath = strings.TrimSpace(artifactPath)
+	if artifactPath == "" {
+		return fmt.Errorf("spill artifact path is empty")
 	}
 	if h == nil {
 		h = LocalHost{}
 	}
-	if err := h.MkdirAll(spillDir, spillDirPerm); err != nil {
+	var dir string
+	if strings.HasPrefix(artifactPath, "/") {
+		dir = stdpath.Dir(artifactPath)
+	} else {
+		dir = filepath.Dir(artifactPath)
+	}
+	if err := h.MkdirAll(dir, spillDirPerm); err != nil {
+		return fmt.Errorf("create spill dir %q: %w", dir, err)
+	}
+	if err := writeExclusiveWithHost(h, artifactPath, data); err != nil {
+		return fmt.Errorf("write spill artifact %q: %w", artifactPath, err)
+	}
+	return nil
+}
+
+func writeSpillFile(h Host, spillDir, output string) string {
+	artifactPath := NewSpillPath(spillDir)
+	if artifactPath == "" {
 		return ""
 	}
-	path := filepath.Join(spillDir, newSpillFileName())
-	if err := writeExclusiveWithHost(h, path, []byte(output)); err != nil {
+	if err := WriteSpillArtifact(h, artifactPath, []byte(output)); err != nil {
 		return ""
 	}
-	return path
+	return artifactPath
 }
 
 func writeExclusive(path string, data []byte) error {

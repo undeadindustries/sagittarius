@@ -371,9 +371,8 @@ func (ps *proxiedRemoteSession) onRemoteEvent(ev protocol.Event) {
 			delete(ps.pending, ev.InteractionID)
 		}
 	}
+	ps.emitLocalLocked(ev)
 	ps.mu.Unlock()
-
-	ps.emitLocal(ev)
 
 	if ev.Type == protocol.EventSessionClosed {
 		_ = ps.closeLocal()
@@ -384,21 +383,18 @@ func (ps *proxiedRemoteSession) onRemoteEvent(ev protocol.Event) {
 }
 
 func (ps *proxiedRemoteSession) emitLocal(ev protocol.Event) {
-	ev.SessionID = ps.id
-	seqEv := ps.ring.Append(ev)
-
 	ps.mu.Lock()
+	ps.emitLocalLocked(ev)
+	ps.mu.Unlock()
+}
+
+func (ps *proxiedRemoteSession) emitLocalLocked(ev protocol.Event) {
 	if ps.closed {
-		ps.mu.Unlock()
 		return
 	}
-	subs := make([]*subscriber, 0, len(ps.subs))
+	ev.SessionID = ps.id
+	seqEv := ps.ring.Append(ev)
 	for _, sub := range ps.subs {
-		subs = append(subs, sub)
-	}
-	ps.mu.Unlock()
-
-	for _, sub := range subs {
 		sub.Enqueue(seqEv)
 	}
 }

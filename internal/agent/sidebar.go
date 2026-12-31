@@ -131,11 +131,9 @@ func (r *Runner) newSidebarRunner(ctx context.Context) (*Runner, error) {
 
 	subID := uuid.New().String()
 	root := r.workspace.Root()
-	outputDir, _ := session.ChatsDir(root)
 	ctxMgr := contextmgmt.NewManager(contextmgmt.ManagerConfig{
 		Enabled:   true,
 		SessionID: subID,
-		OutputDir: outputDir,
 	})
 
 	var rec *session.Recorder
@@ -162,6 +160,7 @@ func (r *Runner) newSidebarRunner(ctx context.Context) (*Runner, error) {
 		Model:                 r.Model(),
 		ModelPinned:           true,
 		WorkDir:               root,
+		Host:                  r.workspace.Host(),
 		ApprovalMode:          ApprovalYolo,
 		Interactive:           false,
 		ContextManager:        ctxMgr,

@@ -36,10 +36,12 @@ type ManagerConfig struct {
 	// ContextLimitIsFallbackFn, when set, dynamically reports whether the live
 	// model's context limit came from the generic local fallback.
 	ContextLimitIsFallbackFn func() bool
-	// SessionID keys adaptive state and offload directories.
+	// SessionID keys adaptive state.
 	SessionID string
-	// OutputDir is the base directory for offloaded tool output.
-	OutputDir string
+	// SaveTruncated persists truncated tool output into a workspace-readable spill
+	// file and returns its path. When nil, truncated outputs use an inline marker
+	// without referencing any host temp path.
+	SaveTruncated func(content, toolName string) (string, error)
 
 	// MaskingEnabled toggles tool-output masking.
 	MaskingEnabled bool
@@ -175,7 +177,6 @@ func NewManager(cfg ManagerConfig) *Manager {
 	if cfg.MaskingEnabled {
 		m.masker = &Masker{
 			Estimate:      m.EstimateTokens,
-			OutputDir:     cfg.OutputDir,
 			SessionID:     cfg.SessionID,
 			ExemptTools:   exempt,
 			ShellToolName: cfg.ShellToolName,
@@ -186,7 +187,7 @@ func NewManager(cfg ManagerConfig) *Manager {
 			Summarize:          cfg.Summarize,
 			Estimate:           m.EstimateTokens,
 			CountRequestTokens: m.EstimateTokens,
-			OutputDir:          cfg.OutputDir,
+			SaveTruncated:      cfg.SaveTruncated,
 			CompressionPrompt:  DefaultCompressionPrompt,
 		}
 	}
@@ -496,6 +497,26 @@ func (m *Manager) SetRequestOverheadFn(fn func() int) {
 		return
 	}
 	m.cfg.RequestOverheadFn = fn
+}
+
+// HasSaveTruncated reports whether a truncated-output saver is already wired.
+func (m *Manager) HasSaveTruncated() bool {
+	if m == nil {
+		return false
+	}
+	return m.cfg.SaveTruncated != nil
+}
+
+// SetSaveTruncatedFn wires a host-backed spill saver for truncated tool outputs
+// during compression. Runners attach their spill writer automatically.
+func (m *Manager) SetSaveTruncatedFn(fn func(content, toolName string) (string, error)) {
+	if m == nil {
+		return
+	}
+	m.cfg.SaveTruncated = fn
+	if m.compressor != nil {
+		m.compressor.SaveTruncated = fn
+	}
 }
 
 func (m *Manager) requestOverhead() int {

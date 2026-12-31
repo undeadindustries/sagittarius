@@ -1,12 +1,8 @@
 package contextmgmt
 
 import (
-	"crypto/rand"
-	"encoding/hex"
 	"fmt"
 	"math"
-	"os"
-	"path/filepath"
 	"strings"
 	"unicode/utf8"
 )
@@ -168,18 +164,30 @@ func runeHeadTail(s string, maxChars, headChars, tailChars int) (head string, ta
 	return s[:headEnd], s[tailStart:], totalRunes - headChars - tailChars, true
 }
 
+const notRetainedMarkerNote = "full content not retained; re-run the tool with narrower arguments"
+
+// PendingOffload pairs a caller-minted spill path with the full text to persist
+// after in-memory history capping releases its locks.
+type PendingOffload struct {
+	Path    string
+	Content string
+}
+
 // CapResult reports the result of CapOversizedMessages.
 type CapResult struct {
 	NewHistory    []Message
 	CappedCount   int
 	NewTokenCount int
+	Offloads      []PendingOffload
 }
 
-// CapOversizedMessages reduces the size of oversized messages in history by writing
-// their full content to an offload file and replacing their in-memory representation
-// with a head/tail excerpt pointing to the offloaded file. It is the final safety
-// rung of the pre-flight request budget ladder.
-func CapOversizedMessages(history []Message, targetTokens int, estimate EstimateFn, outputDir, sessionID string) (CapResult, error) {
+// CapOversizedMessages reduces the size of oversized messages in history as a
+// pure, I/O-free transform. When mintPath is non-nil and returns a non-empty
+// path, the excerpt references that path and appends a PendingOffload to
+// CapResult.Offloads for the caller to persist outside locks. When mintPath is
+// nil or returns "", the message is still capped inline without a path so
+// capping never depends on filesystem availability.
+func CapOversizedMessages(history []Message, targetTokens int, estimate EstimateFn, mintPath func() string) CapResult {
 	if estimate == nil {
 		estimate = EstimateTokens
 	}
@@ -189,11 +197,19 @@ func CapOversizedMessages(history []Message, targetTokens int, estimate Estimate
 			NewHistory:    cloneHistory(history),
 			CappedCount:   0,
 			NewTokenCount: currentTokens,
-		}, nil
+		}
 	}
 
 	out := cloneHistory(history)
 	cappedCount := 0
+	var offloads []PendingOffload
+
+	nextPath := func() string {
+		if mintPath == nil {
+			return ""
+		}
+		return strings.TrimSpace(mintPath())
+	}
 
 	// Walk from oldest to newest, capping messages that exceed 4000 characters.
 	const capThresholdChars = 4000
@@ -210,34 +226,47 @@ func CapOversizedMessages(history []Message, targetTokens int, estimate Estimate
 		for j, p := range msg.Parts {
 			if p.Text != "" {
 				if head, tail, omitted, capped := runeHeadTail(p.Text, capThresholdChars, keepHeadChars, keepTailChars); capped {
-					if file, err := WriteOffloadFile(outputDir, sessionID, "text", p.Text); err == nil {
-						newParts[j] = Part{
-							Text: fmt.Sprintf("Content too large. Showing first %s and last %s characters. For full content see: %s\n%s\n\n... [%s characters omitted] ...\n\n%s",
-								withThousands(keepHeadChars), withThousands(keepTailChars), file, head, withThousands(omitted), tail),
-							ThoughtSignature: p.ThoughtSignature,
-						}
-						msgCapped = true
-						continue
+					file := nextPath()
+					var cappedText string
+					if file != "" {
+						offloads = append(offloads, PendingOffload{Path: file, Content: p.Text})
+						cappedText = fmt.Sprintf("Content too large. Showing first %s and last %s characters. For full content see: %s\n%s\n\n... [%s characters omitted] ...\n\n%s",
+							withThousands(keepHeadChars), withThousands(keepTailChars), file, head, withThousands(omitted), tail)
+					} else {
+						cappedText = fmt.Sprintf("Content too large. Showing first %s and last %s characters (%s).\n%s\n\n... [%s characters omitted] ...\n\n%s",
+							withThousands(keepHeadChars), withThousands(keepTailChars), notRetainedMarkerNote, head, withThousands(omitted), tail)
 					}
+					newParts[j] = Part{
+						Text:             cappedText,
+						ThoughtSignature: p.ThoughtSignature,
+					}
+					msgCapped = true
+					continue
 				}
 			}
 			if p.FunctionResponse != nil {
 				contentStr := functionResponseString(p.FunctionResponse)
 				if head, tail, omitted, capped := runeHeadTail(contentStr, capThresholdChars, keepHeadChars, keepTailChars); capped {
-					if file, err := WriteOffloadFile(outputDir, sessionID, p.FunctionResponse.Name, contentStr); err == nil {
-						truncatedMsg := fmt.Sprintf("Output too large. Showing first %s and last %s characters. For full output see: %s\n%s\n\n... [%s characters omitted] ...\n\n%s",
+					file := nextPath()
+					var truncatedMsg string
+					if file != "" {
+						offloads = append(offloads, PendingOffload{Path: file, Content: contentStr})
+						truncatedMsg = fmt.Sprintf("Output too large. Showing first %s and last %s characters. For full output see: %s\n%s\n\n... [%s characters omitted] ...\n\n%s",
 							withThousands(keepHeadChars), withThousands(keepTailChars), file, head, withThousands(omitted), tail)
-						newParts[j] = Part{
-							FunctionResponse: &FunctionResponse{
-								Name:     p.FunctionResponse.Name,
-								CallID:   p.FunctionResponse.CallID,
-								Response: map[string]any{"output": truncatedMsg},
-							},
-							ThoughtSignature: p.ThoughtSignature,
-						}
-						msgCapped = true
-						continue
+					} else {
+						truncatedMsg = fmt.Sprintf("Output too large. Showing first %s and last %s characters (%s).\n%s\n\n... [%s characters omitted] ...\n\n%s",
+							withThousands(keepHeadChars), withThousands(keepTailChars), notRetainedMarkerNote, head, withThousands(omitted), tail)
 					}
+					newParts[j] = Part{
+						FunctionResponse: &FunctionResponse{
+							Name:     p.FunctionResponse.Name,
+							CallID:   p.FunctionResponse.CallID,
+							Response: map[string]any{"output": truncatedMsg},
+						},
+						ThoughtSignature: p.ThoughtSignature,
+					}
+					msgCapped = true
+					continue
 				} else if len(p.FunctionResponse.Images) > 0 {
 					newResp := make(map[string]any, len(p.FunctionResponse.Response)+1)
 					for k, v := range p.FunctionResponse.Response {
@@ -274,42 +303,6 @@ func CapOversizedMessages(history []Message, targetTokens int, estimate Estimate
 		NewHistory:    out,
 		CappedCount:   cappedCount,
 		NewTokenCount: currentTokens,
-	}, nil
-}
-
-// WriteOffloadFile writes content to a file in outputDir/ToolOutputsDir/[session-id/]
-// and returns the absolute file path.
-func WriteOffloadFile(outputDir, sessionID, prefix, content string) (string, error) {
-	dir := outputDir
-	if dir == "" {
-		dir = filepath.Join(os.TempDir(), "sagittarius")
+		Offloads:      offloads,
 	}
-	dir = filepath.Join(dir, ToolOutputsDir)
-	if sessionID != "" {
-		dir = filepath.Join(dir, "session-"+sanitizeFilenamePart(sessionID))
-	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return "", fmt.Errorf("create offload dir: %w", err)
-	}
-
-	cleanPrefix := strings.ToLower(sanitizeFilenamePart(prefix))
-	if cleanPrefix == "" {
-		cleanPrefix = "offload"
-	}
-	randSuffix := randomHexSuffix()
-	fileName := fmt.Sprintf("%s_%s.txt", cleanPrefix, randSuffix)
-	filePath := filepath.Join(dir, fileName)
-
-	if err := os.WriteFile(filePath, []byte(content), 0o644); err != nil {
-		return "", fmt.Errorf("write offload file: %w", err)
-	}
-	return filePath, nil
-}
-
-func randomHexSuffix() string {
-	b := make([]byte, 4)
-	if _, err := rand.Read(b); err != nil {
-		return "00000000"
-	}
-	return hex.EncodeToString(b)
 }

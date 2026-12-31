@@ -25,7 +25,6 @@ func enabledMaskingManager(t *testing.T, enabled bool) *Manager {
 		ContextLimit:             20_000,
 		MaskingEnabled:           true,
 		MaskingProtectLatestTurn: true,
-		OutputDir:                t.TempDir(),
 	})
 }
 
@@ -47,7 +46,7 @@ func TestManagerMaskingAppliedOnOpenAIChat(t *testing.T) {
 	if !historyContains(got, "Earlier tool output compacted to save context.") {
 		t.Fatalf("expected a masked marker in history, got %+v", got)
 	}
-	if historyContains(got, ToolOutputsDir) {
+	if historyContains(got, "tool-outputs") {
 		t.Fatalf("masked marker must not dangle an unreadable temp path: %+v", got)
 	}
 }

@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -384,12 +385,138 @@ func (m *Manager) BeginTurn(n int, label string) {
 	now := time.Now().UTC()
 
 	m.mu.Lock()
-	if n <= m.currentTurn {
+	if n <= 0 {
 		n = m.currentTurn + 1
 	}
 	m.currentTurn = n
 	m.turns[n] = turnMeta{Turn: n, Label: clean, Time: now}
 	m.mu.Unlock()
+}
+
+// UndoTarget identifies the topmost file mutation that /undo would revert.
+type UndoTarget struct {
+	Path      string
+	Turn      int
+	TurnLabel string
+}
+
+// LatestUndoTarget returns metadata for the topmost entry on the undo stack
+// when any unreviewed pending changes exist. Nil-safe.
+func (m *Manager) LatestUndoTarget() (UndoTarget, bool) {
+	if m == nil {
+		return UndoTarget{}, false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.stack) == 0 {
+		return UndoTarget{}, false
+	}
+	top := m.stack[len(m.stack)-1]
+	if top.Rel == "" || !m.isFilePendingLocked(top.Rel) {
+		return UndoTarget{}, false
+	}
+	label := ""
+	if top.Turn > 0 {
+		label = m.turns[top.Turn].Label
+	}
+	return UndoTarget{
+		Path:      top.Rel,
+		Turn:      top.Turn,
+		TurnLabel: label,
+	}, true
+}
+
+// TopUndoPaths returns the sorted unique relative paths of the top n undo stack
+// entries (used by the daemon to check protected paths and acquire locks before
+// running /undo). Nil-safe.
+func (m *Manager) TopUndoPaths(n int) []string {
+	if m == nil {
+		return nil
+	}
+	if n <= 0 {
+		n = 1
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.stack) == 0 {
+		return nil
+	}
+	if n > len(m.stack) {
+		n = len(m.stack)
+	}
+	seen := make(map[string]struct{}, n)
+	out := make([]string, 0, n)
+	for i := 0; i < n; i++ {
+		rel := m.stack[len(m.stack)-1-i].Rel
+		if rel == "" {
+			continue
+		}
+		if _, dup := seen[rel]; !dup {
+			seen[rel] = struct{}{}
+			out = append(out, rel)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// TurnPathsFrom returns the sorted unique relative paths that would be touched
+// by UndoFromTurnBestEffort(fromTurn). Nil-safe.
+func (m *Manager) TurnPathsFrom(fromTurn int) []string {
+	if m == nil || fromTurn <= 0 {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	seen := make(map[string]struct{})
+	for _, c := range m.stack {
+		if c.Turn >= fromTurn && c.Rel != "" {
+			seen[c.Rel] = struct{}{}
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for rel := range seen {
+		out = append(out, rel)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// DetachTurnsFrom clears turn ownership on tracked edits from turns >= fromTurn
+// when a conversation rewinds without reverting disk files. The edits remain
+// tracked in session /diff and Changes, while future turns starting at fromTurn
+// will not collide with or inherit edits from the discarded conversation branch.
+func (m *Manager) DetachTurnsFrom(fromTurn int) {
+	if m == nil || fromTurn <= 0 {
+		return
+	}
+	m.mu.Lock()
+	changed := false
+	for i := range m.stack {
+		if m.stack[i].Turn >= fromTurn {
+			m.stack[i].Turn = 0
+			changed = true
+		}
+	}
+	for t := range m.turns {
+		if t >= fromTurn {
+			delete(m.turns, t)
+			delete(m.turnWritten, t)
+			changed = true
+		}
+	}
+	if m.currentTurn >= fromTurn {
+		m.currentTurn = fromTurn - 1
+		changed = true
+	}
+	var cb func()
+	if changed {
+		m.rev++
+		m.rewriteIndexLocked()
+		cb = m.onChange
+	}
+	m.mu.Unlock()
+	m.notifyChange(cb)
 }
 
 func normalizeTurnLabel(s string) string {
@@ -709,14 +836,29 @@ func (m *Manager) UndoFromTurnBestEffort(fromTurn int) (reverted []string, warni
 	}
 
 	m.mu.Lock()
+	// First identify every file with a write in turns >= fromTurn so legacy
+	// kind="reject" records (which had Turn == 0) for those files unwind
+	// alongside their underlying writes instead of staying orphaned on keep.
+	targetFiles := make(map[string]struct{})
+	for _, c := range m.stack {
+		if c.Turn >= fromTurn && c.Rel != "" {
+			targetFiles[c.Rel] = struct{}{}
+		}
+	}
 	keep := make([]change, 0, len(m.stack))
 	var target []change
 	for _, c := range m.stack {
 		if c.Turn >= fromTurn {
 			target = append(target, c)
-		} else {
-			keep = append(keep, c)
+			continue
 		}
+		if c.Kind == recordKindReject && c.Turn == 0 {
+			if _, ok := targetFiles[c.Rel]; ok {
+				target = append(target, c)
+				continue
+			}
+		}
+		keep = append(keep, c)
 	}
 	if len(target) == 0 {
 		m.mu.Unlock()
@@ -759,10 +901,15 @@ func (m *Manager) UndoFromTurnBestEffort(fromTurn int) (reverted []string, warni
 	}
 
 	m.mu.Lock()
-	// Re-attach conflicted changes in chronological order so later /diff or
-	// Changes review still knows about them.
+	// Re-attach conflicted changes and restore chronological Seq order so
+	// interleaved edits/rejects never invert m.stack.
 	for i := len(keptOnConflict) - 1; i >= 0; i-- {
 		m.stack = append(m.stack, keptOnConflict[i])
+	}
+	if len(keptOnConflict) > 0 {
+		sort.SliceStable(m.stack, func(i, j int) bool {
+			return m.stack[i].Seq < m.stack[j].Seq
+		})
 	}
 	for t := range m.turns {
 		if t >= fromTurn {
@@ -792,8 +939,9 @@ func (m *Manager) UndoFromTurnBestEffort(fromTurn int) (reverted []string, warni
 }
 
 // UndoWithOptions reverts the last n recorded changes (LIFO) with explicit
-// conflict-handling options. Oversized (metadata-only) changes cannot be
-// reverted and are reported as an error while still restoring the rest.
+// conflict-handling options. All entries in the batch are pre-flighted before
+// any disk write, and partial write failures roll back already-written files
+// without dropping or scrambling m.stack.
 func (m *Manager) UndoWithOptions(n int, opts UndoOptions) ([]string, error) {
 	if m == nil {
 		return nil, ErrDisabled
@@ -801,46 +949,79 @@ func (m *Manager) UndoWithOptions(n int, opts UndoOptions) ([]string, error) {
 	if n <= 0 {
 		n = 1
 	}
-	// Phase 1: take a consistent batch off the top of the stack under the lock.
+	// Phase 1: snapshot the top n entries without popping m.stack yet.
 	m.mu.Lock()
 	if len(m.stack) == 0 {
 		m.mu.Unlock()
 		return nil, fmt.Errorf("nothing to undo")
 	}
-	batch := m.popUndoBatchLocked(n)
+	count := min(n, len(m.stack))
+	batch := make([]change, count)
+	for i := 0; i < count; i++ {
+		batch[i] = m.stack[len(m.stack)-1-i]
+	}
 	m.mu.Unlock()
 
 	return m.finishUndoBatch(batch, opts.Force)
 }
 
-// finishUndoBatch restores a popped LIFO batch off-lock, re-attaches any
-// un-restored tail on failure, updates tracking and accept invalidations, and
-// persists the rewritten index.
+// finishUndoBatch pre-flights a LIFO batch off-lock, restores files with
+// rollback on partial write failure, and only pops m.stack / rewrites the
+// on-disk index once every file in the batch has been restored.
 func (m *Manager) finishUndoBatch(batch []change, force bool) ([]string, error) {
-	var restored []string
-	var failureErrs []error
-	var pushBack []change
-	for i, c := range batch {
+	// Phase 2 (off-lock): pre-flight every entry before mutating disk so
+	// Skipped (oversized) or externally modified files never leave a partial
+	// revert or drop entries from m.stack.
+	seenVerify := make(map[string]struct{}, len(batch))
+	for _, c := range batch {
 		if c.Skipped {
-			failureErrs = append(failureErrs, fmt.Errorf("%s (%w)", c.Rel, ErrTooLarge))
+			return nil, fmt.Errorf("could not revert: %s (%w)", c.Rel, ErrTooLarge)
+		}
+		if force {
 			continue
 		}
-		if err := m.restore(c, force); err != nil {
-			failureErrs = append(failureErrs, fmt.Errorf("%s (%w)", c.Rel, err))
-			pushBack = batch[i:]
-			break
+		if _, dup := seenVerify[c.Rel]; dup {
+			continue
 		}
+		seenVerify[c.Rel] = struct{}{}
+		abs := joinRootRel(m.root, c.Rel)
+		if err := m.verifyUnmodifiedSinceWrite(abs, c); err != nil {
+			return nil, fmt.Errorf("could not revert: %s (%w)", c.Rel, err)
+		}
+	}
+
+	// Phase 3 (off-lock): apply restores in LIFO order; roll back prior writes
+	// if any file fails mid-batch.
+	var applied []change
+	restored := make([]string, 0, len(batch))
+	for _, c := range batch {
+		if err := m.restore(c, true); err != nil {
+			for i := len(applied) - 1; i >= 0; i-- {
+				prev := applied[i]
+				prevAbs := joinRootRel(m.root, prev.Rel)
+				_ = m.writeOrRemove(prevAbs, prev.After, changeAfterExisted(prev))
+			}
+			return nil, fmt.Errorf("could not revert: %s (%w)", c.Rel, err)
+		}
+		applied = append(applied, c)
 		restored = append(restored, c.Rel)
 	}
-	processed := batch[:len(batch)-len(pushBack)]
 
+	// Phase 4: remove the exact applied batch from m.stack by Seq, update
+	// tracking and accept invalidations, and persist the rewritten index.
 	m.mu.Lock()
-	for i := len(pushBack) - 1; i >= 0; i-- {
-		m.stack = append(m.stack, pushBack[i])
+	toRemove := make(map[int]struct{}, len(batch))
+	for _, c := range batch {
+		toRemove[c.Seq] = struct{}{}
 	}
-	for _, c := range processed {
-		// If Undo popped a write covered by an Accept, drop that file's accept
-		// baseline so it reverts to firstBefore and becomes pending again.
+	kept := m.stack[:0]
+	for _, c := range m.stack {
+		if _, drop := toRemove[c.Seq]; !drop {
+			kept = append(kept, c)
+		}
+	}
+	m.stack = kept
+	for _, c := range batch {
 		if acc, ok := m.accepts[c.Rel]; ok && c.Seq <= acc.upto {
 			delete(m.accepts, c.Rel)
 		}
@@ -849,34 +1030,13 @@ func (m *Manager) finishUndoBatch(batch []change, force bool) ([]string, error) 
 	var cb func()
 	if len(restored) > 0 {
 		m.rev++
-		// Persist the trimmed stack so a later process (same session id) replays
-		// the post-undo state rather than re-applying reverted changes.
 		m.rewriteIndexLocked()
 		cb = m.onChange
 	}
 	m.mu.Unlock()
 
 	m.notifyChange(cb)
-
-	if len(failureErrs) > 0 {
-		return restored, fmt.Errorf("could not revert: %w", errors.Join(failureErrs...))
-	}
 	return restored, nil
-}
-
-// popUndoBatchLocked removes up to n entries from the top of the undo stack and
-// returns them in LIFO (top-first) order so the caller can restore them off the
-// lock. Caller holds m.mu.
-func (m *Manager) popUndoBatchLocked(n int) []change {
-	if n > len(m.stack) {
-		n = len(m.stack)
-	}
-	batch := make([]change, n)
-	for i := 0; i < n; i++ {
-		batch[i] = m.stack[len(m.stack)-1-i]
-	}
-	m.stack = m.stack[:len(m.stack)-n]
-	return batch
 }
 
 // rewriteIndexLocked atomically rewrites the on-disk index from the current
@@ -956,7 +1116,7 @@ func (m *Manager) rewriteIndexLocked() {
 // verifies the file on disk still matches c.After so user edits made after the
 // agent's write are never silently overwritten.
 func (m *Manager) restore(c change, force bool) error {
-	abs := filepath.Join(m.root, filepath.FromSlash(c.Rel))
+	abs := joinRootRel(m.root, c.Rel)
 	if !force {
 		if err := m.verifyUnmodifiedSinceWrite(abs, c); err != nil {
 			return err
@@ -968,7 +1128,7 @@ func (m *Manager) restore(c change, force bool) error {
 		}
 		return nil
 	}
-	if err := m.fs.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+	if err := m.fs.MkdirAll(dirForRoot(m.root, abs), 0o755); err != nil {
 		return err
 	}
 	return m.fs.WriteFile(abs, []byte(c.Before), 0o644)
@@ -1061,7 +1221,36 @@ func (m *Manager) relPath(absPath string) (string, bool) {
 	return "", false
 }
 
+func joinRootRel(root, rel string) string {
+	if strings.HasPrefix(root, "/") {
+		return path.Join(root, filepath.ToSlash(rel))
+	}
+	return filepath.Join(root, filepath.FromSlash(rel))
+}
+
+func dirForRoot(root, abs string) string {
+	if strings.HasPrefix(root, "/") {
+		return path.Dir(abs)
+	}
+	return filepath.Dir(abs)
+}
+
 func relUnder(root, absPath string) (string, bool) {
+	if strings.HasPrefix(root, "/") && strings.HasPrefix(absPath, "/") {
+		cleanRoot := path.Clean(root)
+		cleanAbs := path.Clean(absPath)
+		if cleanAbs == cleanRoot {
+			return ".", true
+		}
+		prefix := cleanRoot
+		if !strings.HasSuffix(prefix, "/") {
+			prefix += "/"
+		}
+		if !strings.HasPrefix(cleanAbs, prefix) {
+			return "", false
+		}
+		return strings.TrimPrefix(cleanAbs, prefix), true
+	}
 	rel, err := filepath.Rel(root, absPath)
 	if err != nil {
 		return "", false

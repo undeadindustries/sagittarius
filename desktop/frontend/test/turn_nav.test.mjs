@@ -2,11 +2,14 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
+  AUTO_FOLLOW_REENGAGE_PX,
   MAX_REWIND_TURNS_BACK,
   MAX_VISIBLE_TURN_DOTS,
+  TURN_SWITCH_HYSTERESIS_PX,
   canRewindTurn,
   computeVisibleDotWindow,
   deriveSessionTurns,
+  nextAutoFollowFromScroll,
   resolveActiveTurnFromScroll,
 } from "../src/turn_nav.ts";
 import { applySnapshotToSession, createSessionState } from "../src/state.ts";
@@ -124,4 +127,78 @@ test("workspace wires turn rail, sticky prompt bar, jump-to-bottom, and confirm 
   assert.match(wsSrc, /sag-jump-bottom-btn/);
   assert.match(wsSrc, /confirmForkFromTurnModal/);
   assert.match(wsSrc, /confirmRewindToTurnModal/);
+});
+
+test("nextAutoFollowFromScroll disengages immediately on upward scroll and only re-engages at bottom", () => {
+  // Small upward scroll even within 15px of the bottom disengages immediately.
+  assert.equal(
+    nextAutoFollowFromScroll({
+      wasFollowing: true,
+      prevScrollTop: 1900,
+      scrollTop: 1885,
+      clientHeight: 500,
+      scrollHeight: 2400,
+    }),
+    false,
+  );
+  // Scrolling downward mid-transcript stays disengaged until within AUTO_FOLLOW_REENGAGE_PX.
+  assert.equal(
+    nextAutoFollowFromScroll({
+      wasFollowing: false,
+      prevScrollTop: 1800,
+      scrollTop: 1860,
+      clientHeight: 500,
+      scrollHeight: 2400,
+    }),
+    false,
+  );
+  // Reaching within AUTO_FOLLOW_REENGAGE_PX (<= 8px) re-engages auto-follow.
+  assert.equal(
+    nextAutoFollowFromScroll({
+      wasFollowing: false,
+      prevScrollTop: 1860,
+      scrollTop: 2400 - 500 - AUTO_FOLLOW_REENGAGE_PX,
+      clientHeight: 500,
+      scrollHeight: 2400,
+    }),
+    true,
+  );
+  // Stationary or downward scroll while already following stays true.
+  assert.equal(
+    nextAutoFollowFromScroll({
+      wasFollowing: true,
+      prevScrollTop: 1900,
+      scrollTop: 1900,
+      clientHeight: 500,
+      scrollHeight: 2400,
+    }),
+    true,
+  );
+});
+
+test("resolveActiveTurnFromScroll applies hysteresis around turn and bottom boundaries", () => {
+  const measured = [
+    { turnIndex: 0, topPx: 0 },
+    { turnIndex: 1, topPx: 400 },
+    { turnIndex: 2, topPx: 1100 },
+  ];
+  // Crossing turn 1 boundary (400px) by only 2px while prevActiveIndex is 0 holds turn 0.
+  assert.equal(resolveActiveTurnFromScroll(measured, 3, 366, 500, 2400, 36, 0), 0);
+  // Crossing cleanly past TURN_SWITCH_HYSTERESIS_PX flips to turn 1.
+  assert.equal(
+    resolveActiveTurnFromScroll(measured, 3, 400 - 36 + TURN_SWITCH_HYSTERESIS_PX, 500, 2400, 36, 0),
+    1,
+  );
+  // Near bottom: prevActiveIndex=2 stays snapped until past BOTTOM_ACTIVE_SNAP_PX + hysteresis (56px).
+  assert.equal(resolveActiveTurnFromScroll(measured, 3, 1848, 500, 2400, 36, 2), 2);
+  assert.equal(resolveActiveTurnFromScroll(measured, 3, 1840, 500, 2400, 36, 2), 2);
+});
+
+test("styles.css isolates .sag-transcript from scroll anchoring and overlays .sag-sticky-prompt", () => {
+  const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
+  const transcriptBlock = css.match(/\.sag-transcript\s*\{[^}]*\}/)?.[0] ?? "";
+  assert.match(transcriptBlock, /overflow-anchor:\s*none/);
+  assert.match(transcriptBlock, /contain:\s*layout style/);
+  const stickyBlock = css.match(/\.sag-sticky-prompt\s*\{[^}]*\}/)?.[0] ?? "";
+  assert.match(stickyBlock, /position:\s*absolute/);
 });

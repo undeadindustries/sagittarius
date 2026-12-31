@@ -81,6 +81,7 @@ import {
   canRewindTurn,
   computeVisibleDotWindow,
   deriveSessionTurns,
+  nextAutoFollowFromScroll,
   resolveActiveTurnFromScroll,
   type MeasuredTurnOffset,
   type TurnNavItem,
@@ -505,6 +506,11 @@ export class WorkspaceController {
    * the scroll-to-top loader from firing on the stale offset.
    */
   private forceScrollBottom = false;
+  /** Explicit auto-follow-bottom latch; disengaged immediately on upward user scroll. */
+  private autoFollowBottom = true;
+  private lastTranscriptScrollTop = 0;
+  private programmaticScrollPending = false;
+  private lastActiveTurnIdx = -1;
   private transcript!: TranscriptReconciler<HTMLElement>;
 
   // Persistent layout nodes so focus and scroll position are preserved across updates.
@@ -2879,6 +2885,9 @@ export class WorkspaceController {
    */
   private resetTranscriptView(): void {
     this.transcript.reset();
+    this.autoFollowBottom = true;
+    this.lastTranscriptScrollTop = 0;
+    this.lastActiveTurnIdx = -1;
   }
 
   private async refreshOperations(sessionId: string): Promise<void> {
@@ -3836,6 +3845,14 @@ export class WorkspaceController {
       },
       [this.transcriptItemsEl, this.workingEl, this.interactionsEl],
     );
+    this.transcriptEl.addEventListener("wheel", (ev) => {
+      if (ev.deltaY < 0) {
+        this.autoFollowBottom = false;
+        this.forceScrollBottom = false;
+      }
+    }, {
+      passive: true,
+    });
     this.transcriptEl.addEventListener("scroll", () => {
       this.onTranscriptScroll();
       this.hideBtwSelectionPill();
@@ -4838,13 +4855,7 @@ export class WorkspaceController {
     }
 
     const wasHidden = this.workingEl.hidden;
-    const nearBottom =
-      wasHidden &&
-      Boolean(this.transcriptEl) &&
-      this.transcriptEl.scrollHeight -
-        this.transcriptEl.scrollTop -
-        this.transcriptEl.clientHeight <
-        90;
+    const shouldFollow = wasHidden && Boolean(this.transcriptEl) && this.autoFollowBottom;
 
     this.workingEl.classList.toggle("is-error", indicator.isError);
     if (indicator.spinning) {
@@ -4856,8 +4867,8 @@ export class WorkspaceController {
     }
     this.workingTextEl.textContent = indicator.text;
     this.workingEl.hidden = false;
-    if (nearBottom) {
-      this.transcriptEl.scrollTop = this.transcriptEl.scrollHeight;
+    if (shouldFollow) {
+      this.scrollTranscriptToBottom();
     }
   }
 
@@ -8355,12 +8366,6 @@ export class WorkspaceController {
       return;
     }
 
-    const nearBottom =
-      this.transcriptEl.scrollHeight -
-        this.transcriptEl.scrollTop -
-        this.transcriptEl.clientHeight <
-      90;
-
     const sessionId = cur.handle.sessionId;
     const entries: TranscriptEntry<HTMLElement>[] = [];
     // Banners prepend in this order, so the notice ends up above onboarding.
@@ -8427,9 +8432,9 @@ export class WorkspaceController {
       );
       this.reconcileInteractionCards(sessionId, effectivePending);
 
-      if (nearBottom || this.forceScrollBottom) {
+      if (this.autoFollowBottom || this.forceScrollBottom) {
         this.forceScrollBottom = false;
-        this.transcriptEl.scrollTop = this.transcriptEl.scrollHeight;
+        this.scrollTranscriptToBottom();
       }
       this.syncTurnNavigation();
     }
@@ -8458,15 +8463,47 @@ export class WorkspaceController {
   /** Scroll offset (px) from the top at which the next history page loads. */
   private static readonly HISTORY_PREFETCH_PX = 180;
 
+  private scrollTranscriptToBottom(smooth = false): void {
+    if (!this.transcriptEl) return;
+    this.autoFollowBottom = true;
+    this.programmaticScrollPending = true;
+    if (smooth) {
+      this.transcriptEl.scrollTo({
+        top: this.transcriptEl.scrollHeight,
+        behavior: "smooth",
+      });
+    } else {
+      this.transcriptEl.scrollTop = this.transcriptEl.scrollHeight;
+    }
+    this.lastTranscriptScrollTop = this.transcriptEl.scrollTop;
+    window.requestAnimationFrame(() => {
+      this.programmaticScrollPending = false;
+      if (this.transcriptEl) {
+        this.lastTranscriptScrollTop = this.transcriptEl.scrollTop;
+      }
+    });
+  }
+
   /**
    * Loads the next older page as the user nears the top, so scrolling back
    * through a long chat feels continuous. The button row covers chats too
    * short to scroll.
    */
   private onTranscriptScroll(): void {
+    const scrollTop = this.transcriptEl.scrollTop;
+    if (!this.programmaticScrollPending) {
+      this.autoFollowBottom = nextAutoFollowFromScroll({
+        wasFollowing: this.autoFollowBottom,
+        prevScrollTop: this.lastTranscriptScrollTop,
+        scrollTop,
+        clientHeight: this.transcriptEl.clientHeight,
+        scrollHeight: this.transcriptEl.scrollHeight,
+      });
+    }
+    this.lastTranscriptScrollTop = scrollTop;
     this.scheduleTurnNavSync();
     if (this.forceScrollBottom) return;
-    if (this.transcriptEl.scrollTop >= WorkspaceController.HISTORY_PREFETCH_PX) return;
+    if (scrollTop >= WorkspaceController.HISTORY_PREFETCH_PX) return;
     const cur = this.getActiveSession();
     if (!cur || cur.historyStart <= 0 || cur.loadingHistory) return;
     void this.loadEarlierHistory(cur.handle.sessionId, false);
@@ -8500,10 +8537,7 @@ export class WorkspaceController {
 
   private scrollToLatestBottom(): void {
     this.forceScrollBottom = false;
-    this.transcriptEl.scrollTo({
-      top: this.transcriptEl.scrollHeight,
-      behavior: "smooth",
-    });
+    this.scrollTranscriptToBottom(true);
     this.scheduleTurnNavSync();
   }
 
@@ -8526,12 +8560,13 @@ export class WorkspaceController {
     const cur = this.getActiveSession();
     if (!cur) {
       this.cachedNavTurns = [];
+      this.lastActiveTurnIdx = -1;
       this.turnRailEl.hidden = true;
       this.turnRailTooltipEl.hidden = true;
       this.stickyPromptBarEl.hidden = true;
       this.stickyPromptShowPillEl.hidden = true;
       this.jumpBottomBtnEl.classList.remove("is-visible", "is-streaming");
-      this.transcriptEl.classList.remove("has-turn-rail");
+      this.transcriptEl.classList.remove("has-turn-rail", "has-sticky-prompt");
       return;
     }
 
@@ -8547,14 +8582,18 @@ export class WorkspaceController {
     this.jumpBottomBtnEl.classList.toggle("is-streaming", Boolean(cur.activeTurnId));
 
     if (turns.length === 0) {
+      this.lastActiveTurnIdx = -1;
       this.turnRailEl.hidden = true;
       this.turnRailTooltipEl.hidden = true;
       this.stickyPromptBarEl.hidden = true;
       this.stickyPromptShowPillEl.hidden = true;
-      this.transcriptEl.classList.remove("has-turn-rail");
+      this.transcriptEl.classList.remove("has-turn-rail", "has-sticky-prompt");
       return;
     }
 
+    const showStickyOverlay = !this.stickyPromptHidden;
+    this.transcriptEl.classList.toggle("has-sticky-prompt", showStickyOverlay);
+    const stickyReadingOffset = (showStickyOverlay ? 64 : 0) + 36;
     const measured = this.measureLoadedTurnOffsets(turns);
     const activeIdx = resolveActiveTurnFromScroll(
       measured,
@@ -8562,7 +8601,10 @@ export class WorkspaceController {
       this.transcriptEl.scrollTop,
       this.transcriptEl.clientHeight,
       this.transcriptEl.scrollHeight,
+      stickyReadingOffset,
+      this.lastActiveTurnIdx >= 0 ? this.lastActiveTurnIdx : undefined,
     );
+    this.lastActiveTurnIdx = activeIdx;
     const activeTurn = turns[activeIdx] ?? turns[turns.length - 1]!;
 
     this.renderTurnRail(cur, turns, activeIdx);
@@ -8699,8 +8741,18 @@ export class WorkspaceController {
     );
     if (!node) return;
     this.forceScrollBottom = false;
-    const destTop = Math.max(0, node.offsetTop - 12);
+    this.autoFollowBottom = false;
+    if (this.stickyPromptExpanded) {
+      this.stickyPromptExpanded = false;
+      this.lastStickyPromptSig = "";
+    }
+    const stickyOffset = !this.stickyPromptHidden ? 68 : 12;
+    const destTop = Math.max(0, node.offsetTop - stickyOffset);
+    this.programmaticScrollPending = true;
     this.transcriptEl.scrollTo({ top: destTop, behavior: "smooth" });
+    window.requestAnimationFrame(() => {
+      this.programmaticScrollPending = false;
+    });
     this.scheduleTurnNavSync();
   }
 
@@ -9117,7 +9169,12 @@ export class WorkspaceController {
     mutate();
     this.renderTranscriptAndInteractions();
     const grown = this.transcriptEl.scrollHeight - prevHeight;
+    this.programmaticScrollPending = true;
     this.transcriptEl.scrollTop = prevTop + grown;
+    this.lastTranscriptScrollTop = this.transcriptEl.scrollTop;
+    window.requestAnimationFrame(() => {
+      this.programmaticScrollPending = false;
+    });
   }
 
   /**
@@ -10021,12 +10078,17 @@ export class WorkspaceController {
     );
   }
 
-  /** /undo is destructive, so the chip asks first; the slash command does not. */
-  private async confirmUndo(): Promise<void> {
+  /** /undo is destructive, so the chip names the exact file and turn first. */
+  private async confirmUndo(target?: { path: string; turn?: number }): Promise<void> {
+    const filePath = target?.path?.trim() ?? "";
+    const baseName = filePath ? (filePath.split("/").pop() || filePath) : "";
+    const turnNote = target?.turn && target.turn > 0 ? ` from Turn #${target.turn}` : "";
     const ok = await confirmAction({
-      title: "Undo last file change?",
-      body: "This reverts the most recent file edit made in this session.",
-      confirmLabel: "Undo",
+      title: baseName ? `Undo last edit to ${baseName}?` : "Undo last file change?",
+      body: filePath
+        ? `Reverts the most recent edit to ${filePath}${turnNote}. Chat messages are not changed.`
+        : "Reverts the most recent file edit made in this session. Chat messages are not changed.",
+      confirmLabel: "Undo File Edit",
       danger: true,
     });
     if (ok) await this.invokeSlashOp("undo");
@@ -10082,6 +10144,21 @@ export class WorkspaceController {
     const pendingChanges = cur
       ? Boolean(cur.handle.status.hasPendingChanges ?? hasFileEdits(cur.items))
       : false;
+    const latestUndo = cur?.handle.status.latestUndo;
+    const latestTurnNum =
+      this.cachedNavTurns.length > 0
+        ? this.cachedNavTurns[this.cachedNavTurns.length - 1]!.turn
+        : 0;
+    const showQuickUndo = Boolean(
+      pendingChanges &&
+        !isLeasedBusy &&
+        !isProjectLocked &&
+        latestUndo?.path &&
+        latestUndo.turn &&
+        latestUndo.turn > 0 &&
+        latestTurnNum > 0 &&
+        latestUndo.turn === latestTurnNum,
+    );
     const postureHostId = cur ? (cur.handle.hostId ?? cur.handle.status.hostId ?? "") : "";
     const memFiles = cur
       ? (cur.handle.status.loadedMemoryFiles ?? cur.handle.loadedMemoryFiles ?? [])
@@ -10093,6 +10170,10 @@ export class WorkspaceController {
           cur.handle.sessionId,
           busy ? 1 : 0,
           pendingChanges ? 1 : 0,
+          showQuickUndo ? 1 : 0,
+          latestUndo?.path ?? "",
+          latestUndo?.turn ?? 0,
+          latestTurnNum,
           postureHostId,
           cur.handle.status.hostState ?? "",
           cur.handle.status.brainRemote ? 1 : 0,
@@ -10132,15 +10213,20 @@ export class WorkspaceController {
               { title: "Review agent file changes in the Changes panel (Cmd/Ctrl+Shift+G)" },
             ),
           );
-          if (!isLeasedBusy && !isProjectLocked) {
+          if (showQuickUndo && latestUndo) {
+            const baseName = latestUndo.path.split("/").pop() || latestUndo.path;
+            const chipLabel =
+              baseName.length > 0 && baseName.length <= 20 ? `Undo ${baseName}` : "Undo file";
             postureBadges.push(
               btn(
-                "Undo",
+                chipLabel,
                 "btn btn-sm sag-posture-badge sag-chip-btn text-warning",
                 () => {
-                  void this.confirmUndo();
+                  void this.confirmUndo(latestUndo);
                 },
-                { title: "Revert the most recent file edit (/undo)" },
+                {
+                  title: `Revert last file edit to ${latestUndo.path} (Turn #${latestUndo.turn}) via /undo`,
+                },
               ),
             );
           }
@@ -10281,7 +10367,7 @@ export class WorkspaceController {
               count > 1 ? `Approval waiting (${count}): Show` : "Approval waiting: Show",
               "sag-posture-badge sag-chip-btn sag-posture-btn-approval",
               () => {
-                this.transcriptEl.scrollTop = this.transcriptEl.scrollHeight;
+                this.scrollTranscriptToBottom();
               },
               { title: "Scroll to the pending approval prompt" },
             ),
@@ -14076,12 +14162,7 @@ export class WorkspaceController {
     const wrap =
       this.composerBoxEl?.closest<HTMLElement>(".sag-composer-wrap") ?? this.composerBoxEl;
     const prevWrapH = wrap ? wrap.offsetHeight : 0;
-    const pinnedBottom =
-      Boolean(this.transcriptEl) &&
-      this.transcriptEl.scrollHeight -
-        this.transcriptEl.scrollTop -
-        this.transcriptEl.clientHeight <
-        90;
+    const pinnedBottom = Boolean(this.transcriptEl) && this.autoFollowBottom;
     if (wrap && prevWrapH > 0) {
       // Lock wrapper min-height across the `height: auto` measurement so the
       // transcript above does not expand and clamp scrollTop upward on 3+ lines.
@@ -14103,7 +14184,7 @@ export class WorkspaceController {
       }
     }
     if (pinnedBottom && this.transcriptEl) {
-      this.transcriptEl.scrollTop = this.transcriptEl.scrollHeight;
+      this.scrollTranscriptToBottom();
     }
   }
 

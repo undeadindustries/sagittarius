@@ -4,13 +4,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
+	"io/fs"
+	stdpath "path"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/undeadindustries/sagittarius/internal/provider"
 	"github.com/undeadindustries/sagittarius/internal/session"
+	"github.com/undeadindustries/sagittarius/internal/tools"
 )
 
 // chatCommand returns the /chat command tree: conversation checkpoints
@@ -508,12 +510,15 @@ func handleChatShare(ctx *Context) Result {
 	if ctx.Deps.Hooks == nil {
 		return InfoResult("Chat commands unavailable.")
 	}
-	name := strings.TrimSpace(ctx.Args)
-	if name == "" {
-		name = fmt.Sprintf("sagittarius-conversation-%s.json", time.Now().Format("20060102-150405"))
+	rawName := strings.TrimSpace(ctx.Args)
+	autoNamed := rawName == ""
+	stem := "sagittarius-conversation-" + time.Now().Format("20060102-150405")
+	name := rawName
+	if autoNamed {
+		name = stem + ".json"
 	}
 
-	ext := strings.ToLower(filepath.Ext(name))
+	ext := strings.ToLower(stdpath.Ext(strings.ReplaceAll(name, `\`, "/")))
 	if ext != ".md" && ext != ".json" {
 		return ErrorResult(fmt.Errorf("invalid file format %q: only .md and .json are supported", ext))
 	}
@@ -526,9 +531,49 @@ func handleChatShare(ctx *Context) Result {
 		return InfoResult("No conversation found to share.")
 	}
 
-	path, err := resolveSharePath(ctx.Deps.Hooks.WorkDir(), name)
-	if err != nil {
-		return ErrorResult(err)
+	workDir := ctx.Deps.Hooks.WorkDir()
+	host := ctx.Deps.Hooks.WorkspaceHost()
+	if host == nil {
+		host = tools.LocalHost{}
+	}
+
+	var target string
+	if autoNamed {
+		for i := 1; i <= maxAutoShareCollisions; i++ {
+			candidateName := stem + ".json"
+			if i > 1 {
+				candidateName = fmt.Sprintf("%s-%d.json", stem, i)
+			}
+			candidate, rErr := resolveSharePath(workDir, candidateName)
+			if rErr != nil {
+				return ErrorResult(rErr)
+			}
+			_, statErr := host.Stat(candidate)
+			if errors.Is(statErr, fs.ErrNotExist) {
+				target = candidate
+				break
+			}
+			if statErr != nil {
+				return ErrorResult(fmt.Errorf("write conversation: %w", statErr))
+			}
+		}
+		if target == "" {
+			return ErrorResult(fmt.Errorf("write conversation: too many existing %s*.json files", stem))
+		}
+	} else {
+		target, err = resolveSharePath(workDir, name)
+		if err != nil {
+			return ErrorResult(err)
+		}
+		switch info, statErr := host.Stat(target); {
+		case statErr == nil:
+			if info.IsDir() {
+				return ErrorResult(fmt.Errorf("write conversation: %q is a directory", target))
+			}
+			return ErrorResult(fmt.Errorf("write conversation: file %q already exists; choose a different path", target))
+		case !errors.Is(statErr, fs.ErrNotExist):
+			return ErrorResult(fmt.Errorf("write conversation: %w", statErr))
+		}
 	}
 
 	var data []byte
@@ -541,32 +586,52 @@ func handleChatShare(ctx *Context) Result {
 		data = []byte(renderConversationMarkdown(history))
 	}
 
-	if err := os.WriteFile(path, data, 0o600); err != nil {
+	if err := host.WriteFile(target, data, 0o600); err != nil {
 		return ErrorResult(fmt.Errorf("write conversation: %w", err))
 	}
-	return InfoResult(fmt.Sprintf("Wrote conversation to %s", path))
+	return InfoResult(fmt.Sprintf("Wrote conversation to %s", target))
 }
 
+const maxAutoShareCollisions = 99
+
 // resolveSharePath resolves name against workDir and rejects any path that
-// escapes the workspace root. When workDir is empty (no runner) the cleaned
-// name is returned as-is, written relative to the current directory.
+// escapes the workspace root. Remote POSIX roots (/...) are resolved with
+// slash semantics even on Windows clients. When workDir is empty (no runner)
+// the cleaned name is returned as-is, written relative to the current directory.
 func resolveSharePath(workDir, name string) (string, error) {
 	if workDir == "" {
 		return filepath.Clean(name), nil
 	}
-	path := name
-	if !filepath.IsAbs(path) {
-		path = filepath.Join(workDir, path)
+	if filepath.Separator != '/' && strings.HasPrefix(workDir, "/") {
+		cleanRoot := stdpath.Clean(workDir)
+		if strings.Contains(name, `\`) {
+			return "", fmt.Errorf("refusing to write %q outside the workspace", name)
+		}
+		target := name
+		if !strings.HasPrefix(target, "/") {
+			target = stdpath.Join(cleanRoot, target)
+		} else {
+			target = stdpath.Clean(target)
+		}
+		if target == cleanRoot || !strings.HasPrefix(target, cleanRoot+"/") {
+			return "", fmt.Errorf("refusing to write %q outside the workspace", name)
+		}
+		return target, nil
 	}
-	path = filepath.Clean(path)
-	rel, err := filepath.Rel(workDir, path)
+	cleanRoot := filepath.Clean(workDir)
+	target := name
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(cleanRoot, target)
+	}
+	target = filepath.Clean(target)
+	rel, err := filepath.Rel(cleanRoot, target)
 	if err != nil {
 		return "", fmt.Errorf("resolve share path: %w", err)
 	}
-	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+	if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return "", fmt.Errorf("refusing to write %q outside the workspace", name)
 	}
-	return path, nil
+	return target, nil
 }
 
 // renderConversationMarkdown renders the conversation history as Markdown,

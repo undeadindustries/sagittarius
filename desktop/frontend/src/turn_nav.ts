@@ -18,6 +18,41 @@ export const JUMP_TO_BOTTOM_THRESHOLD_PX = 120;
 /** Distance (px) from the bottom treated as "pinned to latest turn". */
 export const BOTTOM_ACTIVE_SNAP_PX = 48;
 
+/** Distance (px) from the bottom at which user scrolling re-engages auto-follow. */
+export const AUTO_FOLLOW_REENGAGE_PX = 8;
+
+/** Deadband (px) around turn boundaries preventing ±1px subpixel oscillation. */
+export const TURN_SWITCH_HYSTERESIS_PX = 8;
+
+export interface AutoFollowScrollInput {
+  wasFollowing: boolean;
+  prevScrollTop: number;
+  scrollTop: number;
+  clientHeight: number;
+  scrollHeight: number;
+}
+
+/**
+ * Updates the auto-follow-bottom latch on a user-driven scroll event:
+ * - Any upward scroll (> 1px) disengages auto-follow immediately.
+ * - Reaching within AUTO_FOLLOW_REENGAGE_PX of the bottom re-engages it.
+ * - Otherwise preserves the prior latch state rather than silently snapping
+ *   back down from mid-transcript.
+ */
+export function nextAutoFollowFromScroll(input: AutoFollowScrollInput): boolean {
+  const distFromBottom = Math.max(
+    0,
+    input.scrollHeight - input.scrollTop - input.clientHeight,
+  );
+  if (input.scrollTop < input.prevScrollTop - 1) {
+    return false;
+  }
+  if (distFromBottom <= AUTO_FOLLOW_REENGAGE_PX) {
+    return true;
+  }
+  return input.wasFollowing;
+}
+
 export interface TurnNavItem {
   /** 1-based user turn ordinal across the full conversation. */
   turn: number;
@@ -226,9 +261,15 @@ export function resolveActiveTurnFromScroll(
   clientHeight: number,
   scrollHeight: number,
   readingOffsetPx = 36,
+  prevActiveIndex?: number,
 ): number {
   if (totalTurns <= 0) return -1;
-  if (scrollHeight - scrollTop - clientHeight < BOTTOM_ACTIVE_SNAP_PX) {
+  const distFromBottom = scrollHeight - scrollTop - clientHeight;
+  const bottomThreshold =
+    prevActiveIndex === totalTurns - 1
+      ? BOTTOM_ACTIVE_SNAP_PX + TURN_SWITCH_HYSTERESIS_PX
+      : BOTTOM_ACTIVE_SNAP_PX;
+  if (distFromBottom < bottomThreshold) {
     return totalTurns - 1;
   }
   if (measured.length === 0) {
@@ -247,6 +288,23 @@ export function resolveActiveTurnFromScroll(
       lo = mid + 1;
     } else {
       hi = mid - 1;
+    }
+  }
+
+  if (
+    prevActiveIndex !== undefined &&
+    prevActiveIndex >= 0 &&
+    prevActiveIndex < totalTurns &&
+    best !== prevActiveIndex
+  ) {
+    const bestPos = measured.findIndex((m) => m.turnIndex === best);
+    const prevPos = measured.findIndex((m) => m.turnIndex === prevActiveIndex);
+    if (bestPos >= 0 && prevPos >= 0 && Math.abs(bestPos - prevPos) === 1) {
+      const boundaryTop =
+        bestPos > prevPos ? measured[bestPos]!.topPx : measured[prevPos]!.topPx;
+      if (Math.abs(target - boundaryTop) < TURN_SWITCH_HYSTERESIS_PX) {
+        return prevActiveIndex;
+      }
     }
   }
   return best;

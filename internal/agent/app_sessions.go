@@ -3,9 +3,12 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"os"
+	stdpath "path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -17,6 +20,7 @@ import (
 	"github.com/undeadindustries/sagittarius/internal/modes"
 	"github.com/undeadindustries/sagittarius/internal/provider"
 	"github.com/undeadindustries/sagittarius/internal/session"
+	"github.com/undeadindustries/sagittarius/internal/tools"
 	"github.com/undeadindustries/sagittarius/internal/trajectory"
 )
 
@@ -302,11 +306,70 @@ func (h *appHooks) ClearHistory() error {
 // the "checkpoint-<tag>.jsonl" naming scheme.
 var checkpointTagRE = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 
+const maxExportCollisionSuffix = 99
+
+func usesRemotePOSIXPath(root string) bool {
+	return filepath.Separator != '/' && strings.HasPrefix(root, "/")
+}
+
+func joinWorkspaceRootPath(root, elem string) string {
+	if usesRemotePOSIXPath(root) || strings.HasPrefix(root, "/") {
+		return stdpath.Join(root, elem)
+	}
+	return filepath.Join(root, elem)
+}
+
+func resolveATIFOutputPath(root, outPath string) (string, error) {
+	if usesRemotePOSIXPath(root) {
+		cleanRoot := stdpath.Clean(root)
+		if strings.Contains(outPath, `\`) {
+			return "", fmt.Errorf("refusing to write %q outside the workspace", outPath)
+		}
+		if strings.HasPrefix(outPath, "/") {
+			return stdpath.Clean(outPath), nil
+		}
+		joined := stdpath.Join(cleanRoot, outPath)
+		if joined == cleanRoot || !strings.HasPrefix(joined, cleanRoot+"/") {
+			return "", fmt.Errorf("refusing to write %q outside the workspace", outPath)
+		}
+		return joined, nil
+	}
+	if filepath.IsAbs(outPath) {
+		return filepath.Clean(outPath), nil
+	}
+	cleanRoot := filepath.Clean(root)
+	joined := filepath.Clean(filepath.Join(cleanRoot, outPath))
+	rel, err := filepath.Rel(cleanRoot, joined)
+	if err != nil {
+		return "", fmt.Errorf("resolve output path: %w", err)
+	}
+	if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("refusing to write %q outside the workspace", outPath)
+	}
+	return joined, nil
+}
+
+func nextAvailableWorkspaceFile(host tools.Host, root, stem, ext string) (string, error) {
+	for i := 1; i <= maxExportCollisionSuffix; i++ {
+		name := stem + ext
+		if i > 1 {
+			name = fmt.Sprintf("%s-%d%s", stem, i, ext)
+		}
+		candidate := joinWorkspaceRootPath(root, name)
+		_, err := host.Stat(candidate)
+		if errors.Is(err, fs.ErrNotExist) {
+			return candidate, nil
+		}
+		if err != nil {
+			return "", err
+		}
+	}
+	return "", fmt.Errorf("too many existing files matching %s*%s in %s", stem, ext, root)
+}
+
 // WriteRequestDebug writes the most recent provider request to a timestamped
-// JSON file in the working directory and returns its path, for /chat debug. When
-// the active generator owns its serialization the exact wire body is written;
-// otherwise the provider-neutral request is written as a fallback. It errors
-// when no request has been recorded yet (no message sent this session).
+// JSON file in the working directory (via the workspace Host so remote SSH
+// workspaces write onto the remote machine) and returns its path, for /chat debug.
 func (h *appHooks) WriteRequestDebug() (string, error) {
 	if h.app == nil || h.app.runner == nil {
 		return "", fmt.Errorf("runner not available")
@@ -319,12 +382,19 @@ func (h *appHooks) WriteRequestDebug() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	name := fmt.Sprintf("sagittarius-request-%s.json", time.Now().Format("20060102-150405"))
-	path := filepath.Join(wd, name)
-	if err := os.WriteFile(path, data, 0o600); err != nil {
+	host := h.WorkspaceHost()
+	if host == nil {
+		host = tools.LocalHost{}
+	}
+	stem := "sagittarius-request-" + time.Now().Format("20060102-150405")
+	target, err := nextAvailableWorkspaceFile(host, wd, stem, ".json")
+	if err != nil {
 		return "", fmt.Errorf("write debug request: %w", err)
 	}
-	return path, nil
+	if err := host.WriteFile(target, data, 0o600); err != nil {
+		return "", fmt.Errorf("write debug request: %w", err)
+	}
+	return target, nil
 }
 
 // CurrentHistory returns a copy of the live conversation history for /chat share.
@@ -606,8 +676,11 @@ func (h *appHooks) ExportATIF(outPath string) (string, error) {
 		return "", fmt.Errorf("runner not available")
 	}
 	sessID := h.app.runner.CurrentSessionID()
-	root := h.app.runner.Workspace().Root()
-	chatsDir, err := session.ChatsDir(root)
+	root, err := h.projectRoot()
+	if err != nil {
+		return "", err
+	}
+	chatsDir, err := h.chatsDir()
 	if err != nil {
 		return "", fmt.Errorf("resolve chats dir: %w", err)
 	}
@@ -635,14 +708,36 @@ func (h *appHooks) ExportATIF(outPath string) (string, error) {
 		return "", fmt.Errorf("marshal atif: %w", err)
 	}
 
-	if outPath == "" {
-		outPath = filepath.Join(root, fmt.Sprintf("trajectory-%s.json", sessID))
-	} else if !filepath.IsAbs(outPath) {
-		outPath = filepath.Join(root, outPath)
+	host := h.WorkspaceHost()
+	if host == nil {
+		host = tools.LocalHost{}
 	}
 
-	if err := os.WriteFile(outPath, b, 0644); err != nil {
+	trimmedOut := strings.TrimSpace(outPath)
+	var target string
+	if trimmedOut == "" {
+		target, err = nextAvailableWorkspaceFile(host, root, "trajectory-"+sessID, ".json")
+		if err != nil {
+			return "", fmt.Errorf("write atif: %w", err)
+		}
+	} else {
+		target, err = resolveATIFOutputPath(root, trimmedOut)
+		if err != nil {
+			return "", err
+		}
+		switch info, statErr := host.Stat(target); {
+		case statErr == nil:
+			if info.IsDir() {
+				return "", fmt.Errorf("write atif: %q is a directory", target)
+			}
+			return "", fmt.Errorf("write atif: file %q already exists; choose a different path", target)
+		case !errors.Is(statErr, fs.ErrNotExist):
+			return "", fmt.Errorf("write atif: %w", statErr)
+		}
+	}
+
+	if err := host.WriteFile(target, b, 0o644); err != nil {
 		return "", fmt.Errorf("write atif: %w", err)
 	}
-	return outPath, nil
+	return target, nil
 }

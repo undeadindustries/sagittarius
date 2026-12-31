@@ -13,8 +13,6 @@ const (
 	// MaskingIndicatorTag wraps masked tool output so it is recognized and not
 	// re-masked.
 	MaskingIndicatorTag = "tool_output_masked"
-	// ToolOutputsDir is the subdirectory under the output base for offloaded files.
-	ToolOutputsDir = "tool-outputs"
 
 	// genericPreviewThreshold is the content length above which a head/tail
 	// preview is shown for non-shell tools.
@@ -61,14 +59,12 @@ type MaskingResult struct {
 	TokensSaved int
 }
 
-// Masker offloads bulky tool outputs to disk and replaces them with a compact
-// marker. It implements the fork's "Hybrid Backward Scanned FIFO" algorithm.
+// Masker replaces bulky aged tool outputs in history with a compact marker.
+// It implements the fork's "Hybrid Backward Scanned FIFO" algorithm.
 type Masker struct {
 	// Estimate overrides the default token estimator (test seam).
 	Estimate EstimateFn
-	// OutputDir is the base directory for offloaded tool-output files.
-	OutputDir string
-	// SessionID, when set, nests offloaded files under session-<id>.
+	// SessionID tags the session when set.
 	SessionID string
 	// ExemptTools are never masked.
 	ExemptTools map[string]bool
@@ -435,17 +431,4 @@ func isZeroOrNil(v any) bool {
 	default:
 		return false
 	}
-}
-
-func sanitizeFilenamePart(part string) string {
-	var b strings.Builder
-	for _, r := range part {
-		switch {
-		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '_', r == '-':
-			b.WriteRune(r)
-		default:
-			b.WriteRune('_')
-		}
-	}
-	return b.String()
 }

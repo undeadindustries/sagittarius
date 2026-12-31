@@ -179,6 +179,8 @@ export interface StatusSnapshot {
   hasPendingChanges?: boolean;
   /** Number of unreviewed pending files in the snapshot store (drives Changes badge). */
   pendingChangesCount?: number;
+  /** Topmost pending file edit that /undo would revert (path, turn, prompt label). */
+  latestUndo?: UndoTarget;
   /** Staged next-turn configuration waiting for the active turn to finish. */
   pending?: PendingConfig;
   /** Active Team Lead state when this session is operating in team-lead mode. */
@@ -195,6 +197,12 @@ export interface StatusSnapshot {
   googleChatState?: string;
   /** Latest non-empty Google Chat bridge error when degraded. */
   googleChatError?: string;
+}
+
+export interface UndoTarget {
+  path: string;
+  turn?: number;
+  turnLabel?: string;
 }
 
 export interface GoogleChatSetParams {

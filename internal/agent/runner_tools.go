@@ -261,12 +261,12 @@ func (r *Runner) Snapshots() *snapshot.Manager {
 	return r.snap
 }
 
-// HasPendingChanges reports whether any file has a net change this session
-// according to the snapshot store. Clients use it to show or hide the diff and
-// undo affordances, so /undo and /diff state stays truthful after edits are
-// reverted. Always false when snapshots are disabled.
+// HasPendingChanges reports whether any file has unreviewed pending changes
+// this session according to the snapshot store (respecting Accept/AcceptAll).
+// Clients use it to show or hide the diff and undo affordances. Always false
+// when snapshots are disabled.
 func (r *Runner) HasPendingChanges() bool {
-	return len(r.snap.ChangedFiles()) > 0
+	return r.snap.PendingCount() > 0
 }
 
 // toolRegistry returns the active tool registry under the registry lock.

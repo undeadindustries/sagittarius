@@ -553,9 +553,13 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 	hostInfo, _ := host.Info(ctx)
 
 	spillDir := ""
-	if (wsIdent.IsRemote() || hostInfo.IsRemote) && strings.TrimSpace(hostInfo.Home) != "" {
+	if wsIdent.IsRemote() || hostInfo.IsRemote {
 		if slug, sErr := storage.ProjectSlug(workspaceKey); sErr == nil {
-			spillDir = path.Join(strings.TrimSpace(hostInfo.Home), ".sagittarius", "tmp", slug, "spill")
+			if remoteTmp := strings.TrimSpace(hostInfo.TempDir); remoteTmp != "" {
+				spillDir = path.Join(remoteTmp, slug, "spill")
+			} else if remoteHome := strings.TrimSpace(hostInfo.Home); remoteHome != "" {
+				spillDir = path.Join(remoteHome, ".sagittarius", "tmp", slug, "spill")
+			}
 		}
 	} else if tmpDir, tmpErr := storage.ProjectTmpDir(workspaceKey); tmpErr == nil {
 		spillDir = filepath.Join(tmpDir, "spill")
@@ -771,6 +775,10 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 	}
 
 	runnerInteractive := opts.Interactive && !opts.AutoDenyConfirmations
+	initialUserTurns := 0
+	if resumedRecord != nil {
+		initialUserTurns = agent.CountRecordUserTurns(resumedRecord.Messages)
+	}
 	runnerCfg := agent.RunnerConfig{
 		Runtime:               runtime,
 		Generator:             gen,
@@ -782,6 +790,7 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 		ApprovalMode:          approvalMode,
 		SessionRecorder:       sessRecorder,
 		InitialHistory:        initialHistory,
+		InitialUserTurns:      initialUserTurns,
 		InitialSessionGrants:  initialGrants,
 		InitialGoal:           initialGoal,
 		InitialGrill:          initialGrill,

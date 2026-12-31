@@ -128,18 +128,14 @@ func TestCapMessagesForSummarizerRuneSafety(t *testing.T) {
 
 func TestCapOversizedMessages(t *testing.T) {
 	t.Parallel()
-	tmpDir := t.TempDir()
 	largeText := strings.Repeat("large message content line\n", 500) // ~13500 chars, ~3375 tokens
 	history := []Message{
 		msg("user", largeText),
 		msg("model", "ok"),
 	}
 
-	// Target 100 tokens (well below the ~3375 tokens)
-	res, err := CapOversizedMessages(history, 100, EstimateTokens, tmpDir, "sess-123")
-	if err != nil {
-		t.Fatalf("CapOversizedMessages: %v", err)
-	}
+	mintedPath := "/remote/spill/sagittarius-spill-test123.log"
+	res := CapOversizedMessages(history, 100, EstimateTokens, func() string { return mintedPath })
 	if res.CappedCount == 0 {
 		t.Fatal("expected at least 1 message to be capped")
 	}
@@ -152,24 +148,52 @@ func TestCapOversizedMessages(t *testing.T) {
 	if !strings.Contains(cappedText, "Content too large.") {
 		t.Fatalf("expected 'Content too large.' in capped text: %s", cappedText)
 	}
+	if !strings.Contains(cappedText, "For full content see: "+mintedPath) {
+		t.Fatalf("expected minted spill path %q in capped text: %s", mintedPath, cappedText)
+	}
+	if len(res.Offloads) != 1 {
+		t.Fatalf("Offloads len = %d, want 1", len(res.Offloads))
+	}
+	if res.Offloads[0].Path != mintedPath || res.Offloads[0].Content != largeText {
+		t.Fatalf("unexpected offload entry: path=%q len=%d (want len=%d)",
+			res.Offloads[0].Path, len(res.Offloads[0].Content), len(largeText))
+	}
+	if _, err := os.Stat(mintedPath); !os.IsNotExist(err) {
+		t.Fatalf("CapOversizedMessages must be pure and not touch disk; Stat(%q) err=%v", mintedPath, err)
+	}
+}
 
-	// Verify offloaded file exists and has original full content
-	lines := strings.Split(cappedText, "\n")
-	var offloadPath string
-	for _, l := range lines {
-		if strings.Contains(l, "For full content see: ") {
-			offloadPath = strings.TrimPrefix(l, "Content too large. Showing first 800 and last 400 characters. For full content see: ")
-			break
-		}
+func TestCapOversizedMessagesWithoutSpillPathStillCaps(t *testing.T) {
+	t.Parallel()
+	largeText := strings.Repeat("large message content line\n", 500)
+	largeTool := Message{
+		Role: RoleUser,
+		Parts: []Part{{
+			FunctionResponse: &FunctionResponse{
+				Name:     "activate_skill",
+				CallID:   "call_skill_1",
+				Response: map[string]any{"output": largeText},
+			},
+		}},
 	}
-	if offloadPath == "" {
-		t.Fatalf("could not extract offload path from: %s", cappedText)
+	history := []Message{
+		msg("user", largeText),
+		largeTool,
 	}
-	contentBytes, err := os.ReadFile(offloadPath)
-	if err != nil {
-		t.Fatalf("read offload file %q: %v", offloadPath, err)
+
+	res := CapOversizedMessages(history, 100, EstimateTokens, nil)
+	if res.CappedCount != 2 {
+		t.Fatalf("CappedCount = %d, want 2", res.CappedCount)
 	}
-	if string(contentBytes) != largeText {
-		t.Fatalf("offload content mismatch: got %d bytes, want %d bytes", len(contentBytes), len(largeText))
+	if len(res.Offloads) != 0 {
+		t.Fatalf("Offloads = %d, want 0 when mintPath is nil", len(res.Offloads))
+	}
+	userCapped := res.NewHistory[0].Parts[0].Text
+	if !strings.Contains(userCapped, notRetainedMarkerNote) || strings.Contains(userCapped, "For full content see:") {
+		t.Fatalf("expected inline not-retained marker without file path, got: %s", userCapped)
+	}
+	toolCapped, _ := res.NewHistory[1].Parts[0].FunctionResponse.Response["output"].(string)
+	if !strings.Contains(toolCapped, notRetainedMarkerNote) || strings.Contains(toolCapped, "For full output see:") {
+		t.Fatalf("expected inline not-retained marker for tool output, got: %s", toolCapped)
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"github.com/undeadindustries/sagittarius/internal/contextmgmt"
 	"github.com/undeadindustries/sagittarius/internal/provider"
 	"github.com/undeadindustries/sagittarius/internal/session"
+	"github.com/undeadindustries/sagittarius/internal/tools"
 	"github.com/undeadindustries/sagittarius/internal/ui"
 )
 
@@ -77,14 +78,53 @@ func (r *Runner) prepareContext(ctx context.Context, out chan<- ui.StreamEvent) 
 	r.syncContextGauge()
 }
 
+func (r *Runner) attachContextManagerHooks(mgr *contextmgmt.Manager) {
+	if mgr == nil {
+		return
+	}
+	mgr.SetRequestOverheadFn(r.currentRequestOverhead)
+	if !mgr.HasSaveTruncated() {
+		mgr.SetSaveTruncatedFn(r.saveSpillOffload)
+	}
+}
+
+func (r *Runner) mintSpillOffloadPath() string {
+	return tools.NewSpillPath(r.spillDir)
+}
+
+func (r *Runner) flushPendingOffloads(offloads []contextmgmt.PendingOffload) {
+	if len(offloads) == 0 {
+		return
+	}
+	host := r.workspace.Host()
+	for _, item := range offloads {
+		if item.Path == "" {
+			continue
+		}
+		if err := tools.WriteSpillArtifact(host, item.Path, []byte(item.Content)); err != nil {
+			slog.Warn("context: write spill offload failed", "path", item.Path, "error", err)
+		}
+	}
+}
+
+func (r *Runner) saveSpillOffload(content, _ string) (string, error) {
+	p := r.mintSpillOffloadPath()
+	if p == "" {
+		return "", nil
+	}
+	if err := tools.WriteSpillArtifact(r.workspace.Host(), p, []byte(content)); err != nil {
+		slog.Warn("context: write compressed tool offload failed", "path", p, "error", err)
+		return "", nil
+	}
+	return p, nil
+}
+
 // SetContextManager swaps the active context manager. It is called after a
 // provider change so local-context defenses match the new wire format: a nil
 // manager (e.g. switching to openai-responses) makes context management a pure
 // pass-through.
 func (r *Runner) SetContextManager(mgr *contextmgmt.Manager) {
-	if mgr != nil {
-		mgr.SetRequestOverheadFn(r.currentRequestOverhead)
-	}
+	r.attachContextManagerHooks(mgr)
 	r.ctxMgrMu.Lock()
 	r.ctxMgr = mgr
 	r.ctxMgrMu.Unlock()
@@ -254,8 +294,9 @@ func (r *Runner) enforceRequestBudget(req *provider.GenerateRequest, out chan<- 
 	}
 
 	cappedCount := 0
+	var offloads []contextmgmt.PendingOffload
 	if res.NewTokenCount > target {
-		cappedCount = r.capOversizedHistoryLocked(target)
+		cappedCount, offloads = r.capOversizedHistoryLocked(target)
 		if cappedCount > 0 && r.sessionRecorder != nil {
 			r.sessionRecorder.RecordEvent("capping", map[string]any{
 				"capped_count":  cappedCount,
@@ -264,6 +305,8 @@ func (r *Runner) enforceRequestBudget(req *provider.GenerateRequest, out chan<- 
 		}
 	}
 	r.historyMu.Unlock()
+
+	r.flushPendingOffloads(offloads)
 
 	if res.DroppedCount == 0 && cappedCount == 0 {
 		return req
@@ -282,8 +325,10 @@ func (r *Runner) enforceRequestBudget(req *provider.GenerateRequest, out chan<- 
 		infoText = fmt.Sprintf("Context budget exceeded: dropped %d oldest message(s) and capped %d oversized message(s) to fit model window.", res.DroppedCount, cappedCount)
 	case res.DroppedCount > 0:
 		infoText = fmt.Sprintf(requestBudgetDroppedFmt, res.DroppedCount)
-	case cappedCount > 0:
+	case cappedCount > 0 && len(offloads) > 0:
 		infoText = fmt.Sprintf("Context budget exceeded: capped %d oversized message(s) with file offload to fit model window.", cappedCount)
+	case cappedCount > 0:
+		infoText = fmt.Sprintf("Context budget exceeded: capped %d oversized message(s) to fit model window.", cappedCount)
 	}
 
 	if out != nil && infoText != "" {
@@ -298,17 +343,14 @@ func (r *Runner) enforceRequestBudget(req *provider.GenerateRequest, out chan<- 
 
 // capOversizedHistoryLocked is the last budget rung, for when dropping whole
 // turns cannot fit the window because the current turn itself is too large.
-// It returns how many messages were capped. Callers must hold historyMu.
-func (r *Runner) capOversizedHistoryLocked(target int) int {
-	capRes, err := contextmgmt.CapOversizedMessages(r.history, target, r.estimateFn(), "", r.CurrentSessionID())
-	if err != nil {
-		slog.Warn("context: capping oversized messages failed", "target_tokens", target, "error", err)
-		return 0
-	}
+// It returns how many messages were capped and any pending spill offloads to
+// persist after releasing historyMu. Callers must hold historyMu.
+func (r *Runner) capOversizedHistoryLocked(target int) (int, []contextmgmt.PendingOffload) {
+	capRes := contextmgmt.CapOversizedMessages(r.history, target, r.estimateFn(), r.mintSpillOffloadPath)
 	if capRes.CappedCount > 0 {
 		r.history = capRes.NewHistory
 	}
-	return capRes.CappedCount
+	return capRes.CappedCount, capRes.Offloads
 }
 
 func (r *Runner) buildGenerateRequest() *provider.GenerateRequest {

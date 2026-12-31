@@ -808,6 +808,7 @@ body {
   position: relative;
   flex: 1 1 auto;
   min-height: 0;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
   isolation: isolate;
@@ -817,20 +818,29 @@ body {
   position: relative;
   flex: 1 1 auto;
   overflow-y: auto;
+  overflow-anchor: none;
   overscroll-behavior: contain;
+  contain: layout style;
   padding: 1rem 1.25rem;
   min-height: 0;
+}
+
+.sag-transcript.has-sticky-prompt {
+  padding-top: 4.1rem;
 }
 
 .sag-transcript.has-turn-rail {
   padding-inline-start: 2.35rem;
 }
 
-/* Sticky active-turn user prompt bar at top of conversation stage */
+/* Sticky active-turn user prompt bar overlaid at top of conversation stage so
+   1-line vs 2-line prompt changes never resize .sag-transcript mid-scroll. */
 .sag-sticky-prompt {
-  position: relative;
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
   z-index: 7;
-  flex: 0 0 auto;
   background-color: color-mix(in srgb, var(--sag-bg-elevated) 92%, transparent);
   backdrop-filter: blur(10px);
   border-bottom: 1px solid var(--sag-border);

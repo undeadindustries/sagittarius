@@ -61,6 +61,12 @@ export interface SessionViewState {
   /** Per-window client identifier so self-echo is suppressed without hiding pop-out or peer prompts. */
   selfClientId: string;
   latestSeq: number;
+  /** Latest sequence incorporated into a full transcript snapshot (applySnapshotToSession). */
+  snapshotSeq: number;
+  /** Latest sequence reflected in handle.status so status-only snapshots never advance latestSeq or regress status. */
+  statusSeq: number;
+  /** Out-of-order turn stream events dropped since the last full snapshot or turn_done. */
+  droppedStreamEvents: number;
   activeTurnId: string;
   completedTurnIds: Set<string>;
   showThinkingOverride: boolean | null;
@@ -456,6 +462,9 @@ export function createSessionState(handle: SessionHandle, selfClientId = ""): Se
     handle: { ...handle, status: cloneStatusSnapshot(handle.status) },
     selfClientId,
     latestSeq: handle.latestSeq,
+    snapshotSeq: handle.latestSeq,
+    statusSeq: 0,
+    droppedStreamEvents: 0,
     activeTurnId: "",
     completedTurnIds: new Set<string>(),
     showThinkingOverride: null,
@@ -631,6 +640,9 @@ export function applySnapshotToSession(
 ): SessionViewState {
   const next = createSessionState(snap.session, selfClientId || prev?.selfClientId || "");
   next.latestSeq = snap.latestSeq;
+  next.snapshotSeq = snap.latestSeq;
+  next.statusSeq = prev?.statusSeq ?? 0;
+  next.droppedStreamEvents = 0;
   const snapTurn = snap.activeTurn ?? "";
   // Keep ignoring a force-stopped turn only while the daemon still runs it;
   // once the snapshot shows it gone, its turn_done was missed, so forget it.
@@ -685,13 +697,19 @@ export function applySnapshotToSession(
 
 /**
  * Applies a status-only snapshot (omitTranscript) to an existing view: the
- * handle, sequence cursor, and pending prompts refresh while rows, scroll
- * position, and loaded history stay as they are.
+ * handle, status cursor, and pending prompts refresh while latestSeq, rows,
+ * scroll position, and loaded history stay untouched so in-flight stream
+ * events are never discarded as stale.
  */
 export function applyStatusSnapshot(state: SessionViewState, snap: SessionSnapshotResult): void {
+  if (snap.latestSeq > 0 && snap.latestSeq < state.statusSeq) {
+    return;
+  }
   syncHostStateTransition(state, snap.session.status.hostState);
   state.handle = { ...snap.session, status: cloneStatusSnapshot(snap.session.status) };
-  if (snap.latestSeq > state.latestSeq) state.latestSeq = snap.latestSeq;
+  if (snap.latestSeq > state.statusSeq) {
+    state.statusSeq = snap.latestSeq;
+  }
   state.pendingInteractions = snap.pending ? [...snap.pending] : [];
   if (state.activeTurnId && snap.activeTurn === state.activeTurnId && snap.activeTurnStartedAt) {
     const parsed = parseSnapshotTurnStartedAtMs(snap.activeTurnStartedAt, Date.now());
@@ -719,6 +737,7 @@ export function activateTurn(
     state.stepThinking = "";
     state.cancelRequestedAtMs = 0;
     state.lastTurnErrored = false;
+    state.droppedStreamEvents = 0;
   }
 }
 
@@ -737,6 +756,7 @@ export function abandonTurn(state: SessionViewState): boolean {
   state.lastTextDeltaAtMs = 0;
   state.stepThinking = "";
   state.cancelRequestedAtMs = 0;
+  state.droppedStreamEvents = 0;
   state.cancellingSubagentIds.clear();
   state.pendingInteractions = [];
   for (const item of state.items) {
@@ -871,6 +891,25 @@ export function applyDaemonEvent(
 
   if (ev.seq !== undefined && ev.seq > 0) {
     if (ev.seq <= state.latestSeq) {
+      // Events <= snapshotSeq are already baked into the full snapshot, and
+      // ev.seq === latestSeq is an exact duplicate delivery. Strictly in-between
+      // means a live event arrived out of order after a higher-seq event
+      // advanced latestSeq, so its stream payload was missed.
+      if (ev.seq > state.snapshotSeq && ev.seq < state.latestSeq) {
+        const isAbandoned = Boolean(ev.turnId && ev.turnId === state.abandonedTurnId);
+        if (!isAbandoned) {
+          if (ev.type === "turn_done") {
+            state.droppedStreamEvents = 0;
+            state.needsResync = true;
+            const sid = ev.sessionId || state.handle.sessionId;
+            if (sid) {
+              effects.resyncSessionId = sid;
+            }
+          } else if (isTurnStreamEvent(ev.type)) {
+            state.droppedStreamEvents++;
+          }
+        }
+      }
       return effects;
     }
     state.latestSeq = ev.seq;
@@ -1075,6 +1114,7 @@ export function applyDaemonEvent(
       state.historyTotal = 0;
       state.turnAnchors = [];
       state.lastTurnErrored = false;
+      state.droppedStreamEvents = 0;
       effects.scrollbackReset = true;
       break;
     }
@@ -1158,6 +1198,12 @@ export function applyDaemonEvent(
     }
     case "status": {
       if (ev.status) {
+        if (ev.seq !== undefined && ev.seq > 0 && ev.seq < state.statusSeq) {
+          break;
+        }
+        if (ev.seq !== undefined && ev.seq > state.statusSeq) {
+          state.statusSeq = ev.seq;
+        }
         syncHostStateTransition(state, ev.status.hostState);
         updateStatus(state.handle, ev.status);
         state.handle.isTeamLead = Boolean(ev.status.team || ev.status.mode === "team-lead");
@@ -1257,6 +1303,14 @@ export function applyDaemonEvent(
         }
       }
       trimSettledToolOutput(state);
+      if (state.droppedStreamEvents > 0) {
+        state.droppedStreamEvents = 0;
+        state.needsResync = true;
+        const sid = ev.sessionId || state.handle.sessionId;
+        if (sid) {
+          effects.resyncSessionId = sid;
+        }
+      }
       break;
     }
     case "open_dialog": {

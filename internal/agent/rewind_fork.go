@@ -95,6 +95,7 @@ func (r *Runner) RewindLastTurns(
 	defer r.turnActive.Store(false)
 
 	targetMsgID = strings.TrimSpace(targetMsgID)
+	effectiveTurn := targetTurn
 	var out RewindResult
 
 	if r.sessionRecorder != nil && r.sessionRecorder.LiveFilePath() != "" {
@@ -112,6 +113,7 @@ func (r *Runner) RewindLastTurns(
 		if err != nil {
 			return RewindResult{}, err
 		}
+		effectiveTurn = resolvedTurn
 		turnsBack := totalTurns - resolvedTurn + 1
 		if turnsBack > protocol.MaxRewindTurnsBack {
 			return RewindResult{}, fmt.Errorf(
@@ -132,6 +134,9 @@ func (r *Runner) RewindLastTurns(
 			return RewindResult{}, fmt.Errorf("rewind: reload trimmed session: %w", err)
 		}
 		r.ReplaceHistory(session.ConvertToProviderHistory(trimmed), trimmed.SessionGrants)
+		r.historyMu.Lock()
+		r.userTurnCount = effectiveTurn - 1
+		r.historyMu.Unlock()
 		r.SeedCalibrationFromRecord(trimmed)
 	} else {
 		// Unpersisted / memory-only session fallback.
@@ -155,15 +160,22 @@ func (r *Runner) RewindLastTurns(
 		out.PromptText = extractProviderUserText(hist[cutIdx])
 		out.TurnsRemoved = turnsBack
 		r.ReplaceHistory(hist[:cutIdx], nil)
+		r.historyMu.Lock()
+		r.userTurnCount = effectiveTurn - 1
+		r.historyMu.Unlock()
 	}
 
-	if undoFiles && r.snap != nil {
-		reverted, warnings, err := r.snap.UndoFromTurnBestEffort(targetTurn)
-		if err != nil {
-			out.UndoWarnings = append(out.UndoWarnings, err.Error())
+	if r.snap != nil {
+		if undoFiles {
+			reverted, warnings, err := r.snap.UndoFromTurnBestEffort(effectiveTurn)
+			if err != nil {
+				out.UndoWarnings = append(out.UndoWarnings, err.Error())
+			} else {
+				out.RevertedFiles = reverted
+				out.UndoWarnings = warnings
+			}
 		} else {
-			out.RevertedFiles = reverted
-			out.UndoWarnings = warnings
+			r.snap.DetachTurnsFrom(effectiveTurn)
 		}
 	}
 
@@ -256,13 +268,32 @@ func resolveRewindTarget(
 	return targetTurn, userIndices[targetTurn-1], nil
 }
 
+func isSlashOrQuestionText(text string) bool {
+	t := strings.TrimSpace(text)
+	return strings.HasPrefix(t, "/") || strings.HasPrefix(t, "?")
+}
+
+// CountRecordUserTurns returns the number of genuine 1-based user turns in a
+// persisted session record, matching transcript anchors and RewindLastTurns.
+func CountRecordUserTurns(msgs []session.MessageRecord) int {
+	return len(userTurnMessageIndices(msgs))
+}
+
+func isUserTurnProviderMessage(m provider.Message) bool {
+	if m.Role != provider.RoleUser || m.Origin == session.OriginHarness || messageIsOnlyFunctionResponses(m) {
+		return false
+	}
+	text := extractProviderUserText(m)
+	if isSlashOrQuestionText(text) {
+		return false
+	}
+	return text != "" || messageHasInlineData(m)
+}
+
 func providerUserTurnIndices(msgs []provider.Message) []int {
 	var out []int
 	for i, m := range msgs {
-		if m.Role != provider.RoleUser || messageIsOnlyFunctionResponses(m) {
-			continue
-		}
-		if extractProviderUserText(m) != "" || messageHasInlineData(m) {
+		if isUserTurnProviderMessage(m) {
 			out = append(out, i)
 		}
 	}

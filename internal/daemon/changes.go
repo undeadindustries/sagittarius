@@ -6,6 +6,7 @@ import (
 	"errors"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -376,6 +377,64 @@ func acquireChangesPathLocks(ms *managedSession, absPaths []string) (func(), err
 		return unlock, nil
 	}
 	return reg.LockPaths(absPaths), nil
+}
+
+// lockAndCheckUndoPaths enforces protected-path boundaries and acquires
+// per-path FileStateRegistry locks for /undo and session/rewind file reverts,
+// matching the sibling changes/* mutation handlers.
+func lockAndCheckUndoPaths(ms *managedSession, snap *snapshot.Manager, rels []string) (func(), error) {
+	if snap == nil || len(rels) == 0 {
+		return func() {}, nil
+	}
+	absPaths := make([]string, 0, len(rels))
+	for _, rel := range rels {
+		cleanPath, err := snapshot.CleanRel(rel)
+		if err != nil {
+			continue
+		}
+		abs := filepath.Join(snap.Root(), filepath.FromSlash(cleanPath))
+		if tools.IsProtectedEditPath(snap.Root(), abs, nil) {
+			return nil, &jsonrpc.RPCError{
+				Code:    protocol.ErrCodeFSProtected,
+				Message: "protected path cannot be modified",
+			}
+		}
+		absPaths = append(absPaths, abs)
+	}
+	return acquireChangesPathLocks(ms, absPaths)
+}
+
+func parseUndoCountArg(args string) int {
+	for tok := range strings.FieldsSeq(args) {
+		if tok == "--force" || tok == "-f" {
+			continue
+		}
+		if n, err := strconv.Atoi(tok); err == nil && n > 0 {
+			return n
+		}
+	}
+	return 1
+}
+
+// notifyDiskMutation records user writes on all workspace FileStateRegistry
+// instances and broadcasts files_changed across workspace sessions when a
+// server callback is wired, falling back to session-local emission in tests.
+func (ms *managedSession) notifyDiskMutation(relPaths []string) {
+	if len(relPaths) == 0 {
+		return
+	}
+	if ms.onDiskMutation != nil {
+		snapRoot := ""
+		if snap := ms.snapshotManager(); snap != nil {
+			snapRoot = snap.Root()
+		}
+		ms.onDiskMutation(ms, snapRoot, relPaths)
+		return
+	}
+	ms.emit(protocol.Event{
+		Type:  protocol.EventFilesChanged,
+		Paths: relPaths,
+	})
 }
 
 // notifyChangesDiskMutation records user writes on all live sessions sharing

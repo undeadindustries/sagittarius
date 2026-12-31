@@ -6942,6 +6942,9 @@
         "hostState": {
           "type": "string"
         },
+        "latestUndo": {
+          "$ref": "#/$defs/UndoTarget"
+        },
         "leasedBy": {
           "$ref": "#/$defs/TeamLeaseInfo"
         },
@@ -7824,6 +7827,24 @@
         "preview",
         "transcriptIndex",
         "turn"
+      ],
+      "type": "object"
+    },
+    "UndoTarget": {
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "turn": {
+          "type": "integer"
+        },
+        "turnLabel": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
       ],
       "type": "object"
     },

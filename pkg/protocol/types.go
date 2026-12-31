@@ -331,6 +331,15 @@ type SessionMetricsSnapshot struct {
 	TokensPerSec      float64 `json:"tokensPerSec,omitempty"`
 }
 
+// UndoTarget identifies the topmost unreviewed file edit that /undo would
+// revert, allowing UIs to scope and label undo affordances to the exact file
+// and turn instead of presenting an ambiguous session-wide Undo button.
+type UndoTarget struct {
+	Path      string `json:"path"`
+	Turn      int    `json:"turn,omitempty"`
+	TurnLabel string `json:"turnLabel,omitempty"`
+}
+
 // StatusSnapshot mirrors ui.StatusBar plus structured live session state over
 // the wire so GUI and remote clients never need to scrape display strings.
 type StatusSnapshot struct {
@@ -379,6 +388,10 @@ type StatusSnapshot struct {
 	// pending changes in the session's snapshot store, driving the right-panel
 	// Changes badge without issuing extra RPCs while collapsed.
 	PendingChangesCount *int `json:"pendingChangesCount,omitempty"`
+	// LatestUndo identifies the topmost pending file edit on the undo stack
+	// (path, 1-based turn ordinal, and prompt label) so clients can scope and
+	// label quick-undo affordances accurately.
+	LatestUndo *UndoTarget `json:"latestUndo,omitempty"`
 	// Pending holds configuration changes staged during an active turn to be
 	// applied atomically at the turn boundary before the next turn starts,
 	// keeping live StatusSnapshot fields truthful to the currently running turn.

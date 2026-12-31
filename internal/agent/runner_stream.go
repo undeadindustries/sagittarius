@@ -111,11 +111,14 @@ func (r *Runner) truncateHistoryForOverflow(req *provider.GenerateRequest, rawEs
 	if res.DroppedCount > 0 {
 		r.history = res.NewHistory
 	}
+	var offloads []contextmgmt.PendingOffload
 	if res.NewTokenCount > target {
-		r.capOversizedHistoryLocked(target)
+		_, offloads = r.capOversizedHistoryLocked(target)
 	}
 	compactedSnap := append([]provider.Message(nil), r.history...)
 	r.historyMu.Unlock()
+
+	r.flushPendingOffloads(offloads)
 
 	if r.sessionRecorder != nil {
 		evData := map[string]any{

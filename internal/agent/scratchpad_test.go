@@ -358,7 +358,6 @@ func TestScratchpadVisibilityInvariantAcrossLifecycle(t *testing.T) {
 
 	// Step 4: Run Masker with tiny thresholds — update_scratchpad must be exempt!
 	masker := &contextmgmt.Masker{
-		OutputDir:   t.TempDir(),
 		ExemptTools: contextmgmt.DefaultExemptTools(),
 	}
 	maskRes, err := masker.Mask(runner.History(), contextmgmt.ToolOutputMaskingConfig{

@@ -152,6 +152,13 @@ func (ms *managedSession) statusSnapshot() protocol.StatusSnapshot {
 				if sm := ms.eng.Runner.Snapshots(); sm != nil {
 					cnt := sm.PendingCount()
 					snap.PendingChangesCount = &cnt
+					if target, ok := sm.LatestUndoTarget(); ok {
+						snap.LatestUndo = &protocol.UndoTarget{
+							Path:      target.Path,
+							Turn:      target.Turn,
+							TurnLabel: target.TurnLabel,
+						}
+					}
 				}
 			}
 		}

@@ -2327,8 +2327,9 @@ func (s *Server) openManagedSession(ctx context.Context, p openManagedParams) (*
 			delete(s.sessions, deadID)
 			s.mu.Unlock()
 		},
-		onTurnEnd:    s.maybeDrainIdle,
-		allowNewTurn: s.checkCanStartTurn,
+		onTurnEnd:      s.maybeDrainIdle,
+		onDiskMutation: s.notifyChangesDiskMutation,
+		allowNewTurn:   s.checkCanStartTurn,
 		turnStartRLock: func() func() {
 			s.pathMigrateMu.RLock()
 			return s.pathMigrateMu.RUnlock

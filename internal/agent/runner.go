@@ -64,6 +64,10 @@ type RunnerConfig struct {
 	SessionRecorder *session.Recorder
 	// InitialHistory pre-populates the conversation from a resumed session.
 	InitialHistory []provider.Message
+	// InitialUserTurns seeds the canonical 1-based user turn count from the
+	// full uncompacted session record so snapshot turn ordinals stay aligned
+	// with transcript anchors even when InitialHistory was compacted.
+	InitialUserTurns int
 	// InitialSessionGrants pre-populates tools already approved for the session.
 	InitialSessionGrants []string
 	// Settings enables interaction-mode model routing. Nil disables mode overrides.
@@ -290,7 +294,11 @@ type Runner struct {
 	// deliberately separate from turnCounter, which drives the context-management
 	// cadence and resets whenever history is replaced: a hook script gating on
 	// "every Nth turn" needs a count that survives --resume and /chat resume.
-	hookTurnIndex   int
+	hookTurnIndex int
+	// userTurnCount is the canonical 1-based user turn ordinal aligned with
+	// transcript anchors and RewindLastTurns, unaffected by context compaction
+	// or harness-origin messages. Guarded by historyMu.
+	userTurnCount   int
 	state           State
 	stateMu         sync.RWMutex
 	lastRequest     *provider.GenerateRequest
@@ -717,11 +725,17 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 	if runner.newSubagentGenerator == nil {
 		runner.newSubagentGenerator = provider.NewContentGenerator
 	}
+	runner.attachContextManagerHooks(cfg.ContextManager)
 
 	// A resumed session has already had its first turn, so turn_index continues
 	// from the restored history and FirstTurn must not fire again.
-	if n := countUserTurns(history); n > 0 {
-		runner.hookTurnIndex = n
+	initialTurns := cfg.InitialUserTurns
+	if initialTurns <= 0 {
+		initialTurns = countUserTurns(history)
+	}
+	if initialTurns > 0 {
+		runner.hookTurnIndex = initialTurns
+		runner.userTurnCount = initialTurns
 		runner.firstTurnOnce.Do(func() {})
 	}
 

@@ -177,6 +177,7 @@ func (r *Runner) RunTurnParts(ctx context.Context, promptIn ui.Prompt) (<-chan u
 			parts = append(parts, provider.Part{Text: notice})
 		}
 	}
+	isGenuineTurn := promptIn.Origin != session.OriginHarness && !isSlashOrQuestionText(userInput)
 	r.historyMu.Lock()
 	r.turnStartHistoryIdx = len(r.history)
 	r.history = append(r.history, provider.Message{
@@ -184,10 +185,14 @@ func (r *Runner) RunTurnParts(ctx context.Context, promptIn ui.Prompt) (<-chan u
 		Origin: promptIn.Origin,
 		Parts:  parts,
 	})
-	turnNum := countUserTurns(r.history)
+	turnNum := 0
+	if isGenuineTurn {
+		r.userTurnCount++
+		turnNum = r.userTurnCount
+	}
 	r.hookTurnIndex++
 	r.historyMu.Unlock()
-	if !r.isSubagent() && r.snap != nil {
+	if isGenuineTurn && !r.isSubagent() && r.snap != nil {
 		r.snap.BeginTurn(turnNum, userInput)
 	}
 	if r.sessionRecorder != nil {

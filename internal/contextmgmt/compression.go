@@ -90,16 +90,14 @@ type Compressor struct {
 	Estimate EstimateFn
 	// CountRequestTokens overrides the post-compression token counter.
 	CountRequestTokens func([]Part) int
-	// SaveTruncated offloads a truncated tool output and returns its file path.
-	SaveTruncated func(content, toolName string, id int) (string, error)
-	// OutputDir is the base directory used by the default SaveTruncated.
-	OutputDir string
+	// SaveTruncated offloads a truncated tool output and returns its workspace-readable
+	// spill path. When nil (or when it returns an empty path), truncation still
+	// applies using an inline "not retained" note instead of a dangling file path.
+	SaveTruncated func(content, toolName string) (string, error)
 	// TruncateThreshold is the char budget for budget truncation (default 40000).
 	TruncateThreshold int
 	// CompressionPrompt is the summarizer system instruction.
 	CompressionPrompt string
-
-	nextTruncationID int
 }
 
 // CompressOptions configures a single Compress call.
@@ -404,12 +402,15 @@ func (c *Compressor) truncateHistoryToBudget(history []Message) ([]Message, erro
 }
 
 func (c *Compressor) truncatePart(part Part, contentStr string, estimate EstimateFn) (Part, int, error) {
-	c.nextTruncationID++
-	outputFile, err := c.saveTruncated()(contentStr, part.FunctionResponse.Name, c.nextTruncationID)
-	if err != nil {
-		return Part{}, 0, err
+	var outputFile string
+	if c.SaveTruncated != nil {
+		var err error
+		outputFile, err = c.SaveTruncated(contentStr, part.FunctionResponse.Name)
+		if err != nil {
+			return Part{}, 0, err
+		}
 	}
-	truncatedMessage := formatTruncatedToolOutput(contentStr, outputFile, c.truncateThreshold())
+	truncatedMessage := formatTruncatedToolOutput(contentStr, strings.TrimSpace(outputFile), c.truncateThreshold())
 	truncatedPart := Part{FunctionResponse: &FunctionResponse{
 		Name:     part.FunctionResponse.Name,
 		CallID:   part.FunctionResponse.CallID,
@@ -437,17 +438,6 @@ func (c *Compressor) truncateThreshold() int {
 		return c.TruncateThreshold
 	}
 	return DefaultTruncateToolOutputThreshold
-}
-
-func (c *Compressor) saveTruncated() func(content, toolName string, id int) (string, error) {
-	if c.SaveTruncated != nil {
-		return c.SaveTruncated
-	}
-	return c.defaultSaveTruncated
-}
-
-func (c *Compressor) defaultSaveTruncated(content, toolName string, id int) (string, error) {
-	return WriteOffloadFile(c.OutputDir, "", fmt.Sprintf("%s_%d", toolName, id), content)
 }
 
 // FindCompressSplitPoint returns the index of the oldest item to keep when
@@ -550,9 +540,15 @@ func formatTruncatedToolOutput(contentStr, outputFile string, maxChars int) stri
 	head := contentStr[:headChars]
 	tail := contentStr[len(contentStr)-tailChars:]
 	omitted := len(contentStr) - headChars - tailChars
+	if outputFile != "" {
+		return fmt.Sprintf(
+			"Output too large. Showing first %s and last %s characters. For full output see: %s\n%s\n\n... [%s characters omitted] ...\n\n%s",
+			withThousands(headChars), withThousands(tailChars), outputFile, head, withThousands(omitted), tail,
+		)
+	}
 	return fmt.Sprintf(
-		"Output too large. Showing first %s and last %s characters. For full output see: %s\n%s\n\n... [%s characters omitted] ...\n\n%s",
-		withThousands(headChars), withThousands(tailChars), outputFile, head, withThousands(omitted), tail,
+		"Output too large. Showing first %s and last %s characters (%s).\n%s\n\n... [%s characters omitted] ...\n\n%s",
+		withThousands(headChars), withThousands(tailChars), notRetainedMarkerNote, head, withThousands(omitted), tail,
 	)
 }
 

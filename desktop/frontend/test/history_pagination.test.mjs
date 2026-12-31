@@ -185,6 +185,71 @@ test("applyStatusSnapshot refreshes the handle without touching rows", () => {
   assert.equal(state.historyStart, 50);
 });
 
+test("applyStatusSnapshot with higher latestSeq mid-stream does not drop later text deltas", () => {
+  const state = applySnapshotToSession(undefined, {
+    session: handle(),
+    latestSeq: 10,
+    activeTurn: "turn-live",
+    transcript: userEntries(0, 1),
+    transcriptStart: 0,
+    totalTranscript: 1,
+  });
+
+  applyDaemonEvent(state, { sessionId: "s-1", seq: 11, turnId: "turn-live", type: "text", text: "| Col A | Col B |\n" });
+
+  // Simulate settings_changed status-only snapshot arriving while seq 12..15 are still in flight.
+  applyStatusSnapshot(state, {
+    session: handle({ status: { mode: "agent", showThinking: true } }),
+    latestSeq: 15,
+    activeTurn: "turn-live",
+  });
+  assert.equal(state.latestSeq, 11, "status-only snapshot must not advance stream latestSeq");
+
+  applyDaemonEvent(state, { sessionId: "s-1", seq: 12, turnId: "turn-live", type: "text", text: "| --- | --- |\n" });
+  // Older status event (seq 13 < statusSeq 15) must not regress showThinking back to false.
+  applyDaemonEvent(state, { sessionId: "s-1", seq: 13, turnId: "turn-live", type: "status", status: { mode: "plan", showThinking: false } });
+  assert.equal(state.handle.status.mode, "agent");
+  assert.equal(state.handle.status.showThinking, true);
+
+  applyDaemonEvent(state, { sessionId: "s-1", seq: 14, turnId: "turn-live", type: "text", text: "| 1 | ok |\n" });
+  applyDaemonEvent(state, { sessionId: "s-1", seq: 15, turnId: "turn-live", type: "text", text: "Would you like me to check?" });
+  const doneEffects = applyDaemonEvent(state, { sessionId: "s-1", seq: 16, turnId: "turn-live", type: "turn_done" });
+
+  const asst = state.items.find((it) => it.kind === "assistant");
+  assert.ok(asst);
+  assert.equal(
+    asst.text,
+    "| Col A | Col B |\n| --- | --- |\n| 1 | ok |\nWould you like me to check?",
+  );
+  assert.equal(doneEffects.resyncSessionId, undefined);
+});
+
+test("out-of-order dropped stream event triggers resync on turn_done while snapshot dedup does not", () => {
+  const state = applySnapshotToSession(undefined, {
+    session: handle(),
+    latestSeq: 20,
+    activeTurn: "turn-dedup",
+    transcript: userEntries(0, 2),
+    transcriptStart: 0,
+    totalTranscript: 2,
+  });
+
+  // Benign replay/dedup at <= snapshotSeq (20) and exact duplicate at latestSeq (21) must NOT resync.
+  applyDaemonEvent(state, { sessionId: "s-1", seq: 19, turnId: "turn-dedup", type: "text", text: "already in snapshot" });
+  applyDaemonEvent(state, { sessionId: "s-1", seq: 20, turnId: "turn-dedup", type: "text", text: "also in snapshot" });
+  applyDaemonEvent(state, { sessionId: "s-1", seq: 21, turnId: "turn-dedup", type: "text", text: "live chunk" });
+  applyDaemonEvent(state, { sessionId: "s-1", seq: 21, turnId: "turn-dedup", type: "text", text: "live chunk" });
+  const cleanDone = applyDaemonEvent(state, { sessionId: "s-1", seq: 22, turnId: "turn-dedup", type: "turn_done" });
+  assert.equal(cleanDone.resyncSessionId, undefined);
+
+  // Now simulate an out-of-order live gap: seq 24 arrives before seq 23.
+  applyDaemonEvent(state, { sessionId: "s-1", seq: 24, turnId: "turn-gap", type: "text", text: "tail" });
+  applyDaemonEvent(state, { sessionId: "s-1", seq: 23, turnId: "turn-gap", type: "text", text: "missed head" });
+  const gapDone = applyDaemonEvent(state, { sessionId: "s-1", seq: 25, turnId: "turn-gap", type: "turn_done" });
+  assert.equal(gapDone.resyncSessionId, "s-1");
+  assert.equal(state.needsResync, true);
+});
+
 test("scrollback_reset clears the history window", () => {
   const state = applySnapshotToSession(undefined, {
     session: handle(),

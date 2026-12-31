@@ -34,6 +34,7 @@ type mockHooks struct {
 	rebuildLabel  string
 	rebuildModel  string
 	workDir       string
+	host          tools.Host
 	lastAssistant string
 	lastBtw       string
 	lastUITheme   string
@@ -337,7 +338,12 @@ func (m *mockHooks) CurrentHistory() ([]provider.Message, error) {
 
 func (m *mockHooks) WorkDir() string { return m.workDir }
 
-func (m *mockHooks) WorkspaceHost() tools.Host { return tools.LocalHost{} }
+func (m *mockHooks) WorkspaceHost() tools.Host {
+	if m.host != nil {
+		return m.host
+	}
+	return tools.LocalHost{}
+}
 
 func (m *mockHooks) SaveCheckpoint(tag string, overwrite bool) (string, error) {
 	m.savedTag = tag

@@ -112,7 +112,6 @@ func TestRunnerSwapsContextManager(t *testing.T) {
 		ContextLimit:             20_000,
 		MaskingEnabled:           true,
 		MaskingProtectLatestTurn: true,
-		OutputDir:                t.TempDir(),
 	})
 
 	runner.history = cloneMessages(history)

@@ -79,6 +79,7 @@ type managedSession struct {
 	beforeTurnHook func(sessionID string)
 	onSessionDead  func(sessionID string)
 	onTurnEnd      func()
+	onDiskMutation func(ms *managedSession, snapRoot string, relPaths []string)
 	allowNewTurn   func() error
 	turnStartRLock func() func()
 	warmupDone     chan struct{}
@@ -162,6 +163,7 @@ type sessionParams struct {
 	beforeTurnHook  func(sessionID string)
 	onSessionDead   func(sessionID string)
 	onTurnEnd       func()
+	onDiskMutation  func(ms *managedSession, snapRoot string, relPaths []string)
 	allowNewTurn    func() error
 	turnStartRLock  func() func()
 }
@@ -196,6 +198,7 @@ func newManagedSession(p sessionParams) *managedSession {
 		beforeTurnHook:  p.beforeTurnHook,
 		onSessionDead:   p.onSessionDead,
 		onTurnEnd:       p.onTurnEnd,
+		onDiskMutation:  p.onDiskMutation,
 		allowNewTurn:    p.allowNewTurn,
 		turnStartRLock:  p.turnStartRLock,
 		ring:            newEventRing(p.ringMaxEvents, p.ringMaxBytes),
@@ -609,6 +612,16 @@ func (ms *managedSession) RewindSession(
 	if err := ms.canStartTurnLocked(); err != nil {
 		return protocol.SessionRewindResult{}, err
 	}
+	if p.UndoFiles {
+		if snap := ms.snapshotManager(); snap != nil {
+			fromTurn := max(1, p.TargetTurn-protocol.MaxRewindTurnsBack)
+			unlock, lockErr := lockAndCheckUndoPaths(ms, snap, snap.TurnPathsFrom(fromTurn))
+			if lockErr != nil {
+				return protocol.SessionRewindResult{}, lockErr
+			}
+			defer unlock()
+		}
+	}
 	res, err := ms.eng.Runner.RewindLastTurns(p.TargetTurn, p.TargetMessageID, p.UndoFiles)
 	if err != nil {
 		return protocol.SessionRewindResult{}, &jsonrpc.RPCError{
@@ -621,10 +634,7 @@ func (ms *managedSession) RewindSession(
 		ms.team.ClearPausedState(ms)
 	}
 	if len(res.RevertedFiles) > 0 {
-		ms.emit(protocol.Event{
-			Type:  protocol.EventFilesChanged,
-			Paths: res.RevertedFiles,
-		})
+		ms.notifyDiskMutation(res.RevertedFiles)
 	}
 	ms.emitCurrentStatus()
 	return protocol.SessionRewindResult{
@@ -669,15 +679,10 @@ func (ms *managedSession) emit(ev protocol.Event) protocol.Event {
 	ev.SessionID = ms.id
 	sequenced := ms.ring.Append(ev)
 	ms.lastActive.Store(time.Now().UnixNano())
-	subs := make([]*subscriber, 0, len(ms.subs))
 	for _, sub := range ms.subs {
-		subs = append(subs, sub)
-	}
-	ms.mu.Unlock()
-
-	for _, sub := range subs {
 		sub.Enqueue(sequenced)
 	}
+	ms.mu.Unlock()
 	return sequenced
 }
 
@@ -1962,6 +1967,16 @@ func (ms *managedSession) InvokeOperation(ctx context.Context, path []string, ar
 	if err := opCtx.Err(); err != nil {
 		return protocol.OpsInvokeResult{}, err
 	}
+	if len(path) > 0 && strings.EqualFold(strings.TrimSpace(path[0]), "undo") {
+		if snap := ms.snapshotManager(); snap != nil {
+			n := parseUndoCountArg(args)
+			unlock, lockErr := lockAndCheckUndoPaths(ms, snap, snap.TopUndoPaths(n))
+			if lockErr != nil {
+				return protocol.OpsInvokeResult{}, lockErr
+			}
+			defer unlock()
+		}
+	}
 	prevMode := ms.eng.Runner.InteractionMode()
 	res := ms.app.InvokeOperation(opCtx, path, args)
 	if res.Handled && len(path) > 0 && strings.EqualFold(strings.TrimSpace(path[0]), "clear") && ms.team != nil {
@@ -2008,7 +2023,7 @@ func (ms *managedSession) InvokeOperation(ctx context.Context, path []string, ar
 		ms.emit(protocol.Event{Type: protocol.EventInfo, Text: out.Messages + "\n"})
 	}
 	if len(res.ChangedPaths) > 0 {
-		ms.emit(protocol.Event{Type: protocol.EventFilesChanged, Paths: res.ChangedPaths})
+		ms.notifyDiskMutation(res.ChangedPaths)
 	}
 	if res.SubmitPrompt != "" {
 		if ms.team != nil {

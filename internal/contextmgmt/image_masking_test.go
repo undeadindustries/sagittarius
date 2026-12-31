@@ -132,10 +132,7 @@ func TestSummarizerAndCapOversizedMessagesEvictToolImages(t *testing.T) {
 
 	// 2. CapOversizedMessages must evict FunctionResponse.Images when over targetTokens
 	// even though the JSON response text is < 4000 chars.
-	capRes, err := CapOversizedMessages([]Message{imgMsg}, 100, EstimateTokens, t.TempDir(), "sess1")
-	if err != nil {
-		t.Fatalf("CapOversizedMessages: %v", err)
-	}
+	capRes := CapOversizedMessages([]Message{imgMsg}, 100, EstimateTokens, nil)
 	if capRes.CappedCount != 1 {
 		t.Fatalf("CappedCount = %d, want 1", capRes.CappedCount)
 	}

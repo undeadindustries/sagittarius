@@ -2,12 +2,16 @@ package slash_test
 
 import (
 	"context"
+	"fmt"
+	"io/fs"
 	"os"
+	stdpath "path"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/undeadindustries/sagittarius/internal/slash"
+	"github.com/undeadindustries/sagittarius/internal/tools"
 )
 
 func TestChatRegistered(t *testing.T) {
@@ -200,6 +204,75 @@ func TestChatShareMarkdown(t *testing.T) {
 	}
 	if !strings.Contains(string(data), "# Conversation") {
 		t.Fatalf("share file missing header:\n%s", data)
+	}
+}
+
+type mappedSlashHost struct {
+	tools.LocalHost
+	backingDir string
+}
+
+func (h *mappedSlashHost) mapPath(p string) (string, error) {
+	clean := stdpath.Clean(p)
+	if !strings.HasPrefix(clean, "/remote/") {
+		return "", fmt.Errorf("%w: %s", fs.ErrPermission, p)
+	}
+	rel := strings.TrimPrefix(clean, "/remote/")
+	return filepath.Join(h.backingDir, filepath.FromSlash(rel)), nil
+}
+
+func (h *mappedSlashHost) Stat(p string) (fs.FileInfo, error) {
+	real, err := h.mapPath(p)
+	if err != nil {
+		return nil, err
+	}
+	return os.Stat(real)
+}
+
+func (h *mappedSlashHost) WriteFile(p string, data []byte, perm fs.FileMode) error {
+	real, err := h.mapPath(p)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(real, data, perm)
+}
+
+func TestChatShareRemoteWorkspaceHostAndCollisionGuard(t *testing.T) {
+	t.Parallel()
+	deps, _, hooks := testDeps(t, nil)
+	backing := t.TempDir()
+	remoteRoot := "/remote/home/rob/src/benchmarks"
+	if err := os.MkdirAll(filepath.Join(backing, "home", "rob", "src", "benchmarks"), 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	fakeHost := &mappedSlashHost{backingDir: backing}
+	hooks.workDir = remoteRoot
+	hooks.host = fakeHost
+
+	p := slash.NewProcessor()
+	res := p.Process(context.Background(), "/chat share export.md", deps)
+	if res.Err != nil {
+		t.Fatalf("unexpected error on remote /chat share: %v", res.Err)
+	}
+	realOut := filepath.Join(backing, "home", "rob", "src", "benchmarks", "export.md")
+	data, err := os.ReadFile(realOut)
+	if err != nil {
+		t.Fatalf("expected remote share file at %s: %v", realOut, err)
+	}
+	if !strings.Contains(string(data), "# Conversation") {
+		t.Fatalf("share file missing header:\n%s", data)
+	}
+
+	// Duplicate explicit filename must refuse to overwrite existing file.
+	dup := p.Process(context.Background(), "/chat share export.md", deps)
+	if dup.Err == nil || !strings.Contains(dup.Err.Error(), "already exists") {
+		t.Fatalf("expected collision error on duplicate /chat share, got %v", dup.Err)
+	}
+
+	// Traversal outside remote workspace must be rejected.
+	esc := p.Process(context.Background(), "/chat share ../outside.md", deps)
+	if esc.Err == nil || !strings.Contains(esc.Err.Error(), "outside the workspace") {
+		t.Fatalf("expected confinement error on ../outside.md, got %v", esc.Err)
 	}
 }
 

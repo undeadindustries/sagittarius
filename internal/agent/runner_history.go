@@ -273,6 +273,7 @@ func (r *Runner) ClearHistory() {
 	r.history = r.history[:0]
 	r.turnCounter = 0
 	r.hookTurnIndex = 0
+	r.userTurnCount = 0
 	r.resetSubagentAttempts()
 	r.prefixDet.reset()
 	r.metrics.resetCacheBreaks()
@@ -380,6 +381,7 @@ func (r *Runner) ReplaceHistory(h []provider.Message, grants []string) {
 	r.turnCounter = 0
 	turns := countUserTurns(r.history)
 	r.hookTurnIndex = turns
+	r.userTurnCount = turns
 	r.historyMu.Unlock()
 	if turns > 0 {
 		r.firstTurnOnce.Do(func() {})

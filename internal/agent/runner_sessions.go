@@ -171,20 +171,14 @@ func (r *Runner) TurnCounter() int {
 	return r.hookTurnIndex
 }
 
-// countUserTurns counts genuine user prompts in history. Tool results are also
-// recorded with the user role, so a message whose parts are all function
-// responses is not a turn.
+// countUserTurns counts genuine user prompts in history, matching the same
+// criteria used by transcript anchors and RewindLastTurns (excluding tool
+// responses, harness-origin nudges, and slash/question control inputs).
 func countUserTurns(h []provider.Message) int {
 	n := 0
 	for _, m := range h {
-		if m.Role != provider.RoleUser {
-			continue
-		}
-		for _, p := range m.Parts {
-			if p.FunctionResponse == nil {
-				n++
-				break
-			}
+		if isUserTurnProviderMessage(m) {
+			n++
 		}
 	}
 	return n

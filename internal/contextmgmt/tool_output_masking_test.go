@@ -1,8 +1,6 @@
 package contextmgmt
 
 import (
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -56,7 +54,6 @@ func newMasker(t *testing.T, estimate EstimateFn) *Masker {
 	t.Helper()
 	return &Masker{
 		Estimate:      estimate,
-		OutputDir:     t.TempDir(),
 		ExemptTools:   DefaultExemptTools(),
 		ShellToolName: shellTool,
 	}
@@ -290,10 +287,6 @@ func TestMaskSkipsWhenMaskingInflates(t *testing.T) {
 	if res.MaskedCount != 0 {
 		t.Errorf("MaskedCount = %d, want 0", res.MaskedCount)
 	}
-	entries, err := os.ReadDir(filepath.Join(m.OutputDir, ToolOutputsDir))
-	if err == nil && len(entries) > 0 {
-		t.Errorf("expected no orphaned offload files when saved <= 0, found %d", len(entries))
-	}
 }
 
 func TestMaskAlreadyMaskedExcludedFromPrunableAndProtectionWindow(t *testing.T) {
@@ -348,11 +341,8 @@ func TestMaskNeverMasksExemptTools(t *testing.T) {
 	if !strings.Contains(outResponse(res.NewHistory[1]), MaskingIndicatorTag) {
 		t.Errorf("bulky_tool should be masked")
 	}
-	if strings.Contains(outResponse(res.NewHistory[1]), ToolOutputsDir) {
-		t.Errorf("masked output should not dangle a temp %s path: %s", ToolOutputsDir, outResponse(res.NewHistory[1]))
-	}
-	if entries, err := os.ReadDir(filepath.Join(m.OutputDir, ToolOutputsDir)); err == nil && len(entries) > 0 {
-		t.Errorf("expected Mask not to write unused offload files, found %d", len(entries))
+	if strings.Contains(outResponse(res.NewHistory[1]), "tool-outputs") {
+		t.Errorf("masked output should not dangle a temp tool-outputs path: %s", outResponse(res.NewHistory[1]))
 	}
 }
 

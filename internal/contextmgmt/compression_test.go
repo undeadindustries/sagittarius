@@ -2,7 +2,9 @@ package contextmgmt
 
 import (
 	"context"
+	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -482,7 +484,15 @@ func TestCompressTruncatesOversizedToolResponses(t *testing.T) {
 	dir := t.TempDir()
 	q := &queuedSummarizer{responses: []string{"Initial", "Verified"}}
 	c := newCompressor(q)
-	c.OutputDir = dir
+	savedFiles := 0
+	c.SaveTruncated = func(content, toolName string) (string, error) {
+		savedFiles++
+		outPath := filepath.Join(dir, fmt.Sprintf("sagittarius-spill-%s-%d.log", toolName, savedFiles))
+		if err := os.WriteFile(outPath, []byte(content), 0o600); err != nil {
+			return "", err
+		}
+		return outPath, nil
+	}
 	c.TruncateThreshold = DefaultTruncateToolOutputThreshold
 
 	large := strings.Repeat("a", 170_000)
@@ -520,9 +530,40 @@ func TestCompressTruncatesOversizedToolResponses(t *testing.T) {
 			}
 		}
 	}
-	entries, derr := os.ReadDir(dirJoin(dir))
+	entries, derr := os.ReadDir(dir)
 	if derr != nil || len(entries) == 0 {
-		t.Errorf("expected offload file in %s (err=%v, files=%d)", dirJoin(dir), derr, len(entries))
+		t.Errorf("expected offload file in %s (err=%v, files=%d)", dir, derr, len(entries))
+	}
+}
+
+func TestCompressorNilSaveTruncatedUsesNotRetainedMarker(t *testing.T) {
+	t.Parallel()
+	q := &queuedSummarizer{responses: []string{"Initial", "Verified"}}
+	c := newCompressor(q)
+	c.TruncateThreshold = DefaultTruncateToolOutputThreshold
+
+	large := strings.Repeat("b", 170_000)
+	firstGrep := grepMsg(large)
+	firstGrep.Parts[0].FunctionResponse.CallID = "call_grep_nil_saver"
+	history := []Message{
+		msg("user", "old msg"),
+		msg("model", "old resp"),
+		msg("user", "msg 1"),
+		firstGrep,
+		msg("model", "resp 2"),
+		firstGrep,
+	}
+	res, err := c.Compress(context.Background(), CompressOptions{
+		History: history, Force: true, OriginalTokenCount: 600_000, Threshold: 0.5, EffectiveLimit: 1_000_000, PreserveFraction: 0.3,
+	})
+	if err != nil {
+		t.Fatalf("Compress: %v", err)
+	}
+	if !historyContains(res.NewHistory, notRetainedMarkerNote) {
+		t.Fatalf("expected %q in compressed history when SaveTruncated is nil", notRetainedMarkerNote)
+	}
+	if historyContains(res.NewHistory, "For full output see:") {
+		t.Fatal("compressed history must not reference an offload path when SaveTruncated is nil")
 	}
 }
 
@@ -540,10 +581,6 @@ func historyContains(history []Message, substr string) bool {
 		}
 	}
 	return false
-}
-
-func dirJoin(base string) string {
-	return base + string(os.PathSeparator) + ToolOutputsDir
 }
 
 func TestCompressCapsKeptTailToBudgetAndPreservesPairs(t *testing.T) {
@@ -584,7 +621,6 @@ func TestCompressCapsKeptTailToBudgetAndPreservesPairs(t *testing.T) {
 	}
 	c := &Compressor{
 		Summarize:         q.fn,
-		OutputDir:         t.TempDir(),
 		CompressionPrompt: DefaultCompressionPrompt,
 	}
 
@@ -640,7 +676,6 @@ func TestCompressTruncatesWhenPostCompressExceedsTarget(t *testing.T) {
 	q := &queuedSummarizer{responses: []string{bigSnap, bigSnap}}
 	c := &Compressor{
 		Summarize:         q.fn,
-		OutputDir:         t.TempDir(),
 		CompressionPrompt: DefaultCompressionPrompt,
 	}
 

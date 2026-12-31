@@ -44,11 +44,9 @@ func (r *Runner) newEvaluatorRunner(ctx context.Context) (*Runner, error) {
 	}
 
 	subID := uuid.New().String()
-	outputDir, _ := session.ChatsDir(r.workspace.Root())
 	ctxMgr := contextmgmt.NewManager(contextmgmt.ManagerConfig{
 		Enabled:   true,
 		SessionID: subID,
-		OutputDir: outputDir,
 	})
 
 	var rec *session.Recorder

@@ -493,7 +493,7 @@ func (m *Manager) Reject(rel string, hunkIDs []string, ifHash string) (RejectRes
 	}
 
 	// Off-lock disk verification and atomic write/remove.
-	abs := filepath.Join(m.root, filepath.FromSlash(clean))
+	abs := joinRootRel(m.root, clean)
 	curContent, curExisted, err := m.readExactForConflict(abs)
 	if err != nil {
 		return RejectResult{}, err
@@ -514,11 +514,16 @@ func (m *Manager) Reject(rel string, hunkIDs []string, ifHash string) (RejectRes
 		latestSeq = m.latestSeqForLocked(clean)
 		_ = latestSeq
 	}
+	rejectTurn := m.latestWriteTurnForLocked(clean)
+	if rejectTurn == 0 {
+		rejectTurn = m.currentTurn
+	}
 	m.seq++
 	rec := change{
 		Kind:         recordKindReject,
 		Rel:          clean,
 		Tool:         "reject",
+		Turn:         rejectTurn,
 		Before:       curContent,
 		After:        targetContent,
 		Existed:      curExisted,
@@ -606,7 +611,7 @@ func (m *Manager) RejectTurn(turn int) (RejectResult, error) {
 		}
 		plans = append(plans, filePlan{
 			rel:           st.rel,
-			abs:           filepath.Join(m.root, filepath.FromSlash(st.rel)),
+			abs:           joinRootRel(m.root, st.rel),
 			expectContent: expContent,
 			expectExisted: expExisted,
 			targetContent: st.before,
@@ -659,6 +664,7 @@ func (m *Manager) RejectTurn(turn int) (RejectResult, error) {
 			Kind:         recordKindReject,
 			Rel:          p.rel,
 			Tool:         "reject",
+			Turn:         turn,
 			Before:       p.expectContent,
 			After:        p.targetContent,
 			Existed:      p.expectExisted,
@@ -875,7 +881,7 @@ func (m *Manager) UndoSeq(expectTopSeq, count int) ([]string, error) {
 			continue
 		}
 		seenVerify[c.Rel] = struct{}{}
-		abs := filepath.Join(m.root, filepath.FromSlash(c.Rel))
+		abs := joinRootRel(m.root, c.Rel)
 		if err := m.verifyUnmodifiedSinceWrite(abs, c); err != nil {
 			return nil, fmt.Errorf("%s (%w)", c.Rel, err)
 		}
@@ -884,11 +890,11 @@ func (m *Manager) UndoSeq(expectTopSeq, count int) ([]string, error) {
 	// Phase 3 (off-lock): restore files in LIFO order with rollback on failure.
 	var applied []change
 	for _, c := range batch {
-		abs := filepath.Join(m.root, filepath.FromSlash(c.Rel))
+		abs := joinRootRel(m.root, c.Rel)
 		if err := m.writeOrRemove(abs, c.Before, c.Existed); err != nil {
 			for i := len(applied) - 1; i >= 0; i-- {
 				prev := applied[i]
-				prevAbs := filepath.Join(m.root, filepath.FromSlash(prev.Rel))
+				prevAbs := joinRootRel(m.root, prev.Rel)
 				_ = m.writeOrRemove(prevAbs, prev.After, changeAfterExisted(prev))
 			}
 			return nil, fmt.Errorf("undo %s: %w", c.Rel, err)
@@ -975,6 +981,15 @@ func (m *Manager) latestSeqForLocked(rel string) int {
 	for i := len(m.stack) - 1; i >= 0; i-- {
 		if m.stack[i].Rel == rel {
 			return m.stack[i].Seq
+		}
+	}
+	return 0
+}
+
+func (m *Manager) latestWriteTurnForLocked(rel string) int {
+	for i := len(m.stack) - 1; i >= 0; i-- {
+		if m.stack[i].Rel == rel && m.stack[i].Kind == recordKindWrite && m.stack[i].Turn > 0 {
+			return m.stack[i].Turn
 		}
 	}
 	return 0
@@ -1107,7 +1122,7 @@ func (m *Manager) writeOrRemove(abs, content string, existed bool) error {
 		}
 		return nil
 	}
-	if err := m.fs.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+	if err := m.fs.MkdirAll(dirForRoot(m.root, abs), 0o755); err != nil {
 		return err
 	}
 	perm := fs.FileMode(0o644)
