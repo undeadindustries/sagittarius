@@ -417,7 +417,16 @@ func teamLeadModeAllow(name string, args map[string]any, ws *Workspace, tool Too
 		}
 		if err := validatePlanWritePath(path, ws); err != nil {
 			if name == EditToolName {
-				return false, "team-lead mode: direct source edits are disabled on Team Lead; delegate edits to a Team Member or use write_file/edit under docs/plans/ or .sagittarius/team/"
+				plansDisplay := SagittariusDirName + "/" + PlansSubdirName
+				projDir := SagittariusDirName
+				if ws != nil {
+					plansDisplay = ws.PlansDisplayDir()
+					projDir = ws.ProjectDirName()
+				}
+				return false, fmt.Sprintf(
+					"team-lead mode: direct source edits are disabled on Team Lead; delegate edits to a Team Member or use write_file/edit under %s/ or %s/%s/",
+					plansDisplay, projDir, TeamSubdirName,
+				)
 			}
 			return false, "team-lead mode: " + err.Error()
 		}

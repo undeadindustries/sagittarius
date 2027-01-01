@@ -26,6 +26,8 @@ export type SlashIconKind =
 export type SlashItemKind = "command" | "skill";
 export type SlashSelectBehavior = "chip" | "immediate";
 export type ModeTarget = "plan" | "ask" | "debug" | "agent" | "team-lead";
+export type SlashTriggerScope = "leading" | "inline";
+export type ChipSlot = "mode" | "workflow" | "skill";
 
 /** One inline pill currently mounted inside the composer input box. */
 export interface ComposerSlashChip {
@@ -36,6 +38,31 @@ export interface ComposerSlashChip {
   icon: SlashIconKind;
   modeTarget?: ModeTarget | undefined;
   isBang?: boolean | undefined;
+}
+
+/** Decomposed 3-slot view of active composer chips. */
+export interface ChipSlots {
+  mode: ComposerSlashChip | null;
+  workflow: ComposerSlashChip | null;
+  skills: ComposerSlashChip[];
+}
+
+/** Active `/` token under the composer caret. */
+export interface SlashTrigger {
+  /** Index of the leading `/` character in `value`. */
+  start: number;
+  /** Exclusive end index of the token (equals `cursor`). */
+  end: number;
+  /** Raw slice `value.slice(start, end)` including the leading `/`. */
+  raw: string;
+  /** Query text after `/`. */
+  query: string;
+  /**
+   * "leading" when `/` starts an otherwise empty single-line input with no
+   * active chips (enables immediate ops, multi-word subcommands, and daemon arg
+   * completion). "inline" everywhere else (composable chip items only).
+   */
+  scope: SlashTriggerScope;
 }
 
 /** Inclusive-start, exclusive-end highlight range inside a displayed string. */
@@ -73,6 +100,7 @@ export type ChipSubmission =
   | { kind: "error"; message: string }
   | { kind: "mode_only"; modeTarget: ModeTarget }
   | { kind: "mode_and_prompt"; modeTarget: ModeTarget; text: string }
+  | { kind: "mode_and_slash_op"; modeTarget: ModeTarget; op: string; args: string }
   | { kind: "slash_op"; op: string; args: string }
   | { kind: "bang"; text: string }
   | { kind: "prompt"; text: string };
@@ -105,6 +133,25 @@ const CHIP_WORKFLOW_OPS = new Set<string>([
   "btw",
   "run",
 ]);
+
+/**
+ * Single-token composable commands eligible on mid-sentence / multi-chip
+ * `inline` `/` triggers (excludes immediate commands, `/run`, and multi-word
+ * non-workflow subcommands).
+ */
+const INLINE_COMPOSABLE_OPS = new Set<string>([
+  "plan",
+  "ask",
+  "debug",
+  "agent",
+  "team-lead",
+  "proceed",
+  "goal",
+  "grill",
+  "btw",
+]);
+
+const GOAL_LEADING_FLAGS = new Set<string>(["--interview", "--clarify", "-i"]);
 
 /** Preferred order when the user types `/` with an empty query. */
 const DEFAULT_PRIORITY_OPS: readonly string[] = [
@@ -229,24 +276,128 @@ export function popupItemToChip(item: SlashPopupItem): ComposerSlashChip {
   };
 }
 
+/** Reports whether `op` is `/goal` or one of its start aliases. */
+export function isGoalWorkflowOp(op: string): boolean {
+  const norm = normalizeOpPath(op).toLowerCase();
+  return norm === "goal" || norm === "goal start" || norm === "goal set" || norm === "goal create";
+}
+
+/** Reports whether `op` is `/grill` or `/grill start`. */
+export function isGrillWorkflowOp(op: string): boolean {
+  const norm = normalizeOpPath(op).toLowerCase();
+  return norm === "grill" || norm === "grill start";
+}
+
+/** Classifies a chip into its 3-slot composition bucket. */
+export function chipSlot(chip: ComposerSlashChip): ChipSlot {
+  if (chip.kind === "skill") return "skill";
+  if (chip.modeTarget !== undefined) return "mode";
+  return "workflow";
+}
+
+/** Splits active composer chips into `[mode, workflow, skills]`. */
+export function splitChipSlots(chips: readonly ComposerSlashChip[]): ChipSlots {
+  let mode: ComposerSlashChip | null = null;
+  let workflow: ComposerSlashChip | null = null;
+  const skills: ComposerSlashChip[] = [];
+  for (const c of chips) {
+    const slot = chipSlot(c);
+    if (slot === "mode" && !mode) mode = c;
+    else if (slot === "workflow" && !workflow) workflow = c;
+    else if (slot === "skill") skills.push(c);
+  }
+  return { mode, workflow, skills };
+}
+
 /**
- * Adds a chip to the composer pill strip. Multiple skill chips stack in order
- * without duplicates, while a command chip replaces any existing primary
- * command chip and stays pinned at index 0.
+ * Reports whether a mode chip and a workflow chip can run together cleanly on
+ * the daemon without tripping backend mode gates (`goal.go`, `grill.go`).
+ */
+export function areModeAndWorkflowCompatible(
+  modeTarget: ModeTarget,
+  workflow: ComposerSlashChip,
+): boolean {
+  const op = normalizeOpPath(workflow.op).toLowerCase();
+  if (workflow.isBang || op === "run" || op === "btw") return false;
+  if (isGoalWorkflowOp(op)) {
+    return modeTarget === "agent" || modeTarget === "debug" || modeTarget === "team-lead";
+  }
+  if (isGrillWorkflowOp(op)) {
+    return modeTarget === "agent" || modeTarget === "debug";
+  }
+  if (op === "proceed") {
+    return modeTarget === "agent" || modeTarget === "team-lead";
+  }
+  return false;
+}
+
+function workflowSupportsSkills(workflow: ComposerSlashChip): boolean {
+  if (workflow.isBang) return false;
+  const op = normalizeOpPath(workflow.op).toLowerCase();
+  return (
+    isGoalWorkflowOp(op) ||
+    isGrillWorkflowOp(op) ||
+    op === "btw" ||
+    op === "proceed"
+  );
+}
+
+/**
+ * Adds a chip in canonical slot order `[Mode?, Workflow?, ...Skills]`.
+ * - Skills stack without duplicates (dropping standalone `/run` or non-prompt ops).
+ * - Mode chips replace any existing mode chip and drop an incompatible workflow chip.
+ * - Workflow chips replace any existing workflow chip and drop an incompatible mode
+ *   chip (and `/run` drops skills too since shell bang is not an LLM prompt).
  */
 export function addComposerChip(
   chips: readonly ComposerSlashChip[],
   next: ComposerSlashChip,
 ): ComposerSlashChip[] {
-  if (next.kind === "skill") {
-    if (chips.some((c) => c.kind === "skill" && c.op === next.op)) {
-      return [...chips];
+  const slots = splitChipSlots(chips);
+  const nextSlot = chipSlot(next);
+  const nextOpLower = normalizeOpPath(next.op).toLowerCase();
+
+  const assemble = (
+    mode: ComposerSlashChip | null,
+    workflow: ComposerSlashChip | null,
+    skills: ComposerSlashChip[],
+  ): ComposerSlashChip[] => {
+    const out: ComposerSlashChip[] = [];
+    if (mode) out.push(mode);
+    if (workflow) out.push(workflow);
+    out.push(...skills);
+    return out;
+  };
+
+  if (nextSlot === "skill") {
+    if (slots.skills.some((s) => s.op.toLowerCase() === next.op.toLowerCase())) {
+      return assemble(slots.mode, slots.workflow, slots.skills);
     }
-    return [...chips, next];
+    const keptWorkflow =
+      slots.workflow && workflowSupportsSkills(slots.workflow) ? slots.workflow : null;
+    return assemble(slots.mode, keptWorkflow, [...slots.skills, next]);
   }
-  // Primary command chip: replace any prior command chip and keep it first.
-  const skillsOnly = chips.filter((c) => c.kind === "skill");
-  return [next, ...skillsOnly];
+
+  if (nextSlot === "mode") {
+    const target = next.modeTarget;
+    if (!target) return assemble(slots.mode, slots.workflow, slots.skills);
+    const keptWorkflow =
+      slots.workflow && areModeAndWorkflowCompatible(target, slots.workflow)
+        ? slots.workflow
+        : null;
+    return assemble(next, keptWorkflow, slots.skills);
+  }
+
+  // nextSlot === "workflow"
+  if (next.isBang || nextOpLower === "run") {
+    return [next];
+  }
+  const keptMode =
+    slots.mode?.modeTarget && areModeAndWorkflowCompatible(slots.mode.modeTarget, next)
+      ? slots.mode
+      : null;
+  const keptSkills = workflowSupportsSkills(next) ? slots.skills : [];
+  return assemble(keptMode, next, keptSkills);
 }
 
 /** Removes a single chip by id, preserving order of remaining chips. */
@@ -255,6 +406,123 @@ export function removeComposerChip(
   id: string,
 ): ComposerSlashChip[] {
   return chips.filter((c) => c.id !== id);
+}
+
+/**
+ * Finds an active `/` trigger at the caret. Returns null when:
+ * - there is an active text selection (`selectionStart !== selectionEnd`),
+ * - the character immediately after the caret is non-whitespace (mid-word),
+ * - the active token does not start with `/` at offset 0 or after whitespace,
+ * - or the token contains a second `/` (Unix filesystem path like `/etc/hosts`).
+ */
+export function extractSlashTrigger(
+  value: string,
+  selectionStart: number,
+  selectionEnd: number,
+  activeChips: readonly ComposerSlashChip[],
+): SlashTrigger | null {
+  if (selectionStart !== selectionEnd) return null;
+  const cursor = Math.max(0, Math.min(selectionStart, value.length));
+  if (cursor < value.length && !/\s/.test(value[cursor] ?? "")) {
+    return null;
+  }
+
+  // Case 1: Leading single-line command mode (no active chips, nothing before `/`).
+  if (activeChips.length === 0 && !value.includes("\n")) {
+    const leadMatch = /^([ \t]*)(\/.*)$/.exec(value.slice(0, cursor));
+    if (leadMatch) {
+      const start = (leadMatch[1] ?? "").length;
+      const raw = leadMatch[2] ?? "";
+      const firstTok = raw.split(/\s/, 1)[0] ?? "";
+      if (firstTok.indexOf("/", 1) !== -1) return null;
+
+      // If the user typed a second `/token` on the same line (e.g. `/plan /gol`),
+      // fall through to Case 2 so `/gol` triggers an inline popup without losing `/plan `.
+      if (!/\s\/[^\s]*$/.test(raw)) {
+        const restOfLine = value.slice(cursor);
+        if (restOfLine.trim() === "") {
+          return {
+            start,
+            end: cursor,
+            raw,
+            query: raw.slice(1),
+            scope: "leading",
+          };
+        }
+        // Prose follows the caret (e.g. `/pl| fix auth`): single-token inline mode.
+        if (/\s/.test(raw)) return null;
+        return {
+          start,
+          end: cursor,
+          raw,
+          query: raw.slice(1),
+          scope: "inline",
+        };
+      }
+    }
+  }
+
+  // Case 2: Inline single-token `/` trigger anywhere in the text.
+  let tokenStart = cursor;
+  while (tokenStart > 0 && !/\s/.test(value[tokenStart - 1] ?? "")) {
+    tokenStart--;
+  }
+  if (tokenStart === cursor) return null;
+  const raw = value.slice(tokenStart, cursor);
+  if (!raw.startsWith("/")) return null;
+  if (raw.indexOf("/", 1) !== -1) return null;
+
+  return {
+    start: tokenStart,
+    end: cursor,
+    raw,
+    query: raw.slice(1),
+    scope: "inline",
+  };
+}
+
+/**
+ * Removes `[trigger.start, trigger.end)` from `value` while collapsing any
+ * duplicate adjacent horizontal spaces (`[ \t]`) without ever eating newlines.
+ */
+export function spliceSlashTrigger(
+  value: string,
+  trigger: Pick<SlashTrigger, "start" | "end">,
+): { value: string; cursor: number } {
+  const prefix = value.slice(0, trigger.start);
+  const suffix = value.slice(trigger.end);
+
+  if (prefix === "") {
+    const trimmedSuffix = suffix.replace(/^[ \t]+/, "");
+    return { value: trimmedSuffix, cursor: 0 };
+  }
+  if (suffix === "") {
+    return { value: prefix, cursor: prefix.length };
+  }
+
+  const prefixEndsHorizontal = /[ \t]$/.test(prefix);
+  const prefixEndsNewline = /\n$/.test(prefix);
+  const suffixStartsHorizontal = /^[ \t]/.test(suffix);
+
+  if ((prefixEndsHorizontal || prefixEndsNewline) && suffixStartsHorizontal) {
+    const cleanSuffix = suffix.replace(/^[ \t]+/, "");
+    return { value: prefix + cleanSuffix, cursor: prefix.length };
+  }
+  return { value: prefix + suffix, cursor: prefix.length };
+}
+
+function findWordBoundarySubstring(haystackLower: string, needleLower: string): number {
+  if (!needleLower) return -1;
+  let from = 0;
+  while (from <= haystackLower.length - needleLower.length) {
+    const idx = haystackLower.indexOf(needleLower, from);
+    if (idx < 0) return -1;
+    if (idx === 0 || /[\s(/\-_:.,;'"[\]{}]/.test(haystackLower[idx - 1] ?? "")) {
+      return idx;
+    }
+    from = idx + 1;
+  }
+  return -1;
 }
 
 /**
@@ -338,6 +606,7 @@ function scoreCandidate(
   query: string,
   kind: SlashItemKind,
   opNorm: string,
+  scope: SlashTriggerScope,
 ): { matched: boolean; tier: number; subScore: number; nameMatch: TextRange | null } {
   if (!query) {
     if (kind === "command") {
@@ -371,7 +640,10 @@ function scoreCandidate(
       nameMatch: { start: 0, end: query.length },
     };
   }
-  const nameIdx = labelLower.indexOf(query);
+  const nameIdx =
+    scope === "inline"
+      ? findWordBoundarySubstring(labelLower, query)
+      : labelLower.indexOf(query);
   if (nameIdx >= 0) {
     return {
       matched: true,
@@ -380,7 +652,13 @@ function scoreCandidate(
       nameMatch: { start: nameIdx, end: nameIdx + query.length },
     };
   }
-  const descIdx = descLower.indexOf(query);
+
+  const descIdx =
+    scope === "inline"
+      ? query.length >= 3
+        ? findWordBoundarySubstring(descLower, query)
+        : -1
+      : descLower.indexOf(query);
   if (descIdx >= 0) {
     return {
       matched: true,
@@ -389,7 +667,7 @@ function scoreCandidate(
       nameMatch: null,
     };
   }
-  if (query.length >= 2) {
+  if (scope === "leading" && query.length >= 2) {
     const span = subsequenceSpan(labelLower, query);
     if (span >= 0) {
       return {
@@ -404,8 +682,8 @@ function scoreCandidate(
 }
 
 /**
- * Ranks built-in slash commands (plus `/run`) and enabled installed skills
- * for the unified `/` autocomplete popup.
+ * Ranks built-in slash commands (plus `/run` on leading scope) and enabled
+ * installed skills for the unified `/` autocomplete popup.
  */
 export function rankSlashPopupItems(
   rawQuery: string,
@@ -414,16 +692,25 @@ export function rankSlashPopupItems(
   skillsEnabled: boolean,
   activeChips: readonly ComposerSlashChip[],
   limit = 14,
+  scope: SlashTriggerScope = "leading",
 ): SlashPopupItem[] {
   const query = rawQuery.replace(/^\/+/, "").trim().toLowerCase();
   const activeSkillNames = new Set(
     activeChips.filter((c) => c.kind === "skill").map((c) => c.op.toLowerCase()),
   );
+  const activeCommandOps = new Set(
+    activeChips
+      .filter((c) => c.kind === "command")
+      .map((c) => normalizeOpPath(c.op).toLowerCase()),
+  );
   const scored: ScoredItem[] = [];
   const seenOps = new Set<string>();
 
   const allOps: OperationDescriptor[] = [...operations];
-  if (!allOps.some((o) => normalizeOpPath(o.op).toLowerCase() === "run")) {
+  if (
+    scope === "leading" &&
+    !allOps.some((o) => normalizeOpPath(o.op).toLowerCase() === "run")
+  ) {
     allOps.push(RUN_SYNTHETIC_OP);
   }
 
@@ -433,14 +720,25 @@ export function rankSlashPopupItems(
     if (!norm || seenOps.has(normLower)) continue;
     seenOps.add(normLower);
 
+    if (activeCommandOps.has(normLower)) continue;
+    if (scope === "inline" && !INLINE_COMPOSABLE_OPS.has(normLower)) {
+      continue;
+    }
+
     // Hide TUI-only screen/mouse entries from default unfiltered `/` menu,
-    // while still keeping them discoverable if explicitly typed.
-    if (!query && (normLower === "screen" || normLower.startsWith("screen ") || normLower === "mouse" || normLower.startsWith("mouse "))) {
+    // while still keeping them discoverable if explicitly typed in leading scope.
+    if (
+      !query &&
+      (normLower === "screen" ||
+        normLower.startsWith("screen ") ||
+        normLower === "mouse" ||
+        normLower.startsWith("mouse "))
+    ) {
       continue;
     }
 
     const desc = (op.description ?? "").trim();
-    const res = scoreCandidate(norm, desc, query, "command", normLower);
+    const res = scoreCandidate(norm, desc, query, "command", normLower, scope);
     if (!res.matched) continue;
 
     const modeTarget = MODE_SHORTCUTS[normLower];
@@ -469,9 +767,8 @@ export function rankSlashPopupItems(
       const name = (sk.name ?? "").trim();
       if (!name || sk.disabled) continue;
       if (activeSkillNames.has(name.toLowerCase())) continue;
-      // Avoid shadowing an exact built-in command id; skill still gets unique id.
       const desc = (sk.description ?? "").trim();
-      const res = scoreCandidate(name, desc, query, "skill", name.toLowerCase());
+      const res = scoreCandidate(name, desc, query, "skill", name.toLowerCase(), scope);
       if (!res.matched) continue;
 
       scored.push({
@@ -499,6 +796,103 @@ export function rankSlashPopupItems(
   });
 
   return scored.slice(0, Math.max(1, limit)).map((s) => s.item);
+}
+
+/**
+ * Peels consecutive leading `/token` items at offset 0 when the user pastes or
+ * types a chain like `/plan /golang /bug-review audit auth` (or `/plan audit`
+ * or `/bug-review audit`) and presses Enter directly without clicking the popup.
+ * Returns null for ordinary single slash commands (`/goal status`, `/chat rename`,
+ * `/plan` bare, `/run ls`, `/btw ...`) so existing dispatch stays untouched.
+ */
+export function extractLeadingSlashChain(
+  rawText: string,
+  operations: readonly OperationDescriptor[],
+  skills: readonly SkillInfoItem[],
+  skillsEnabled: boolean,
+): { chips: ComposerSlashChip[]; restText: string } | null {
+  const knownOps = new Set<string>(Object.keys(MODE_SHORTCUTS));
+  for (const op of operations) {
+    const norm = normalizeOpPath(op.op).toLowerCase();
+    if (INLINE_COMPOSABLE_OPS.has(norm)) {
+      knownOps.add(norm);
+    }
+  }
+
+  const skillByLower = new Map<string, string>();
+  if (skillsEnabled) {
+    for (const sk of skills) {
+      const name = (sk.name ?? "").trim();
+      if (name && !sk.disabled) {
+        skillByLower.set(name.toLowerCase(), name);
+      }
+    }
+  }
+
+  let pos = 0;
+  let chips: ComposerSlashChip[] = [];
+  let consumedCount = 0;
+
+  while (pos < rawText.length) {
+    while (pos < rawText.length && (rawText[pos] === " " || rawText[pos] === "\t")) {
+      pos++;
+    }
+    if (pos >= rawText.length || rawText[pos] !== "/") break;
+
+    let end = pos;
+    while (end < rawText.length && !/\s/.test(rawText[end] ?? "")) {
+      end++;
+    }
+    const tok = rawText.slice(pos, end);
+    if (tok.length <= 1 || tok.indexOf("/", 1) !== -1) break;
+
+    const nameLower = tok.slice(1).toLowerCase();
+    let matchedChip: ComposerSlashChip | null = null;
+    if (knownOps.has(nameLower)) {
+      const modeTarget = MODE_SHORTCUTS[nameLower];
+      matchedChip = {
+        id: `cmd:${nameLower}`,
+        kind: "command",
+        op: nameLower,
+        label: nameLower,
+        icon: iconKindForCommand(nameLower),
+        ...(modeTarget !== undefined ? { modeTarget } : {}),
+      };
+    } else {
+      const canonicalSkill = skillByLower.get(nameLower);
+      if (canonicalSkill !== undefined) {
+        matchedChip = {
+          id: `skill:${nameLower}`,
+          kind: "skill",
+          op: canonicalSkill,
+          label: canonicalSkill,
+          icon: "skill",
+        };
+      }
+    }
+
+    if (!matchedChip) break;
+    chips = addComposerChip(chips, matchedChip);
+    consumedCount++;
+    pos = end;
+  }
+
+  if (consumedCount === 0 || chips.length === 0) return null;
+
+  const restText = rawText.slice(pos).replace(/^[ \t]+/, "");
+  if (consumedCount >= 2) {
+    return { chips, restText };
+  }
+
+  const only = chips[0];
+  if (!only) return null;
+  if (only.kind === "skill") {
+    return { chips, restText };
+  }
+  if (only.modeTarget !== undefined && restText.trim() !== "") {
+    return { chips, restText };
+  }
+  return null;
 }
 
 /**
@@ -652,6 +1046,21 @@ export function decodeComposerDraftText(raw: string): {
   }
 }
 
+function buildGoalArgs(skillChips: readonly ComposerSlashChip[], trimmed: string): string {
+  const tokens = trimmed ? trimmed.split(/\s+/) : [];
+  const flags: string[] = [];
+  let idx = 0;
+  while (idx < tokens.length) {
+    const tok = tokens[idx];
+    if (tok === undefined || !GOAL_LEADING_FLAGS.has(tok.toLowerCase())) break;
+    flags.push(tok);
+    idx++;
+  }
+  const rest = tokens.slice(idx).join(" ");
+  const skillPrefix = skillChips.map((s) => `@skill:${escapeAtMentionToken(s.op)}`).join(" ");
+  return [...flags, skillPrefix, rest].filter((p) => p !== "").join(" ");
+}
+
 /**
  * Computes the submission payload when the user presses Enter with one or more
  * composer chips active. Skill chips serialize to `@skill:<name>` prefixes so
@@ -663,35 +1072,95 @@ export function buildChipSubmission(
   hasAttachments: boolean,
 ): ChipSubmission {
   const trimmed = rawText.trim();
-  const primary = chips.find((c) => c.kind === "command") ?? null;
-  const skillChips = chips.filter((c) => c.kind === "skill");
+  const { mode, workflow, skills } = splitChipSlots(chips);
 
-  const skillPrefix = skillChips.map((s) => `@skill:${escapeAtMentionToken(s.op)}`).join(" ");
+  const skillPrefix = skills.map((s) => `@skill:${escapeAtMentionToken(s.op)}`).join(" ");
   const body = [skillPrefix, trimmed].filter((p) => p !== "").join(" ");
 
-  if (!primary && skillChips.length === 0) {
+  if (!mode && !workflow && skills.length === 0) {
     if (!trimmed && !hasAttachments) return { kind: "empty" };
     return { kind: "prompt", text: trimmed };
   }
 
-  if (primary?.isBang) {
+  if (workflow?.isBang) {
     if (!trimmed) {
       return { kind: "error", message: "Usage: /run <command>" };
     }
     return { kind: "bang", text: `/run ${trimmed}` };
   }
 
-  if (primary?.modeTarget) {
-    if (!body && !hasAttachments) {
-      return { kind: "mode_only", modeTarget: primary.modeTarget };
+  if (workflow) {
+    const args = isGoalWorkflowOp(workflow.op) ? buildGoalArgs(skills, trimmed) : body;
+    if (mode?.modeTarget) {
+      return {
+        kind: "mode_and_slash_op",
+        modeTarget: mode.modeTarget,
+        op: workflow.op,
+        args,
+      };
     }
-    return { kind: "mode_and_prompt", modeTarget: primary.modeTarget, text: body };
+    return { kind: "slash_op", op: workflow.op, args };
   }
 
-  if (primary) {
-    return { kind: "slash_op", op: primary.op, args: body };
+  if (mode?.modeTarget) {
+    if (!body && !hasAttachments) {
+      return { kind: "mode_only", modeTarget: mode.modeTarget };
+    }
+    return { kind: "mode_and_prompt", modeTarget: mode.modeTarget, text: body };
   }
 
   // Only skill chips (no command chip).
   return { kind: "prompt", text: body };
+}
+
+/**
+ * Returns true when two session skill catalogs are functionally identical,
+ * avoiding redundant slash popup re-ranking and DOM churn on no-op refreshes.
+ */
+export function slashSkillCatalogEqual(
+  prevEnabled: boolean,
+  prevSkills: readonly SkillInfoItem[],
+  nextEnabled: boolean,
+  nextSkills: readonly SkillInfoItem[],
+): boolean {
+  if (prevEnabled !== nextEnabled || prevSkills.length !== nextSkills.length) {
+    return false;
+  }
+  for (let i = 0; i < prevSkills.length; i++) {
+    const a = prevSkills[i];
+    const b = nextSkills[i];
+    if (!a || !b) return false;
+    if (
+      a.name !== b.name ||
+      a.description !== b.description ||
+      Boolean(a.disabled) !== Boolean(b.disabled)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Preserves the user's highlighted slash popup row across background catalog
+ * refreshes by matching the previously selected item id first, then clamping
+ * the previous index into the visible window instead of snapping back to 0.
+ */
+export function reconcileSlashPopupSelection(
+  prevSelectedId: string | null,
+  prevIndex: number,
+  nextItems: readonly SlashPopupItem[],
+  maxVisible = 14,
+): number {
+  const visibleCount = Math.min(maxVisible, nextItems.length);
+  if (visibleCount <= 0) return 0;
+  if (prevSelectedId !== null) {
+    for (let i = 0; i < visibleCount; i++) {
+      if (nextItems[i]?.id === prevSelectedId) {
+        return i;
+      }
+    }
+  }
+  if (prevIndex < 0) return 0;
+  return Math.min(prevIndex, visibleCount - 1);
 }

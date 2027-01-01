@@ -892,6 +892,7 @@ func (s *Server) registerHandlers(conn *jsonrpc.Conn, connID string) {
 	s.registerSessionAware(conn, protocol.MethodOpsInvoke, s.handleOpsInvoke)
 	s.registerSessionAware(conn, protocol.MethodComplete, s.handleComplete)
 	s.registerSessionAware(conn, protocol.MethodPlanGet, s.handlePlanGet)
+	s.registerSessionAware(conn, protocol.MethodPlanSave, s.handlePlanSave)
 	s.registerSessionAware(conn, protocol.MethodPlanRespond, s.handlePlanRespond)
 	s.registerSessionAware(conn, protocol.MethodTeamConfigure, s.handleTeamConfigure)
 	s.registerSessionAware(conn, protocol.MethodTeamTakeOver, s.handleTeamTakeOver)
@@ -2903,7 +2904,7 @@ func (s *Server) handleComplete(_ context.Context, raw json.RawMessage) (any, er
 		return nil, err
 	}
 	var comps ui.Completions
-	if in.Cursor > 0 && !strings.HasPrefix(strings.TrimSpace(in.Input), "/") {
+	if in.Cursor > 0 && (isAtMentionAtCursor(in.Input, in.Cursor) || !strings.HasPrefix(strings.TrimSpace(in.Input), "/")) {
 		comps = ms.app.CompleteMention(in.Input, in.Cursor)
 	} else {
 		comps = ms.app.Complete(in.Input)
@@ -2918,6 +2919,33 @@ func (s *Server) handleComplete(_ context.Context, raw json.RawMessage) (any, er
 		})
 	}
 	return protocol.CompleteResult{Items: items, ReplaceFrom: comps.ReplaceFrom}, nil
+}
+
+// isAtMentionAtCursor reports whether the whitespace-delimited token ending at
+// byte offset cursor starts with a single '@', matching atmention.Index.Complete
+// so "@file" and "@skill:" completion work even on lines starting with "/".
+func isAtMentionAtCursor(input string, cursor int) bool {
+	if cursor <= 0 {
+		return false
+	}
+	if cursor > len(input) {
+		cursor = len(input)
+	}
+	start := cursor
+	for start > 0 {
+		c := input[start-1]
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+			break
+		}
+		start--
+	}
+	if start >= cursor || input[start] != '@' {
+		return false
+	}
+	if start+1 < cursor && input[start+1] == '@' {
+		return false
+	}
+	return true
 }
 
 func parseSettingScope(raw string) (config.SettingScope, error) {

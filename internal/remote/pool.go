@@ -827,6 +827,24 @@ type Lease struct {
 	releaseOnce sync.Once
 }
 
+var _ config.PooledProjectFS = (*Lease)(nil)
+
+// ProjectFSPoolEntry reports the underlying pool entry and whether it remains
+// open so config.ProjectStore treats sibling leases over the same live SSH
+// ToolHost as identical without re-reading project settings on every RPC.
+func (l *Lease) ProjectFSPoolEntry() (any, bool) {
+	if l == nil || l.entry == nil {
+		return nil, false
+	}
+	l.entry.mu.Lock()
+	closed := l.entry.closed
+	l.entry.mu.Unlock()
+	if closed {
+		return nil, false
+	}
+	return l.entry, true
+}
+
 // Release decrements the pool reference count for this workspace.
 func (l *Lease) Release() {
 	if l == nil || l.entry == nil {

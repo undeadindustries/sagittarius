@@ -26,7 +26,8 @@ func handleProceed(ctx *Context) Result {
 		return ErrorResult(fmt.Errorf("a turn is already in progress; wait for it to finish before proceeding"))
 	}
 
-	rawArg := strings.TrimSpace(ctx.Args)
+	skills, remainingArgs := extractLeadingSkillMentions(ctx.Args)
+	rawArg := strings.TrimSpace(remainingArgs)
 	if len(rawArg) >= 2 && ((rawArg[0] == '"' && rawArg[len(rawArg)-1] == '"') ||
 		(rawArg[0] == '\'' && rawArg[len(rawArg)-1] == '\'')) {
 		rawArg = strings.TrimSpace(rawArg[1 : len(rawArg)-1])
@@ -45,7 +46,7 @@ func handleProceed(ctx *Context) Result {
 		var ok bool
 		card, ok = ctx.Deps.Hooks.LatestPlan()
 		if !ok {
-			return ErrorResult(fmt.Errorf("no presented plan found; pass a path under docs/plans/ (usage: /proceed [docs/plans/<file>.md])"))
+			return ErrorResult(fmt.Errorf("no presented plan found; pass a plan file path (usage: /proceed [<plan-file>.md])"))
 		}
 	}
 
@@ -62,6 +63,9 @@ func handleProceed(ctx *Context) Result {
 	}
 	if err != nil {
 		return ErrorResult(err)
+	}
+	if len(skills) > 0 {
+		prompt = prompt + "\n\n" + strings.Join(skills, " ")
 	}
 
 	if mode != modes.ModeAgent && mode != modes.ModeTeamLead {

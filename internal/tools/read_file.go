@@ -76,13 +76,14 @@ func (t *readFileTool) ExecuteMultimodal(ctx context.Context, args map[string]an
 	if err != nil {
 		return ToolResult{}, err
 	}
-	abs, err := t.ws.ResolvePath(path)
+	abs, host, _, _, _, err := t.ws.ResolveFileIO(path, false)
 	if err != nil {
 		spillAbs, ok := resolveSpillReadPathWithHost(t.ws.Host(), path, t.spillDir)
 		if !ok {
 			return ToolResult{}, err
 		}
 		abs = spillAbs
+		host = t.ws.Host()
 	}
 	start, hasStart, err := intArg(args, ReadFileParamStartLine)
 	if err != nil {
@@ -106,11 +107,11 @@ func (t *readFileTool) ExecuteMultimodal(ctx context.Context, args map[string]an
 		if hasStart || hasEnd {
 			return ToolResult{}, fmt.Errorf("start_line and end_line are not supported for image files; call read_file with file_path only")
 		}
-		return t.readImageFile(path, abs)
+		return t.readImageFileWithHost(host, path, abs)
 	}
 
-	if rr, ok := t.ws.Host().(RangeReader); ok {
-		info, statErr := t.ws.Host().Stat(abs)
+	if rr, ok := host.(RangeReader); ok {
+		info, statErr := host.Stat(abs)
 		if hasStart || hasEnd || (statErr == nil && info.Size() > readFileStreamThreshold) {
 			content, err := readFileStreaming(ctx, rr, abs, start, hasStart, end, hasEnd)
 			if err != nil {
@@ -123,7 +124,7 @@ func (t *readFileTool) ExecuteMultimodal(ctx context.Context, args map[string]an
 		}
 	}
 
-	data, err := t.ws.Host().ReadFile(abs)
+	data, err := host.ReadFile(abs)
 	if err != nil {
 		return ToolResult{}, fmt.Errorf("read file: %w", err)
 	}
@@ -146,11 +147,14 @@ func (t *readFileTool) ExecuteMultimodal(ctx context.Context, args map[string]an
 	}}, nil
 }
 
-func (t *readFileTool) readImageFile(displayPath, abs string) (ToolResult, error) {
-	if info, statErr := t.ws.Host().Stat(abs); statErr == nil && info.Size() > promptimg.DefaultMaxBytes {
+func (t *readFileTool) readImageFileWithHost(host Host, displayPath, abs string) (ToolResult, error) {
+	if host == nil {
+		host = t.ws.Host()
+	}
+	if info, statErr := host.Stat(abs); statErr == nil && info.Size() > promptimg.DefaultMaxBytes {
 		return ToolResult{}, fmt.Errorf("read image %s: file is %d bytes (max %d)", displayPath, info.Size(), promptimg.DefaultMaxBytes)
 	}
-	data, err := t.ws.Host().ReadFile(abs)
+	data, err := host.ReadFile(abs)
 	if err != nil {
 		return ToolResult{}, fmt.Errorf("read file: %w", err)
 	}

@@ -40,7 +40,13 @@ func handleGoal(ctx *Context) Result {
 
 func parseGoalStartArgs(raw string) (objective string, interview bool) {
 	rest := strings.TrimSpace(raw)
+	var skills []string
 	for rest != "" {
+		if skillTok, tail, ok := scanLeadingSkillToken(rest); ok {
+			skills = append(skills, skillTok)
+			rest = tail
+			continue
+		}
 		tok := rest
 		tail := ""
 		if idx := strings.IndexFunc(rest, func(r rune) bool {
@@ -54,6 +60,9 @@ func parseGoalStartArgs(raw string) (objective string, interview bool) {
 			interview = true
 			rest = tail
 		default:
+			if len(skills) > 0 {
+				return strings.Join(skills, " ") + " " + rest, interview
+			}
 			return rest, interview
 		}
 	}

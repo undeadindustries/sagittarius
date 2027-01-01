@@ -8,7 +8,7 @@ policy** for destructive tools.
 | Fork concept | Sagittarius equivalent |
 |--------------|------------------------|
 | `--approval-mode plan` | Fork tool policy (read-only + plan writes), **not** wired to `/mode plan` |
-| Sagittarius `/mode plan` | Read-only exploration + writes under `docs/plans/` only |
+| Sagittarius `/mode plan` | Read-only exploration + writes to project plans (`<globalDir>/plans/<project-slug>/`, fallback `<projectDir>/plans/`) only |
 | Sagittarius `/mode ask` | Read-only Q&A (no writes, no shell) |
 
 ## Modes
@@ -16,7 +16,7 @@ policy** for destructive tools.
 | Mode | Purpose |
 |------|---------|
 | **agent** | Normal operation (default). Uses global default model, then provider default. |
-| **plan** | Read-only exploration plus plan writes under `docs/plans/` and `present_plan`. Safe read-only inspection shell commands run directly; unverified commands prompt once (or auto-run under YOLO); mutating commands and other writes are always blocked. Optional model override. |
+| **plan** | Read-only exploration plus plan writes under `<globalDir>/plans/<project-slug>/` (default `~/.sagittarius/plans/<project-slug>/`, falling back to `<projectDir>/plans/`) and `present_plan`. Safe read-only inspection shell commands run directly; unverified commands prompt once (or auto-run under YOLO); mutating commands and other writes are always blocked. Optional model override. |
 | **ask** | Read-only Q&A: read-only built-ins, read-only MCP tools, and read-only inspection shell commands (mutating commands are always blocked; unverified commands prompt once unless YOLO is enabled). Optional model override. |
 | **debug** | Extra verbose structured logging via `slog`; optional model override. Full tool access (same as agent). |
 | **team-lead** | Multi-chat technical lead and project manager (`Sagittarius.app` and `sagittarius --attach`). Coordinates specialist Team Member chats across granted projects without editing source files or running shell commands directly. |
@@ -123,20 +123,26 @@ any mode or clear an existing override via a TUI menu.
 
 ## Plan review and `/proceed`
 
-In **plan** mode, the model writes its plan to `docs/plans/<slug>.md` and calls
-`present_plan` with the path, a short title, and a summary. `present_plan` is
-only available in plan mode.
+In **plan** mode, the model writes its plan to
+`~/.sagittarius/plans/<project-slug>/<name>.md` (honoring `paths.globalDir` and
+falling back to `<repo>/<projectDir>/plans/<name>.md` if the global home
+directory is unavailable or read-only) and calls `present_plan` with the path, a
+short title, and a summary. `present_plan` is only available in plan and
+team-lead modes. Existing plans under `docs/plans/` remain readable,
+presentable, and editable for backward compatibility, while new plans default to
+the active plans directory so repositories stay clean.
 
 - **Desktop app:** renders a plan card with a **Proceed** button (`Cmd+Enter` /
   `Ctrl+Enter` when the composer is empty). Clicking the card opens the plan in
-  the right-side document pane, where you can add inline comments on any section
-  or list item and either **Send feedback** (stays in plan mode so the model
-  revises the file and presents it again) or **Proceed** (switches to agent mode
-  and passes your comments as binding implementation notes). Comments are sent
-  as a user message and are never written into the plan file.
+  the right-side document pane, where you can edit the Markdown inline
+  (**Edit File**), add inline comments on any section or list item, and either
+  **Send feedback** (stays in plan mode so the model revises the file and
+  presents it again) or **Proceed** (switches to agent mode and passes your
+  comments as binding implementation notes). Comments are sent as a user message
+  and are never written into the plan file.
 - **TUI:** renders a bordered plan card with a `/proceed` hint. Run `/proceed`
-  (or `/proceed docs/plans/<file>.md`) to switch to agent mode and start
-  implementing, or reply with feedback in plain text to revise the plan first.
+  (or `/proceed <plan-file>.md`) to switch to agent mode and start implementing,
+  or reply with feedback in plain text to revise the plan first.
 
 `/help` lists `/mode`, `/modes`, and all subcommands.
 
@@ -155,7 +161,7 @@ Team Lead can spin up role-specific chats (`team_create_member`) or adopt existi
 
 Every Team Lead chat automatically uses a concise, locked-in **Team Lead** system prompt focused on project management, delegation, and verification, along with a prompt-cache-stable **Active Team Roster** listing each attached member's role and 1-2 sentence description. Meanwhile, every normal and Team Member chat can pick its own **per-chat** system prompt (built-in preset or custom prompt in `~/.sagittarius/prompts/`), per-chat `Orchestrator`, and model routing. To avoid persona conflicts in shared repositories, keep `AGENTS.md` strictly to shared repo layout, commands, and invariants (optionally linking role-specific markdown files such as `docs/personas/coder.md` or `docs/personas/creative.md` that each specialist chat is assigned in its custom prompt, description, or `/constraints`).
 
-When `sagittarius.team.requirePlanBeforeEdits` is enabled (default `true`, toggleable via **Plan gate: ON** or `/team plan-gate [on|off]`), a member cannot enter `agent` or `debug` mode until it writes a plan under `docs/plans/` or `.sagittarius/team/<team-id>/<member>/` and Team Lead approves that plan path, even when `--yolo` is active on the member. Members can still use `ask` mode for fast read-only lookups without writing a plan first.
+When `sagittarius.team.requirePlanBeforeEdits` is enabled (default `true`, toggleable via **Plan gate: ON** or `/team plan-gate [on|off]`), a member cannot enter `agent` or `debug` mode until it writes a plan under its active plans directory (`<globalDir>/plans/<project-slug>/`, fallback `<projectDir>/plans/`) or `<projectDir>/team/<team-id>/<member>/` and Team Lead approves that plan path, even when `--yolo` is active on the member. Members can still use `ask` mode for fast read-only lookups without writing a plan first.
 
 You can open any leased member chat in the sidebar (`↳ <role>`) to watch live streaming thoughts, tool output, and diffs. Prompts sent by the lead carry a **Team Lead** badge. Team Lead answers member `ask_user` clarifications automatically, but it never approves member tool or boundary security confirmations: those prompts always bubble to you in both the member chat and the Team Lead chat. Click **Take Over** (or run `/takeover`) anytime to cancel an active member turn and reclaim manual control.
 
@@ -182,8 +188,8 @@ tool list sent to the model:
 |------|---------------|------|-----|-----------|
 | `read_file`, `grep_search`, `list_directory`, `activate_skill` | yes | yes | yes | yes |
 | `google_web_search`, `web_fetch`, `run_project_checks` | yes | yes | yes | yes |
-| `write_file` | yes | `docs/plans/` and `.sagittarius/team/` | no | `docs/plans/` and `.sagittarius/team/` |
-| `edit` | yes | `docs/plans/` and `.sagittarius/team/` | no | no |
+| `write_file` | yes | Active plans dir (`<globalDir>/plans/<slug>/` or fallback `<projectDir>/plans/`), `<projectDir>/team/`, and existing `docs/plans/` files | no | Active plans dir, `<projectDir>/team/`, and existing `docs/plans/` files |
+| `edit` | yes | Active plans dir, `<projectDir>/team/`, and existing `docs/plans/` files | no | Active plans dir, `<projectDir>/team/`, and existing `docs/plans/` files |
 | `run_shell_command` | yes | read-only auto, unknown prompts once, mutating blocked | read-only auto, unknown prompts once, mutating blocked | no |
 | `team_*` (`team_create_member`, `team_send`, etc.) | no | no | no | yes |
 | MCP tools | yes | read-only marked only | read-only marked only | read-only marked only |

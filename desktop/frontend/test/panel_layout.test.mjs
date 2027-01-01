@@ -21,6 +21,7 @@ import {
   clampSplitRatio,
   clampTreeColumnWidth,
   defaultEditorWidth,
+  maxDockedPaneWidth,
   normalizePersistedGroups,
   panelDisplayMode,
   rightPanelGridColumns,
@@ -52,6 +53,29 @@ test("rightPanelGridColumns allocates 44px rail when collapsed and preserves tra
     rightPanelGridColumns("open", 280),
     `18.5rem minmax(${MIN_TRANSCRIPT_PX}px, 1fr) ${SPLITTER_WIDTH_PX}px 280px`,
   );
+
+  // Dedicated chat windows hide the left sidebar and omit the 18.5rem column track.
+  assert.equal(rightPanelGridColumns("rail", 280, false), `minmax(0, 1fr) ${RAIL_WIDTH_PX}px`);
+  assert.equal(rightPanelGridColumns("drawer", 280, false), `minmax(0, 1fr) ${RAIL_WIDTH_PX}px`);
+  assert.equal(rightPanelGridColumns("max", 640, false), "minmax(0, 1fr)");
+  assert.equal(
+    rightPanelGridColumns("open", 280, false),
+    `minmax(${MIN_TRANSCRIPT_PX}px, 1fr) ${SPLITTER_WIDTH_PX}px 280px`,
+  );
+});
+
+test("chat window geometry honors sidebarWidthPx = 0 instead of reserving a phantom 296px sidebar", () => {
+  // Default chat window width (980px) has full width for transcript + right panel.
+  assert.equal(panelDisplayMode(false, false, 980, MIN_COMPACT_PANE_PX, 0), "open");
+  assert.equal(panelDisplayMode(false, false, 980, MIN_EDITOR_PANE_PX, 0), "open");
+  // Below 480 + 6 + 420 = 906px, editor tier switches cleanly to drawer.
+  assert.equal(panelDisplayMode(false, false, 905, MIN_EDITOR_PANE_PX, 0), "drawer");
+  // Below 1100 - 296 = 804px workspace minimum, even compact tier switches to drawer.
+  assert.equal(panelDisplayMode(false, false, 803, MIN_COMPACT_PANE_PX, 0), "drawer");
+
+  assert.equal(defaultEditorWidth(980, 0), 490);
+  assert.equal(maxDockedPaneWidth(980, MIN_EDITOR_PANE_PX, 0), 980 - SPLITTER_WIDTH_PX - MIN_TRANSCRIPT_PX);
+  assert.equal(clampPanelWidthForTier(0, 980, "editor", 0), 490);
 });
 
 test("clampPanelWidthForTier separates compact (280px default) and editor (~50%) tiers", () => {

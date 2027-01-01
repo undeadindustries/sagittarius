@@ -190,6 +190,9 @@ func ProjectBoundaryAllow(enforce bool, toolName string, args map[string]any, ws
 			return true, "" // let the tool surface its own argument error
 		}
 		if resolvesOutsideRoot(p, ws.Root()) {
+			if rp, planErr := ws.ResolvePlanTarget(p, PlanResolveOptions{ForWrite: true}); planErr == nil && rp.Kind == PlanLocationActive {
+				return true, ""
+			}
 			return false, fmt.Sprintf(
 				"project boundary: writing outside the project root is blocked (%s)", p)
 		}

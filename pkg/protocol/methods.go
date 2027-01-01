@@ -95,6 +95,7 @@ const (
 	MethodModesSet = "modes/set"
 
 	MethodPlanGet     = "plan/get"
+	MethodPlanSave    = "plan/save"
 	MethodPlanRespond = "plan/respond"
 
 	MethodTeamConfigure = "team/configure"

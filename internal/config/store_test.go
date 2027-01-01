@@ -479,3 +479,300 @@ func TestStoreRegistryEvictHostProjects(t *testing.T) {
 		t.Fatal("EvictHostProjects(host-a) evicted unrelated local project store")
 	}
 }
+
+type fakePooledEntry struct {
+	mu     sync.Mutex
+	alive  bool
+	reads  atomic.Int64
+	files  map[string][]byte
+	onRead func()
+}
+
+type fakePooledLease struct {
+	entry *fakePooledEntry
+}
+
+var _ config.PooledProjectFS = (*fakePooledLease)(nil)
+
+func (l *fakePooledLease) ProjectFSPoolEntry() (any, bool) {
+	if l == nil || l.entry == nil {
+		return nil, false
+	}
+	l.entry.mu.Lock()
+	alive := l.entry.alive
+	l.entry.mu.Unlock()
+	if !alive {
+		return nil, false
+	}
+	return l.entry, true
+}
+
+func (l *fakePooledLease) ReadFile(path string) ([]byte, error) {
+	l.entry.reads.Add(1)
+	if l.entry.onRead != nil {
+		l.entry.onRead()
+	}
+	l.entry.mu.Lock()
+	defer l.entry.mu.Unlock()
+	b, ok := l.entry.files[filepath.Clean(path)]
+	if !ok {
+		return nil, fs.ErrNotExist
+	}
+	out := make([]byte, len(b))
+	copy(out, b)
+	return out, nil
+}
+
+func (l *fakePooledLease) WriteFile(path string, data []byte, _ fs.FileMode) error {
+	l.entry.mu.Lock()
+	defer l.entry.mu.Unlock()
+	if l.entry.files == nil {
+		l.entry.files = make(map[string][]byte)
+	}
+	cp := make([]byte, len(data))
+	copy(cp, data)
+	l.entry.files[filepath.Clean(path)] = cp
+	return nil
+}
+
+func (l *fakePooledLease) MkdirAll(string, fs.FileMode) error { return nil }
+func (l *fakePooledLease) Remove(path string) error {
+	l.entry.mu.Lock()
+	defer l.entry.mu.Unlock()
+	delete(l.entry.files, filepath.Clean(path))
+	return nil
+}
+func (l *fakePooledLease) Rename(oldPath, newPath string) error {
+	l.entry.mu.Lock()
+	defer l.entry.mu.Unlock()
+	oldKey := filepath.Clean(oldPath)
+	b, ok := l.entry.files[oldKey]
+	if !ok {
+		return fs.ErrNotExist
+	}
+	l.entry.files[filepath.Clean(newPath)] = b
+	delete(l.entry.files, oldKey)
+	return nil
+}
+
+func TestProjectStorePooledProjectFSSiblingLeasesNoReloadOrEvent(t *testing.T) {
+	t.Setenv("SAGITTARIUS_HOME", t.TempDir())
+
+	t.Run("existing settings file", func(t *testing.T) {
+		reg, err := config.NewStoreRegistry(nil)
+		if err != nil {
+			t.Fatalf("NewStoreRegistry: %v", err)
+		}
+		settingsPath := config.ResolveProjectSettingsPath("/srv/app")
+		entry1 := &fakePooledEntry{
+			alive: true,
+			files: map[string][]byte{
+				filepath.Clean(settingsPath): []byte(`{"sagittarius":{"defaultMode":"plan"}}`),
+			},
+		}
+		lease1 := &fakePooledLease{entry: entry1}
+		ps, err := reg.ProjectWithHost("ssh://spark1/srv/app", "/srv/app", "spark1", lease1)
+		if err != nil {
+			t.Fatalf("ProjectWithHost initial: %v", err)
+		}
+		if got := entry1.reads.Load(); got != 1 {
+			t.Fatalf("initial reads = %d, want 1", got)
+		}
+
+		var events atomic.Int64
+		unsub := reg.Subscribe(func(ev config.ChangeEvent) {
+			if ev.Scope == config.ScopeProject {
+				events.Add(1)
+			}
+		})
+		defer unsub()
+
+		// Sibling lease wrapping the same live pool entry must be a pure no-op:
+		// zero remote reads, zero version bump, zero ChangeEvent.
+		lease2 := &fakePooledLease{entry: entry1}
+		ps2, err := reg.ProjectWithHost("ssh://spark1/srv/app", "/srv/app", "spark1", lease2)
+		if err != nil {
+			t.Fatalf("ProjectWithHost sibling: %v", err)
+		}
+		if ps2 != ps {
+			t.Fatal("ProjectWithHost returned different ProjectStore instance")
+		}
+		if got := entry1.reads.Load(); got != 1 {
+			t.Fatalf("sibling lease triggered ReadFile (%d reads, want 1)", got)
+		}
+		if _, ver := ps.Snapshot(); ver != 1 {
+			t.Fatalf("sibling lease bumped version to %d, want 1", ver)
+		}
+		if got := events.Load(); got != 0 {
+			t.Fatalf("sibling lease emitted %d ChangeEvents, want 0", got)
+		}
+
+		// When entry1 closes (refs == 0), a fresh entry2 with identical settings
+		// replaces ProjectFS cleanly without bumping version or firing ChangeEvent.
+		entry1.mu.Lock()
+		entry1.alive = false
+		entry1.mu.Unlock()
+
+		entry2 := &fakePooledEntry{
+			alive: true,
+			files: map[string][]byte{
+				filepath.Clean(settingsPath): []byte(`{ "sagittarius": { "defaultMode": "plan" } }`),
+			},
+		}
+		lease3 := &fakePooledLease{entry: entry2}
+		if _, err := reg.ProjectWithHost("ssh://spark1/srv/app", "/srv/app", "spark1", lease3); err != nil {
+			t.Fatalf("ProjectWithHost reconnect identical: %v", err)
+		}
+		if ps.ProjectFS() != lease3 {
+			t.Fatal("dead pool entry was not replaced by fresh lease3")
+		}
+		if got := entry2.reads.Load(); got != 1 {
+			t.Fatalf("reconnect reads = %d, want 1", got)
+		}
+		if _, ver := ps.Snapshot(); ver != 1 {
+			t.Fatalf("identical reconnect bumped version to %d, want 1", ver)
+		}
+		if got := events.Load(); got != 0 {
+			t.Fatalf("identical reconnect emitted %d ChangeEvents, want 0", got)
+		}
+
+		// When a new entry serves changed settings, version increments and 1 event fires.
+		entry2.mu.Lock()
+		entry2.alive = false
+		entry2.mu.Unlock()
+
+		entry3 := &fakePooledEntry{
+			alive: true,
+			files: map[string][]byte{
+				filepath.Clean(settingsPath): []byte(`{"sagittarius":{"defaultMode":"debug"}}`),
+			},
+		}
+		lease4 := &fakePooledLease{entry: entry3}
+		if _, err := reg.ProjectWithHost("ssh://spark1/srv/app", "/srv/app", "spark1", lease4); err != nil {
+			t.Fatalf("ProjectWithHost reconnect changed: %v", err)
+		}
+		snap, ver := ps.Snapshot()
+		if snap == nil || snap.Sagittarius == nil || snap.Sagittarius.DefaultMode != "debug" {
+			t.Fatalf("reloaded snapshot = %+v, want defaultMode=debug", snap)
+		}
+		if ver != 2 {
+			t.Fatalf("changed reconnect version = %d, want 2", ver)
+		}
+		if got := events.Load(); got != 1 {
+			t.Fatalf("changed reconnect emitted %d ChangeEvents, want 1", got)
+		}
+	})
+
+	t.Run("absent settings file nil to nil", func(t *testing.T) {
+		reg, err := config.NewStoreRegistry(nil)
+		if err != nil {
+			t.Fatalf("NewStoreRegistry: %v", err)
+		}
+		entry1 := &fakePooledEntry{alive: true, files: map[string][]byte{}}
+		ps, err := reg.ProjectWithHost("ssh://spark1/srv/empty", "/srv/empty", "spark1", &fakePooledLease{entry: entry1})
+		if err != nil {
+			t.Fatalf("ProjectWithHost initial: %v", err)
+		}
+		var events atomic.Int64
+		unsub := reg.Subscribe(func(ev config.ChangeEvent) {
+			if ev.Scope == config.ScopeProject {
+				events.Add(1)
+			}
+		})
+		defer unsub()
+
+		entry1.mu.Lock()
+		entry1.alive = false
+		entry1.mu.Unlock()
+
+		entry2 := &fakePooledEntry{alive: true, files: map[string][]byte{}}
+		lease2 := &fakePooledLease{entry: entry2}
+		if _, err := reg.ProjectWithHost("ssh://spark1/srv/empty", "/srv/empty", "spark1", lease2); err != nil {
+			t.Fatalf("ProjectWithHost nil->nil: %v", err)
+		}
+		if ps.ProjectFS() != lease2 {
+			t.Fatal("dead pool entry was not replaced for empty workspace")
+		}
+		if snap, ver := ps.Snapshot(); snap != nil || ver != 1 {
+			t.Fatalf("nil->nil snapshot=%+v ver=%d, want nil, 1", snap, ver)
+		}
+		if got := events.Load(); got != 0 {
+			t.Fatalf("nil->nil reload emitted %d ChangeEvents, want 0", got)
+		}
+	})
+}
+
+func TestProjectStoreSetProjectFSConcurrentWaitersSeeLoadedSnapshot(t *testing.T) {
+	t.Setenv("SAGITTARIUS_HOME", t.TempDir())
+
+	repo := t.TempDir()
+	reg, err := config.NewStoreRegistry(nil)
+	if err != nil {
+		t.Fatalf("NewStoreRegistry: %v", err)
+	}
+	// Seed store with local nil snapshot first.
+	if _, err := reg.Project(repo); err != nil {
+		t.Fatalf("initial Project: %v", err)
+	}
+
+	readStarted := make(chan struct{})
+	releaseRead := make(chan struct{})
+	settingsPath := config.ResolveProjectSettingsPath(repo)
+	entry := &fakePooledEntry{
+		alive: true,
+		files: map[string][]byte{
+			filepath.Clean(settingsPath): []byte(`{"sagittarius":{"defaultMode":"plan"}}`),
+		},
+		onRead: func() {
+			close(readStarted)
+			<-releaseRead
+		},
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if _, err := reg.ProjectWithHost(repo, repo, "", &fakePooledLease{entry: entry}); err != nil {
+			t.Errorf("goroutine 1 ProjectWithHost: %v", err)
+		}
+	}()
+
+	<-readStarted
+
+	// Concurrent caller using a sibling lease on the same live entry must wait
+	// for goroutine 1's off-lock load rather than observing a stale nil snapshot.
+	gotModeCh := make(chan string, 1)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		docs, rel, err := reg.OpenDocumentsWithHost(repo, repo, "", &fakePooledLease{entry: entry})
+		if err != nil {
+			t.Errorf("goroutine 2 OpenDocumentsWithHost: %v", err)
+			return
+		}
+		defer rel()
+		mode := ""
+		if m := docs.Merged(); m != nil && m.Sagittarius != nil {
+			mode = m.Sagittarius.DefaultMode
+		}
+		gotModeCh <- mode
+	}()
+
+	// Give goroutine 2 time to enter SetProjectFS and block on fsLoading.
+	select {
+	case m := <-gotModeCh:
+		t.Fatalf("goroutine 2 returned prematurely before load finished with mode %q", m)
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	close(releaseRead)
+	wg.Wait()
+
+	if got := <-gotModeCh; got != "plan" {
+		t.Fatalf("goroutine 2 observed merged defaultMode=%q, want plan", got)
+	}
+	if reads := entry.reads.Load(); reads != 1 {
+		t.Fatalf("concurrent sibling callers performed %d reads, want 1", reads)
+	}
+}

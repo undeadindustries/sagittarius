@@ -35,11 +35,12 @@ type registryData struct {
 }
 
 // projectRegistry maps absolute project paths to short slugs and owns the
-// tmp/<slug> and history/<slug> ownership markers. Port of the fork
-// ProjectRegistry (packages/core/src/config/projectRegistry.ts).
+// tmp/<slug>, history/<slug>, and plans/<slug> ownership markers. Port of the
+// fork ProjectRegistry (packages/core/src/config/projectRegistry.ts).
 type projectRegistry struct {
 	registryPath string
 	tmpDir       string // ~/.sagittarius/tmp, parent of tmp/<slug>/chats
+	plansDir     string // ~/.sagittarius/plans, parent of plans/<slug>
 	baseDirs     []string
 }
 
@@ -56,10 +57,15 @@ func newProjectRegistry() (*projectRegistry, error) {
 	if err != nil {
 		return nil, err
 	}
+	plans, err := PlansDir()
+	if err != nil {
+		return nil, err
+	}
 	return &projectRegistry{
 		registryPath: filepath.Join(dir, projectsFileName),
 		tmpDir:       tmp,
-		baseDirs:     []string{tmp, history},
+		plansDir:     plans,
+		baseDirs:     []string{tmp, history, plans},
 	}, nil
 }
 

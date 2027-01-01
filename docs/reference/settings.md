@@ -221,7 +221,7 @@ single up-front prompt.
 | `evaluatorMaxToolRounds` | int | `12` | Cap on read-only tool rounds per evaluator turn (`1–30`). |
 | `defaultBudget` | int | unset | Token budget applied when `/goal start` does not specify one. |
 
-The judge is a read-only sub-runner (`ask` mode: `read_file` including `.png`/`.jpeg`/`.webp`/`.gif` screenshots, `grep_search`, `find_symbol`, `run_project_checks`, and read-only MCP tools, plus up to 4 in-memory screenshots captured by the worker during the turn) with its own system prompt. When a goal starts with `/goal --interview`, the judge verifies every locked acceptance criterion in `docs/plans/<slug>-goal.md` and requires evidence before marking completion. Live-toggled from `/settings` (Goal section).
+The judge is a read-only sub-runner (`ask` mode: `read_file` including `.png`/`.jpeg`/`.webp`/`.gif` screenshots, `grep_search`, `find_symbol`, `run_project_checks`, and read-only MCP tools, plus up to 4 in-memory screenshots captured by the worker during the turn) with its own system prompt. When a goal starts with `/goal --interview`, the judge verifies every locked acceptance criterion in the generated `<slug>-goal.md` spec (under `<globalDir>/plans/<project-slug>/`, or fallback `<projectDir>/plans/`) and requires evidence before marking completion. Live-toggled from `/settings` (Goal section).
 
 ### Sessions (`sagittarius.sessions.*`)
 

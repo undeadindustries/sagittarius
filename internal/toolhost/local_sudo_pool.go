@@ -292,13 +292,30 @@ type LocalSudoLease struct {
 }
 
 var (
-	_ tools.Host         = (*LocalSudoLease)(nil)
-	_ tools.RangeReader  = (*LocalSudoLease)(nil)
-	_ tools.StagedWriter = (*LocalSudoLease)(nil)
-	_ tools.Walker       = (*LocalSudoLease)(nil)
-	_ tools.SymbolFinder = (*LocalSudoLease)(nil)
-	_ tools.ProcessProbe = (*LocalSudoLease)(nil)
+	_ tools.Host             = (*LocalSudoLease)(nil)
+	_ tools.RangeReader      = (*LocalSudoLease)(nil)
+	_ tools.StagedWriter     = (*LocalSudoLease)(nil)
+	_ tools.Walker           = (*LocalSudoLease)(nil)
+	_ tools.SymbolFinder     = (*LocalSudoLease)(nil)
+	_ tools.ProcessProbe     = (*LocalSudoLease)(nil)
+	_ config.PooledProjectFS = (*LocalSudoLease)(nil)
 )
+
+// ProjectFSPoolEntry reports the underlying sudo proxy entry and whether its
+// transport remains live so config.ProjectStore treats sibling leases over the
+// same pooled proxy as identical without re-reading project settings.
+func (l *LocalSudoLease) ProjectFSPoolEntry() (any, bool) {
+	if l == nil || l.pool == nil || l.entry == nil {
+		return nil, false
+	}
+	l.pool.mu.Lock()
+	inactive := l.entry.evicted || l.entry.refs <= 0
+	l.pool.mu.Unlock()
+	if inactive || l.entry.isReadyAndDead() {
+		return nil, false
+	}
+	return l.entry, true
+}
 
 // Release decrements the pool reference count and shuts down the underlying
 // proxy when the last lease on (root, runAsUser) releases.

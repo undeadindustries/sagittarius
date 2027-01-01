@@ -1199,12 +1199,12 @@ func (s *Scheduler) mutationDiff(name string, args map[string]any) string {
 		return ""
 	}
 
-	abs, err := s.workspace.ResolvePath(path)
+	abs, host, _, _, _, err := s.workspace.ResolveFileIO(path, true)
 	if err != nil {
 		return ""
 	}
 	before := ""
-	if b, readErr := s.workspace.Host().ReadFile(abs); readErr == nil {
+	if b, readErr := host.ReadFile(abs); readErr == nil {
 		before = string(b)
 	}
 

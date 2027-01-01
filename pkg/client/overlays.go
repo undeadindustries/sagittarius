@@ -184,13 +184,23 @@ func (c *Client) ModesGet(ctx context.Context, sessionID string) (*protocol.Mode
 	return &out, nil
 }
 
-// PlanGet reads a plan file under docs/plans/ via the session's ToolHost.
+// PlanGet reads a plan file from the session's active plans directory (or
+// legacy/team plan paths) via the owning Host.
 func (c *Client) PlanGet(ctx context.Context, sessionID, planPath string) (*protocol.PlanGetResult, error) {
 	var out protocol.PlanGetResult
 	if err := c.conn.Call(ctx, protocol.MethodPlanGet, protocol.PlanGetParams{
 		SessionID: sessionID,
 		Path:      planPath,
 	}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// PlanSave writes updated Markdown content to a validated plan file.
+func (c *Client) PlanSave(ctx context.Context, params protocol.PlanSaveParams) (*protocol.PlanSaveResult, error) {
+	var out protocol.PlanSaveResult
+	if err := c.conn.Call(ctx, protocol.MethodPlanSave, params, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil

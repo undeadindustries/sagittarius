@@ -13,6 +13,7 @@ import (
 const (
 	tmpDirName     = "tmp"
 	historyDirName = "history"
+	plansDirName   = "plans"
 	generalDirName = "general"
 )
 
@@ -46,6 +47,63 @@ func HistoryDir() (string, error) {
 		return "", err
 	}
 	return filepath.Join(dir, historyDirName), nil
+}
+
+// PlansDir returns ~/.sagittarius/plans (honoring SAGITTARIUS_DIR and
+// paths.globalDir via config.ResolveSagittariusDir).
+func PlansDir() (string, error) {
+	dir, err := config.ResolveSagittariusDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, plansDirName), nil
+}
+
+// ProjectPlansDir returns <globalDir>/plans/<slug> for projectRoot without
+// probing writability beyond slug registration.
+func ProjectPlansDir(projectRoot string) (string, error) {
+	slug, err := ProjectSlug(projectRoot)
+	if err != nil {
+		return "", err
+	}
+	base, err := PlansDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(base, slug), nil
+}
+
+// EnsureProjectPlansDir resolves <globalDir>/plans/<slug> for projectRoot,
+// ensures the directory exists with 0700 permissions, and verifies writability
+// with an atomic temporary probe file so callers can safely fall back to
+// <wsRoot>/<projectDir>/plans/ when the global home is unavailable or read-only.
+func EnsureProjectPlansDir(projectRoot string) (absDir, slug string, err error) {
+	slug, err = ProjectSlug(projectRoot)
+	if err != nil {
+		return "", "", fmt.Errorf("resolve project slug: %w", err)
+	}
+	base, err := PlansDir()
+	if err != nil {
+		return "", "", fmt.Errorf("resolve plans dir: %w", err)
+	}
+	dir := filepath.Join(base, slug)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", "", fmt.Errorf("create project plans dir %q: %w", dir, err)
+	}
+	probe, err := os.CreateTemp(dir, ".sagittarius-plan-probe-*")
+	if err != nil {
+		return "", "", fmt.Errorf("probe project plans dir %q writable: %w", dir, err)
+	}
+	probeName := probe.Name()
+	closeErr := probe.Close()
+	removeErr := os.Remove(probeName)
+	if closeErr != nil {
+		return "", "", fmt.Errorf("close plan probe %q: %w", probeName, closeErr)
+	}
+	if removeErr != nil {
+		return "", "", fmt.Errorf("remove plan probe %q: %w", probeName, removeErr)
+	}
+	return dir, slug, nil
 }
 
 // GeneralWorkspaceRoot returns the canonicalized managed scratch directory

@@ -38,6 +38,9 @@ type multiWindowMockHost struct {
 	focusedWins   []string
 	closedWins    []string
 	titles        map[string]string
+	updatedSpecs  []bridge.WindowSpec
+	onOpen        func(spec bridge.WindowSpec, params bridge.OpenWindowParams)
+	reuseSpec     *bridge.WindowSpec
 	seq           int
 }
 
@@ -48,7 +51,10 @@ func newMultiWindowMockHost() *multiWindowMockHost {
 	}
 }
 
-var _ bridge.MultiWindowHost = (*multiWindowMockHost)(nil)
+var (
+	_ bridge.MultiWindowHost   = (*multiWindowMockHost)(nil)
+	_ bridge.WindowSpecUpdater = (*multiWindowMockHost)(nil)
+)
 
 func (h *multiWindowMockHost) WindowNameFromContext(ctx context.Context) string {
 	if v, ok := ctx.Value(winCtxKey{}).(string); ok {
@@ -65,20 +71,40 @@ func (h *multiWindowMockHost) EmitWindowEvent(winName, name string, data any) {
 
 func (h *multiWindowMockHost) OpenOrFocusWindow(params bridge.OpenWindowParams) (bridge.WindowSpec, error) {
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	h.openedWindows = append(h.openedWindows, params)
+	if h.reuseSpec != nil {
+		spec := *h.reuseSpec
+		onOpen := h.onOpen
+		h.mu.Unlock()
+		if onOpen != nil {
+			onOpen(spec, params)
+		}
+		return spec, nil
+	}
 	name := bridge.DefaultWindowName
 	if params.Kind != bridge.WindowKindAll {
 		h.seq++
 		name = fmt.Sprintf("win-%d", h.seq)
 	}
-	return bridge.WindowSpec{
+	spec := bridge.WindowSpec{
 		Name:      name,
 		Kind:      params.Kind,
 		HostID:    params.HostID,
 		Root:      params.Root,
 		SessionID: params.SessionID,
-	}, nil
+	}
+	onOpen := h.onOpen
+	h.mu.Unlock()
+	if onOpen != nil {
+		onOpen(spec, params)
+	}
+	return spec, nil
+}
+
+func (h *multiWindowMockHost) UpdateWindowSpec(spec bridge.WindowSpec) {
+	h.mu.Lock()
+	h.updatedSpecs = append(h.updatedSpecs, spec)
+	h.mu.Unlock()
 }
 
 func (h *multiWindowMockHost) FocusWindow(winName string) {
@@ -688,4 +714,285 @@ func TestOpenWindowAllHandoffAndAction(t *testing.T) {
 			t.Fatalf("single-window post-boot events = %v, want [%s %s]", events, bridge.EventLaunchHandOff, bridge.EventMenuAction)
 		}
 	})
+
+	t.Run("Bootstrap racing inside OpenOrFocusWindow emits zero duplicate handoff", func(t *testing.T) {
+		t.Parallel()
+
+		svc, shell := newBootstrapServiceForTest(t, bridge.LaunchFlags{})
+		host := newMultiWindowMockHost()
+		shell.AttachHost(host)
+
+		var bootDuringOpen *bridge.BootstrapResult
+		var bootErr error
+		host.onOpen = func(spec bridge.WindowSpec, params bridge.OpenWindowParams) {
+			shell.RegisterWindowOpen(spec, params.Action)
+			bootDuringOpen, bootErr = svc.BootstrapWindow(
+				bridge.WithRuntimeClientID(ctxForWindow("main"), "cid-race"),
+				spec.Name,
+				"cid-race",
+			)
+		}
+
+		spec, err := svc.OpenWindow(ctxForWindow("main"), bridge.OpenWindowParams{
+			Kind:   bridge.WindowKindProject,
+			HostID: "h1",
+			Root:   "/repo/race",
+			Action: "new-temp-session",
+		})
+		if err != nil {
+			t.Fatalf("OpenWindow(race): %v", err)
+		}
+		if bootErr != nil {
+			t.Fatalf("BootstrapWindow(race): %v", bootErr)
+		}
+		if bootDuringOpen.Window.Name != spec.Name || bootDuringOpen.Window.Kind != bridge.WindowKindProject {
+			t.Fatalf("bootDuringOpen.Window = %+v, want %s project", bootDuringOpen.Window, spec.Name)
+		}
+		if bootDuringOpen.InitialLaunch.WorkDir != "/repo/race" || bootDuringOpen.InitialLaunch.HostID != "h1" {
+			t.Fatalf("bootDuringOpen.InitialLaunch = %+v, want h1 /repo/race", bootDuringOpen.InitialLaunch)
+		}
+		if !slices.Equal(bootDuringOpen.PendingMenuActions, []string{"new-temp-session"}) {
+			t.Fatalf("bootDuringOpen.PendingMenuActions = %v, want [new-temp-session]", bootDuringOpen.PendingMenuActions)
+		}
+		if got := host.eventsFor(spec.Name); len(got) != 0 {
+			t.Fatalf("post-OpenWindow duplicate events = %+v, want none", got)
+		}
+	})
+
+	t.Run("re-focusing already-booted project window skips redundant handoff", func(t *testing.T) {
+		t.Parallel()
+
+		svc, shell := newBootstrapServiceForTest(t, bridge.LaunchFlags{})
+		host := newMultiWindowMockHost()
+		shell.AttachHost(host)
+
+		existingSpec := bridge.WindowSpec{
+			Name:   "win-1",
+			Kind:   bridge.WindowKindProject,
+			HostID: "h1",
+			Root:   "/repo/a",
+		}
+		shell.RegisterWindowSpec(existingSpec)
+		if _, err := svc.Bootstrap(ctxForWindow("win-1")); err != nil {
+			t.Fatalf("Bootstrap(win-1): %v", err)
+		}
+		host.reuseSpec = &existingSpec
+
+		if _, err := svc.OpenWindow(ctxForWindow("main"), bridge.OpenWindowParams{
+			Kind:   bridge.WindowKindProject,
+			HostID: "h1",
+			Root:   "/repo/a",
+		}); err != nil {
+			t.Fatalf("OpenWindow(re-focus): %v", err)
+		}
+		if got := host.eventsFor("win-1"); len(got) != 0 {
+			t.Fatalf("re-focus events = %+v, want none", got)
+		}
+
+		// Explicit action on re-focus still delivers the menu action without resetting session.
+		if _, err := svc.OpenWindow(ctxForWindow("main"), bridge.OpenWindowParams{
+			Kind:   bridge.WindowKindProject,
+			HostID: "h1",
+			Root:   "/repo/a",
+			Action: "new-temp-session",
+		}); err != nil {
+			t.Fatalf("OpenWindow(re-focus with action): %v", err)
+		}
+		got := host.eventsFor("win-1")
+		if len(got) != 1 || got[0].name != bridge.EventMenuAction || got[0].data != "new-temp-session" {
+			t.Fatalf("re-focus action events = %+v, want [EventMenuAction new-temp-session]", got)
+		}
+	})
+}
+
+func TestBootstrapWindowBindsRuntimeClientAndRejectsUnknownHint(t *testing.T) {
+	t.Parallel()
+
+	svc, shell := newBootstrapServiceForTest(t, bridge.LaunchFlags{})
+	host := newMultiWindowMockHost()
+	shell.AttachHost(host)
+
+	shell.RegisterWindowSpec(bridge.WindowSpec{Name: "main", Kind: bridge.WindowKindAll})
+	shell.RegisterWindowSpec(bridge.WindowSpec{Name: "win-1", Kind: bridge.WindowKindProject, Root: "/repo/scoped"})
+
+	// Simulate Wails fallback where WindowNameFromContext returns "main" even
+	// though the WebView was opened at /?window=win-1 with runtime client cid-1.
+	fallbackCtx := bridge.WithRuntimeClientID(ctxForWindow("main"), "cid-1")
+	boot, err := svc.BootstrapWindow(fallbackCtx, "win-1", "cid-1")
+	if err != nil {
+		t.Fatalf("BootstrapWindow(win-1): %v", err)
+	}
+	if boot.Window.Name != "win-1" || boot.Window.Kind != bridge.WindowKindProject || boot.Window.Root != "/repo/scoped" {
+		t.Fatalf("boot.Window = %+v, want win-1 project /repo/scoped", boot.Window)
+	}
+	if boot.InitialLaunch.WorkDir != "/repo/scoped" || boot.InitialLaunch.WindowKind != bridge.WindowKindProject {
+		t.Fatalf("boot.InitialLaunch = %+v, want /repo/scoped project", boot.InitialLaunch)
+	}
+
+	// Subsequent RPCs carrying cid-1 must route to win-1 even if ctx still says "main".
+	svc.SetWindowTitle(fallbackCtx, "scoped — Sagittarius")
+	host.mu.Lock()
+	gotTitle := host.titles["win-1"]
+	mainTitle := host.titles["main"]
+	host.mu.Unlock()
+	if gotTitle != "scoped — Sagittarius" || mainTitle != "" {
+		t.Fatalf("titles = win-1:%q main:%q, want win-1 updated only", gotTitle, mainTitle)
+	}
+
+	// Unregistered hint must not fabricate a new slot; falls back to main.
+	spoofCtx := bridge.WithRuntimeClientID(ctxForWindow("main"), "cid-spoof")
+	spoofBoot, err := svc.BootstrapWindow(spoofCtx, "win-unregistered", "cid-spoof")
+	if err != nil {
+		t.Fatalf("BootstrapWindow(unregistered): %v", err)
+	}
+	if spoofBoot.Window.Name != "main" || spoofBoot.Window.Kind != bridge.WindowKindAll {
+		t.Fatalf("spoofBoot.Window = %+v, want main all", spoofBoot.Window)
+	}
+
+	// Closing win-1 cleans up cid-1's binding.
+	if err := shell.CloseWindow("win-1"); err != nil {
+		t.Fatalf("CloseWindow(win-1): %v", err)
+	}
+	svc.SetWindowTitle(fallbackCtx, "main — Sagittarius")
+	host.mu.Lock()
+	afterCloseMainTitle := host.titles["main"]
+	host.mu.Unlock()
+	if afterCloseMainTitle != "main — Sagittarius" {
+		t.Fatalf("main title after win-1 close = %q, want %q", afterCloseMainTitle, "main — Sagittarius")
+	}
+}
+
+func TestProjectOpenRebindsCanonicalSymlinkWindowSpec(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	t.Cleanup(cancel)
+
+	svc := bridge.New(bridge.LaunchFlags{}, "test")
+	host := newMultiWindowMockHost()
+	shell := bridge.BindShell(svc)
+	shell.AttachHost(host)
+	t.Cleanup(func() { _ = shell.Close() })
+
+	svc.SetDialForTest(func(_ context.Context, _ client.DialOptions) (*client.Client, *protocol.InitializeResult, error) {
+		c1, c2 := net.Pipe()
+		sc := jsonrpc.New(c1)
+		sc.Handle(protocol.MethodProjectOpen, func(_ context.Context, _ json.RawMessage) (any, error) {
+			return protocol.ProjectRef{Root: "/private/tmp/real-repo"}, nil
+		})
+		go func() { _ = sc.Serve(ctx) }()
+		t.Cleanup(func() { _ = sc.Close() })
+
+		cli := client.New(c2)
+		go func() { _ = cli.Serve(ctx) }()
+		t.Cleanup(func() { _ = cli.Close() })
+		return cli, &protocol.InitializeResult{ProtocolVersion: protocol.ProtocolVersion}, nil
+	}, nil)
+
+	shell.RegisterWindowSpec(bridge.WindowSpec{
+		Name: "win-1",
+		Kind: bridge.WindowKindProject,
+		Root: "/tmp/symlink-repo",
+	})
+	proj, err := svc.ProjectOpen(ctxForWindow("win-1"), "/tmp/symlink-repo")
+	if err != nil {
+		t.Fatalf("ProjectOpen: %v", err)
+	}
+	if proj.Root != "/private/tmp/real-repo" {
+		t.Fatalf("proj.Root = %q, want /private/tmp/real-repo", proj.Root)
+	}
+	host.mu.Lock()
+	updated := slices.Clone(host.updatedSpecs)
+	host.mu.Unlock()
+	if len(updated) != 1 || updated[0].Name != "win-1" || updated[0].Root != "/private/tmp/real-repo" {
+		t.Fatalf("updatedSpecs = %+v, want win-1 rebound to /private/tmp/real-repo", updated)
+	}
+}
+
+func TestSecondInstanceDefaultSocketPreservesLiveWindowClients(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("SAGITTARIUS_HOME", home)
+	defaultSock, err := client.DefaultSocketPath()
+	if err != nil {
+		t.Fatalf("DefaultSocketPath: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	t.Cleanup(cancel)
+
+	svc := bridge.New(bridge.LaunchFlags{}, "test")
+	host := newMultiWindowMockHost()
+	shell := bridge.BindShell(svc)
+	shell.AttachHost(host)
+	t.Cleanup(func() { _ = shell.Close() })
+
+	var dialMu sync.Mutex
+	dialCount := 0
+	svc.SetDialForTest(func(_ context.Context, _ client.DialOptions) (*client.Client, *protocol.InitializeResult, error) {
+		dialMu.Lock()
+		dialCount++
+		dialMu.Unlock()
+
+		c1, c2 := net.Pipe()
+		sc := jsonrpc.New(c1)
+		sc.Handle(protocol.MethodProjectList, func(_ context.Context, _ json.RawMessage) (any, error) {
+			return protocol.ProjectListResult{}, nil
+		})
+		sc.Handle(protocol.MethodSessionList, func(_ context.Context, _ json.RawMessage) (any, error) {
+			return protocol.SessionListResult{}, nil
+		})
+		sc.Handle(protocol.MethodRemoteList, func(_ context.Context, _ json.RawMessage) (any, error) {
+			return protocol.RemoteListResult{}, nil
+		})
+		go func() { _ = sc.Serve(ctx) }()
+		t.Cleanup(func() { _ = sc.Close() })
+
+		cli := client.New(c2)
+		go func() { _ = cli.Serve(ctx) }()
+		t.Cleanup(func() { _ = cli.Close() })
+		return cli, &protocol.InitializeResult{ProtocolVersion: protocol.ProtocolVersion}, nil
+	}, nil)
+
+	shell.RegisterWindowSpec(bridge.WindowSpec{Name: "main", Kind: bridge.WindowKindAll})
+	if _, err := svc.Bootstrap(ctxForWindow("main")); err != nil {
+		t.Fatalf("Bootstrap(main): %v", err)
+	}
+
+	var raceSpecName string
+	var bootErr error
+	host.onOpen = func(spec bridge.WindowSpec, params bridge.OpenWindowParams) {
+		raceSpecName = spec.Name
+		shell.RegisterWindowOpen(spec, params.Action)
+		_, bootErr = svc.BootstrapWindow(
+			bridge.WithRuntimeClientID(ctxForWindow("main"), "cid-second"),
+			spec.Name,
+			"cid-second",
+		)
+	}
+
+	// Simulate CLI hand-off passing the explicit default socket while main
+	// booted from Finder with socketPath == "".
+	shell.HandleSecondInstance(bridge.LaunchFlags{
+		SocketPath: defaultSock,
+		WorkDir:    "/repo/second",
+		NewWindow:  true,
+		WindowKind: bridge.WindowKindProject,
+	})
+	if bootErr != nil {
+		t.Fatalf("BootstrapWindow during second-instance open: %v", bootErr)
+	}
+
+	// main's existing daemon client must stay alive (reused without re-dialing).
+	if _, err := svc.ProjectList(ctxForWindow("main")); err != nil {
+		t.Fatalf("main ProjectList after second instance: %v", err)
+	}
+	dialMu.Lock()
+	gotDials := dialCount
+	dialMu.Unlock()
+	if gotDials != 2 {
+		t.Fatalf("dialCount = %d, want 2 (main + win-1; main must not be disconnected)", gotDials)
+	}
+	if got := host.eventsFor(raceSpecName); len(got) != 0 {
+		t.Fatalf("duplicate events on %s after second-instance race = %+v, want none", raceSpecName, got)
+	}
 }

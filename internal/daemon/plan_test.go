@@ -245,13 +245,48 @@ func TestPlanGetAndRespondRPC(t *testing.T) {
 		t.Fatalf("/mode plan: %v", err)
 	}
 
-	// 1. plan/get happy path.
+	// 1. plan/get happy path (legacy docs/plans compatibility).
 	gotPlan, err := cli.PlanGet(ctx, sess.SessionID, "docs/plans/alpha.md")
 	if err != nil {
 		t.Fatalf("PlanGet: %v", err)
 	}
 	if gotPlan.Title != "Alpha Plan" || gotPlan.Path != "docs/plans/alpha.md" || gotPlan.Truncated {
 		t.Fatalf("unexpected PlanGet result: %+v", gotPlan)
+	}
+
+	// 1b. plan/save + plan/get round-trip into active global plans dir.
+	savedGlobal, err := cli.PlanSave(ctx, protocol.PlanSaveParams{
+		SessionID: sess.SessionID,
+		Path:      "global-plan.md",
+		Content:   "# Global Home Plan\n\nStored under global plans dir.\n",
+	})
+	if err != nil {
+		t.Fatalf("PlanSave(global): %v", err)
+	}
+	if savedGlobal.Title != "Global Home Plan" || !strings.HasSuffix(savedGlobal.Path, "/global-plan.md") {
+		t.Fatalf("unexpected PlanSave result: %+v", savedGlobal)
+	}
+	readGlobal, err := cli.PlanGet(ctx, sess.SessionID, savedGlobal.Path)
+	if err != nil {
+		t.Fatalf("PlanGet(global): %v", err)
+	}
+	if readGlobal.Content != "# Global Home Plan\n\nStored under global plans dir.\n" {
+		t.Fatalf("PlanGet(global) content = %q", readGlobal.Content)
+	}
+	// plan/save rejects creating a new file in legacy docs/plans/ and traversal paths.
+	if _, err := cli.PlanSave(ctx, protocol.PlanSaveParams{
+		SessionID: sess.SessionID,
+		Path:      "docs/plans/brand-new.md",
+		Content:   "# Disallowed",
+	}); err == nil {
+		t.Error("PlanSave should reject creating a new file under legacy docs/plans/")
+	}
+	if _, err := cli.PlanSave(ctx, protocol.PlanSaveParams{
+		SessionID: sess.SessionID,
+		Path:      "../escape.md",
+		Content:   "# Escape",
+	}); err == nil {
+		t.Error("PlanSave should reject traversal path")
 	}
 
 	// 2. plan/get traversal + missing file rejected.

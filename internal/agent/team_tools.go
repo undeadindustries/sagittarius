@@ -411,7 +411,7 @@ func (t *teamConfigureMemberTool) Declaration() provider.ToolDeclaration {
 				},
 				"approve_plan_path": map[string]any{
 					"type":        "string",
-					"description": "Workspace-relative path under docs/plans/ or .sagittarius/team/ of the reviewed plan file being approved when switching mode to 'agent' or 'debug'.",
+					"description": "Path to the reviewed plan file (in the member's active plans directory, <projectDir>/team/, or legacy docs/plans/) being approved when switching mode to 'agent' or 'debug'.",
 				},
 				"new_task": map[string]any{
 					"type":        "boolean",
@@ -492,7 +492,7 @@ func (t *teamSendTool) Declaration() provider.ToolDeclaration {
 				},
 				"prompt": map[string]any{
 					"type":        "string",
-					"description": "Self-contained instructions for this turn, referencing any .sagittarius/team/ or docs/plans/ handoff files.",
+					"description": "Self-contained instructions for this turn, referencing any active plans or <projectDir>/team/ handoff files.",
 				},
 				"images": map[string]any{
 					"type":        "array",

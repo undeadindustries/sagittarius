@@ -12,6 +12,8 @@ import (
 	"sync"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
+
+	"github.com/undeadindustries/sagittarius/desktop/internal/bridge"
 )
 
 var (
@@ -116,6 +118,9 @@ func withStrictCSP(next http.Handler) http.Handler {
 		h.Set("Referrer-Policy", "no-referrer")
 		if strings.HasSuffix(r.URL.Path, ".js") || strings.HasSuffix(r.URL.Path, ".mjs") {
 			h.Set("Content-Type", "text/javascript; charset=utf-8")
+		}
+		if cid := strings.TrimSpace(r.Header.Get("x-wails-client-id")); cid != "" {
+			r = r.WithContext(bridge.WithRuntimeClientID(r.Context(), cid))
 		}
 		next.ServeHTTP(w, r)
 	})

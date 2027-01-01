@@ -272,16 +272,17 @@ type Service struct {
 	dial     dialFunc
 	now      func() time.Time
 
-	mu           sync.Mutex
-	launchFlags  LaunchFlags
-	socketPath   string
-	host         Host
-	slots        map[string]*windowSlot
-	trayCli      *client.Client
-	trayUnsub    func()
-	traySessions map[string]struct{}
-	closed       bool
-	tempSessions map[string]struct{}
+	mu            sync.Mutex
+	launchFlags   LaunchFlags
+	socketPath    string
+	host          Host
+	slots         map[string]*windowSlot
+	clientWindows map[string]string // Wails runtime clientId -> window name
+	trayCli       *client.Client
+	trayUnsub     func()
+	traySessions  map[string]struct{}
+	closed        bool
+	tempSessions  map[string]struct{}
 
 	// pendingMu guards pendingApprovals. Lock order: mu before pendingMu
 	// (detachClientLocked nests them); never take mu while holding pendingMu.
@@ -315,6 +316,7 @@ func New(launch LaunchFlags, version string) *Service {
 		launchFlags:      launch,
 		socketPath:       launch.SocketPath,
 		slots:            make(map[string]*windowSlot),
+		clientWindows:    make(map[string]string),
 		tempSessions:     make(map[string]struct{}),
 		pendingApprovals: make(map[string]string),
 	}
@@ -435,6 +437,7 @@ func (s *Service) closeService() error {
 		clear(slot.hotExitClaims)
 	}
 	clear(s.slots)
+	clear(s.clientWindows)
 	if tray := s.detachTrayClientLocked(); tray.cli != nil || tray.unsub != nil {
 		detachedList = append(detachedList, tray)
 	}
@@ -495,11 +498,25 @@ func (s *Service) closeService() error {
 	return firstErr
 }
 
+func sameSocketTarget(a, b string) bool {
+	resolve := func(raw string) string {
+		if trimmed := strings.TrimSpace(raw); trimmed != "" {
+			return filepath.Clean(trimmed)
+		}
+		if def, err := client.DefaultSocketPath(); err == nil && def != "" {
+			return filepath.Clean(def)
+		}
+		return ""
+	}
+	ra, rb := resolve(a), resolve(b)
+	return ra != "" && ra == rb
+}
+
 func (s *Service) handleSecondInstance(flags LaunchFlags) {
 	s.mu.Lock()
 	var staleList []detachedConn
 	var staleApprovals []string
-	if flags.SocketPath != "" && flags.SocketPath != s.socketPath {
+	if flags.SocketPath != "" && !sameSocketTarget(flags.SocketPath, s.socketPath) {
 		for _, slot := range s.slots {
 			d := s.detachSlotClientLocked(slot, false)
 			if d.cli != nil || d.unsub != nil {
@@ -527,7 +544,7 @@ func (s *Service) handleSecondInstance(flags LaunchFlags) {
 	if host == nil {
 		return
 	}
-	if mw, ok := host.(MultiWindowHost); ok {
+	if _, ok := host.(MultiWindowHost); ok {
 		if flags.NewWindow {
 			kind := flags.WindowKind
 			if kind == "" || kind == WindowKindAll {
@@ -537,14 +554,13 @@ func (s *Service) handleSecondInstance(flags LaunchFlags) {
 					kind = WindowKindProject
 				}
 			}
-			spec, err := mw.OpenOrFocusWindow(OpenWindowParams{
+			if _, err := s.OpenWindow(context.Background(), OpenWindowParams{
 				Kind:      kind,
 				HostID:    flags.HostID,
 				Root:      flags.WorkDir,
 				SessionID: flags.SessionID,
-			})
-			if err == nil && spec.Name != "" {
-				s.deliverWindowLaunch(spec.Name, flags)
+			}); err != nil {
+				slog.Warn("desktop: second-instance open scoped window failed", "error", err)
 			}
 			return
 		}
@@ -554,14 +570,13 @@ func (s *Service) handleSecondInstance(flags LaunchFlags) {
 			host.ShowAndFocusWindow()
 			return
 		}
-		spec, err := mw.OpenOrFocusWindow(OpenWindowParams{
+		if _, err := s.OpenWindow(context.Background(), OpenWindowParams{
 			Kind:      WindowKindAll,
 			HostID:    flags.HostID,
 			Root:      flags.WorkDir,
 			SessionID: flags.SessionID,
-		})
-		if err == nil && spec.Name != "" {
-			s.deliverWindowLaunch(spec.Name, flags)
+		}); err != nil {
+			slog.Warn("desktop: second-instance open main window failed", "error", err)
 		}
 		return
 	}
@@ -575,7 +590,11 @@ func (s *Service) handleSecondInstance(flags LaunchFlags) {
 // callers in the same window share one in-flight dial, and failures back off
 // exponentially (1s doubling to 30s).
 func (s *Service) ensureClient(ctx context.Context) (*client.Client, *protocol.InitializeResult, error) {
-	winName := s.windowName(ctx)
+	return s.ensureClientForWindow(ctx, s.windowName(ctx))
+}
+
+func (s *Service) ensureClientForWindow(ctx context.Context, winName string) (*client.Client, *protocol.InitializeResult, error) {
+	winName = normalizeWindowName(winName)
 	for {
 		s.mu.Lock()
 		if s.closed {
@@ -960,9 +979,27 @@ func (s *Service) maybeNotifyInteraction(sessionID string, p protocol.Interactio
 }
 
 // Bootstrap connects to (or starts) the local daemon and returns initial
-// workspace and session metadata for the UI.
+// workspace and session metadata for the calling window.
 func (s *Service) Bootstrap(ctx context.Context) (*BootstrapResult, error) {
-	cli, initRes, err := s.ensureClient(ctx)
+	return s.bootstrapForWindow(ctx, s.windowName(ctx))
+}
+
+// BootstrapWindow binds a WebView's Wails runtime clientId to its registered
+// ?window=<name> slot before dialing the per-window daemon client, ensuring
+// deterministic window scoping even if native window-header lookup falls back
+// to DefaultWindowName during early WebView initialization.
+func (s *Service) BootstrapWindow(ctx context.Context, windowHint, runtimeClientID string) (*BootstrapResult, error) {
+	winName := s.resolveWindowName(ctx, windowHint)
+	if strings.TrimSpace(runtimeClientID) == "" {
+		runtimeClientID = RuntimeClientIDFromContext(ctx)
+	}
+	s.bindRuntimeClientWindow(runtimeClientID, winName)
+	return s.bootstrapForWindow(ctx, winName)
+}
+
+func (s *Service) bootstrapForWindow(ctx context.Context, winName string) (*BootstrapResult, error) {
+	winName = normalizeWindowName(winName)
+	cli, initRes, err := s.ensureClientForWindow(ctx, winName)
 	if err != nil {
 		return nil, err
 	}
@@ -981,7 +1018,6 @@ func (s *Service) Bootstrap(ctx context.Context) (*BootstrapResult, error) {
 		sshAliases = remRes.SSHAliases
 	}
 
-	winName := s.windowName(ctx)
 	s.mu.Lock()
 	slot := s.slotLocked(winName)
 	slot.bootstrapped = true
@@ -1448,9 +1484,43 @@ func (s *Service) ProjectOpenWithHost(ctx context.Context, hostID, root string) 
 	}
 	res, err := cli.ProjectOpenWithHost(ctx, hostID, root)
 	if err == nil {
+		if res != nil && res.Root != "" {
+			s.rebindCanonicalProjectWindowRoot(ctx, hostID, root, res.HostID, res.Root)
+		}
 		s.emitBroadcast(EventListsChanged, nil)
 	}
 	return res, err
+}
+
+func (s *Service) rebindCanonicalProjectWindowRoot(ctx context.Context, reqHostID, reqRoot, canonicalHostID, canonicalRoot string) {
+	winName := s.windowName(ctx)
+	reqHostID = strings.TrimSpace(reqHostID)
+	reqRoot = strings.TrimSpace(reqRoot)
+	effHost := strings.TrimSpace(canonicalHostID)
+	if effHost == "" {
+		effHost = reqHostID
+	}
+	var updated WindowSpec
+	var host Host
+	changed := false
+	s.mu.Lock()
+	if slot, ok := s.slots[winName]; ok &&
+		slot.spec.Kind == WindowKindProject &&
+		slot.spec.Root == reqRoot &&
+		slot.spec.HostID == reqHostID &&
+		(slot.spec.Root != canonicalRoot || slot.spec.HostID != effHost) {
+		slot.spec.Root = canonicalRoot
+		slot.spec.HostID = effHost
+		updated = slot.spec
+		host = s.host
+		changed = true
+	}
+	s.mu.Unlock()
+	if changed {
+		if upd, ok := host.(WindowSpecUpdater); ok && upd != nil {
+			upd.UpdateWindowSpec(updated)
+		}
+	}
 }
 
 // ProjectForget removes a project from the sidebar list. The daemon keeps its
@@ -2076,6 +2146,14 @@ func (s *Service) PlanGet(ctx context.Context, sessionID, planPath string) (*pro
 		return nil, err
 	}
 	return cli.PlanGet(ctx, sessionID, planPath)
+}
+
+func (s *Service) PlanSave(ctx context.Context, p protocol.PlanSaveParams) (*protocol.PlanSaveResult, error) {
+	cli, _, err := s.ensureClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return cli.PlanSave(ctx, p)
 }
 
 func (s *Service) PlanRespond(ctx context.Context, p protocol.PlanRespondParams) (*protocol.PlanRespondResult, error) {

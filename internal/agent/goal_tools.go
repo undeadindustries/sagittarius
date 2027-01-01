@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"path/filepath"
 	"strings"
 
 	"github.com/undeadindustries/sagittarius/internal/goal"
@@ -223,49 +224,52 @@ func (t *updateGoalTool) transitionInterviewToActive(
 		return nil, err
 	}
 
-	relSpecPath := goal.SpecPathForObjective(g.Objective)
-	fullSpec := formatGoalSpecDocument(g.Objective, relSpecPath, specMD, criteria)
+	specFileName := goal.SpecFileNameForObjective(g.Objective)
+	specDisplayPath := goal.SpecPathForObjective(g.Objective)
+	fullSpec := ""
 	if t.runner.workspace != nil {
-		absPlansDir, err := t.runner.workspace.ResolvePath("docs/plans")
+		rp, err := t.runner.workspace.ResolvePlanTarget(specFileName, tools.PlanResolveOptions{
+			AllowBareName: true,
+			ForWrite:      true,
+		})
 		if err != nil {
-			return nil, fmt.Errorf("resolve goal plans directory: %w", err)
+			return nil, fmt.Errorf("resolve goal spec path %s: %w", specFileName, err)
 		}
-		absSpec, err := t.runner.workspace.ResolvePath(relSpecPath)
-		if err != nil {
-			return nil, fmt.Errorf("resolve goal spec path %s: %w", relSpecPath, err)
-		}
-		host := t.runner.workspace.Host()
-		if err := host.MkdirAll(absPlansDir, 0o755); err != nil {
+		specDisplayPath = rp.DisplayPath
+		fullSpec = formatGoalSpecDocument(g.Objective, specDisplayPath, specMD, criteria)
+		if err := rp.Host.MkdirAll(filepath.Dir(rp.AbsPath), rp.DirPerm); err != nil {
 			return nil, fmt.Errorf("create goal spec directory: %w", err)
 		}
 		if t.runner.snap != nil {
-			t.runner.snap.CaptureWrite(absSpec)
+			t.runner.snap.CaptureWrite(rp.AbsPath)
 		}
-		if err := host.WriteFile(absSpec, []byte(fullSpec), 0o644); err != nil {
-			return nil, fmt.Errorf("write goal spec %s: %w", relSpecPath, err)
+		if err := rp.Host.WriteFile(rp.AbsPath, []byte(fullSpec), rp.FilePerm); err != nil {
+			return nil, fmt.Errorf("write goal spec %s: %w", specDisplayPath, err)
 		}
 		if t.runner.snap != nil {
-			t.runner.snap.CommitWrite(absSpec, "update_goal", "")
+			t.runner.snap.CommitWrite(rp.AbsPath, "update_goal", "")
 		}
 		if t.runner.fileState != nil {
-			t.runner.fileState.RecordWrite(t.runner.agentID, absSpec)
+			t.runner.fileState.RecordWrite(t.runner.agentID, rp.AbsPath)
 		}
+	} else {
+		fullSpec = formatGoalSpecDocument(g.Objective, specDisplayPath, specMD, criteria)
 	}
 
 	sum := sha256.Sum256([]byte(fullSpec))
 	specHash := hex.EncodeToString(sum[:])
 
-	// Persist SpecPath before prompting so Desktop "Open Spec" and file trees
-	// see docs/plans/<slug>-goal.md while the Proceed prompt is on screen.
+	// Persist SpecPath before prompting so Desktop "Open Spec" and Plan Viewer
+	// see the generated spec while the Proceed prompt is on screen.
 	_ = t.runner.UpdateGoal(func(cur *goal.Goal) error {
-		cur.SpecPath = relSpecPath
+		cur.SpecPath = specDisplayPath
 		cur.SpecSHA256 = specHash
 		cur.Note = noteStr
 		return nil
 	})
 	t.runner.syncContextGauge()
 	if emit != nil {
-		emit(ui.StreamEvent{Type: ui.StreamStatusSync, Paths: []string{relSpecPath}})
+		emit(ui.StreamEvent{Type: ui.StreamStatusSync, Paths: []string{specDisplayPath}})
 	}
 
 	// In non-yolo interactive sessions, offer a single-click Proceed gate so
@@ -274,7 +278,7 @@ func (t *updateGoalTool) transitionInterviewToActive(
 		replyCh := make(chan ui.AskAnswer, 1)
 		emit(ui.StreamEvent{
 			Type:        ui.StreamAskUser,
-			AskQuestion: fmt.Sprintf("Goal spec written to %s (%d acceptance criteria). Start autonomous execution?", relSpecPath, len(criteria)),
+			AskQuestion: fmt.Sprintf("Goal spec written to %s (%d acceptance criteria). Start autonomous execution?", specDisplayPath, len(criteria)),
 			AskOptions: []ui.AskOption{
 				{Label: "Proceed with Goal", Description: "Start the autonomous /goal loop against these locked criteria"},
 				{Label: "Keep Refining", Description: "Stay in discovery interview to adjust the spec or criteria"},
@@ -302,7 +306,7 @@ func (t *updateGoalTool) transitionInterviewToActive(
 				}
 				return map[string]any{
 					"result":    "Staying in discovery interview. User feedback: " + feedback,
-					"spec_path": relSpecPath,
+					"spec_path": specDisplayPath,
 					"status":    string(goal.StatusInterviewing),
 				}, nil
 			}
@@ -312,7 +316,7 @@ func (t *updateGoalTool) transitionInterviewToActive(
 	var pausedWhilePrompting goal.Status
 	if err := t.runner.UpdateGoal(func(cur *goal.Goal) error {
 		cur.Note = noteStr
-		cur.SpecPath = relSpecPath
+		cur.SpecPath = specDisplayPath
 		cur.SpecSHA256 = specHash
 		cur.Criteria = criteria
 		cur.StallCount = 0
@@ -333,15 +337,15 @@ func (t *updateGoalTool) transitionInterviewToActive(
 	}
 	if pausedWhilePrompting != "" {
 		return map[string]any{
-			"result":    fmt.Sprintf("Goal spec saved to %s, but goal is currently %s; wait for /goal resume before executing.", relSpecPath, pausedWhilePrompting),
-			"spec_path": relSpecPath,
+			"result":    fmt.Sprintf("Goal spec saved to %s, but goal is currently %s; wait for /goal resume before executing.", specDisplayPath, pausedWhilePrompting),
+			"spec_path": specDisplayPath,
 			"status":    string(pausedWhilePrompting),
 		}, nil
 	}
 
 	return map[string]any{
-		"result":         fmt.Sprintf("Goal spec saved to %s with %d locked acceptance criteria. Autonomous execution is now ACTIVE — begin implementing milestone 1 immediately without asking the user for further input.", relSpecPath, len(criteria)),
-		"spec_path":      relSpecPath,
+		"result":         fmt.Sprintf("Goal spec saved to %s with %d locked acceptance criteria. Autonomous execution is now ACTIVE — begin implementing milestone 1 immediately without asking the user for further input.", specDisplayPath, len(criteria)),
+		"spec_path":      specDisplayPath,
 		"criteria_count": len(criteria),
 		"status":         string(goal.StatusActive),
 	}, nil

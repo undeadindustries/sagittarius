@@ -629,7 +629,8 @@ type PlanCard struct {
 	Comments int    `json:"comments,omitempty"`
 }
 
-// PlanGetParams requests the Markdown contents of a plan file under docs/plans/.
+// PlanGetParams requests the Markdown contents of a plan file from the
+// session's active plans directory (or legacy/team plan paths).
 type PlanGetParams struct {
 	SessionID string `json:"sessionId"`
 	Path      string `json:"path"`
@@ -642,6 +643,22 @@ type PlanGetResult struct {
 	Title     string `json:"title"`
 	Content   string `json:"content"`
 	Truncated bool   `json:"truncated,omitempty"`
+}
+
+// PlanSaveParams overwrites an allowed plan file from the Desktop Plan Viewer
+// without opening it through workspace-confined fs/write.
+type PlanSaveParams struct {
+	SessionID string `json:"sessionId"`
+	Path      string `json:"path"`
+	Content   string `json:"content"`
+}
+
+// PlanSaveResult confirms a saved plan file and returns its normalized path,
+// derived title, and written byte count.
+type PlanSaveResult struct {
+	Path  string `json:"path"`
+	Title string `json:"title"`
+	Bytes int    `json:"bytes"`
 }
 
 // PlanComment is one inline review note attached to a plan/respond call.

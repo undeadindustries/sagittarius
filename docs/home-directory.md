@@ -33,6 +33,7 @@ provider up front.
 | `~/.sagittarius/projects.json` | Maps each absolute project path to a short slug |
 | `~/.sagittarius/tmp/<slug>/.project_root` | Ownership marker (contains the project path) |
 | `~/.sagittarius/history/<slug>/.project_root` | Ownership marker (reserved for checkpointing) |
+| `~/.sagittarius/plans/<slug>/.project_root` | Ownership marker for per-project plans (mode `0700`) |
 
 The slug is derived from the project's folder name (for example a project at
 `/home/you/work/my-app` gets the slug `my-app`). If two different projects share
@@ -47,6 +48,7 @@ a folder name, the second one gets a numeric suffix (`my-app-1`).
 | `~/.sagittarius/tmp/<slug>/chats/*.jsonl` | First conversation turn (session history) |
 | `~/.sagittarius/tmp/<slug>/snapshots/<sessionId>.jsonl` | First snapshotted `write_file` (powers `/diff` and `/undo`) |
 | `~/.sagittarius/tmp/<slug>/spill/sagittarius-spill-*.log` | First oversized shell/grep/find_symbol result (full output; the model sees a head+tail preview) |
+| `~/.sagittarius/plans/<slug>/*.md` | Plan files written in `plan` mode, Team Lead mode, or `/goal --interview` (directory `0700`, files `0600`). Falls back to `<repo>/<projectDir>/plans/` if the global directory is unavailable or read-only |
 | `~/.sagittarius/skills/` | You add a user skill |
 | `~/.sagittarius/prompts/<name>.md` | You save a custom system prompt in `/system-prompt` (directory `0700`, files `0600`) |
 | `~/.sagittarius/agents/` | You add a user agent definition |
@@ -63,6 +65,8 @@ Per-project configuration lives in `<repo>/.sagittarius/` by default
 | `<repo>/<projectDir>/MEMORY.md` | Project-scoped memory entries |
 | `<repo>/<projectDir>/skills/` | Project skills |
 | `<repo>/<projectDir>/agents/` | Project agent definitions |
+| `<repo>/<projectDir>/plans/` | Fallback plan files when `<globalDir>/plans/<slug>/` is unavailable or read-only |
+| `<repo>/<projectDir>/team/` | Team Lead specs, charters, and handoff notes |
 | `<repo>/<projectDir>/trash/` | Soft-deleted workspace files (hidden from explorer, search, and watchers) |
 | `<repo>/<projectDir>/snapshots/` | File snapshots for `/diff` and `/undo` |
 

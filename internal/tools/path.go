@@ -19,11 +19,16 @@ const (
 // Workspace is the trusted root directory and execution host for path
 // validation and tool I/O.
 type Workspace struct {
-	root       string
-	host       Host
-	posix      bool
-	mu         sync.RWMutex
-	projectDir string
+	root            string
+	host            Host
+	posix           bool
+	mu              sync.RWMutex
+	projectDir      string
+	plansDir        string
+	plansDisplayDir string
+	plansHost       Host
+	plansFallback   bool
+	plansSlug       string
 }
 
 // NewWorkspace resolves and validates workDir as the trusted workspace root.
@@ -96,9 +101,9 @@ func (w *Workspace) ProjectDirName() string {
 }
 
 // SetProjectDirName updates the workspace's active per-project metadata
-// directory name so boundary guards and search exclusions track project
-// directory overrides without recreating the Workspace. A blank name resets to
-// SagittariusDirName.
+// directory name so boundary guards, search exclusions, and workspace-fallback
+// plan paths track project directory overrides without recreating the
+// Workspace. A blank name resets to SagittariusDirName.
 func (w *Workspace) SetProjectDirName(name string) {
 	if w == nil {
 		return
@@ -109,7 +114,145 @@ func (w *Workspace) SetProjectDirName(name string) {
 	}
 	w.mu.Lock()
 	w.projectDir = trimmed
+	if w.plansFallback || w.plansDir == "" {
+		w.plansDir = joinForOS(w.posix, w.root, trimmed, PlansSubdirName)
+		w.plansDisplayDir = trimmed + "/" + PlansSubdirName
+		w.plansHost = w.host
+		w.plansFallback = true
+	}
 	w.mu.Unlock()
+}
+
+// PlansConfig carries a workspace's resolved plan directory settings so
+// Runtime, Runner, and cross-workspace helpers can share one configuration
+// snapshot without re-probing global storage.
+type PlansConfig struct {
+	Dir        string
+	DisplayDir string
+	Slug       string
+	Host       Host
+	Fallback   bool
+}
+
+// ApplyPlansConfig applies cfg to w when cfg.Dir is non-empty.
+func (w *Workspace) ApplyPlansConfig(cfg PlansConfig) {
+	if w == nil || strings.TrimSpace(cfg.Dir) == "" {
+		return
+	}
+	w.ConfigurePlansDir(cfg.Dir, cfg.DisplayDir, cfg.Slug, cfg.Host, cfg.Fallback)
+}
+
+// PlansConfig returns a snapshot of the workspace's active plans configuration.
+func (w *Workspace) PlansConfig() PlansConfig {
+	if w == nil {
+		return PlansConfig{Fallback: true}
+	}
+	dir, display, h, fallback, slug, _ := w.plansSnapshot()
+	return PlansConfig{
+		Dir:        dir,
+		DisplayDir: display,
+		Slug:       slug,
+		Host:       h,
+		Fallback:   fallback,
+	}
+}
+
+// ConfigurePlansDir sets the workspace's active plans directory, user-facing
+// display prefix (e.g. "~/.sagittarius/plans/<slug>" or ".sagittarius/plans"),
+// project slug, execution host, and whether the workspace-local fallback is in
+// use. Safe for concurrent callers.
+func (w *Workspace) ConfigurePlansDir(absDir, displayDir, slug string, host Host, fallback bool) {
+	if w == nil {
+		return
+	}
+	if host == nil {
+		host = w.Host()
+	}
+	w.mu.Lock()
+	w.plansDir = strings.TrimSpace(absDir)
+	w.plansDisplayDir = strings.TrimRight(strings.TrimSpace(displayDir), "/")
+	w.plansSlug = strings.TrimSpace(slug)
+	w.plansHost = host
+	w.plansFallback = fallback
+	w.mu.Unlock()
+}
+
+// PlansDir returns the active absolute plans directory for this workspace,
+// defaulting to <wsRoot>/<projectDir>/plans when ConfigurePlansDir was not called.
+func (w *Workspace) PlansDir() string {
+	if w == nil {
+		return ""
+	}
+	dir, _, _, _, _, _ := w.plansSnapshot()
+	return dir
+}
+
+// PlansDisplayDir returns the canonical display prefix for the active plans
+// directory (for example "~/.sagittarius/plans/<slug>" or ".sagittarius/plans").
+func (w *Workspace) PlansDisplayDir() string {
+	if w == nil {
+		return SagittariusDirName + "/" + PlansSubdirName
+	}
+	_, display, _, _, _, _ := w.plansSnapshot()
+	return display
+}
+
+// PlansUsingFallback reports whether this workspace is currently using the
+// in-workspace <projectDir>/plans fallback instead of global home storage.
+func (w *Workspace) PlansUsingFallback() bool {
+	if w == nil {
+		return true
+	}
+	_, _, _, fallback, _, _ := w.plansSnapshot()
+	return fallback
+}
+
+// PlansHost returns the execution host that owns the active plans directory.
+func (w *Workspace) PlansHost() Host {
+	if w == nil {
+		return LocalHost{}
+	}
+	_, _, h, _, _, _ := w.plansSnapshot()
+	return h
+}
+
+func (w *Workspace) plansSnapshot() (absDir, displayDir string, host Host, fallback bool, slug, projDir string) {
+	w.mu.RLock()
+	projDir = w.projectDir
+	absDir = w.plansDir
+	displayDir = w.plansDisplayDir
+	host = w.plansHost
+	fallback = w.plansFallback
+	slug = w.plansSlug
+	w.mu.RUnlock()
+
+	if projDir == "" {
+		projDir = SagittariusDirName
+	}
+	if absDir == "" {
+		absDir = joinForOS(w.posix, w.root, projDir, PlansSubdirName)
+		displayDir = projDir + "/" + PlansSubdirName
+		host = w.Host()
+		fallback = true
+	}
+	if host == nil {
+		host = w.Host()
+	}
+	if displayDir == "" {
+		if fallback {
+			displayDir = projDir + "/" + PlansSubdirName
+		} else {
+			displayDir = absDir
+		}
+	}
+	return absDir, displayDir, host, fallback, slug, projDir
+}
+
+func joinForOS(posix bool, elems ...string) string {
+	if posix {
+		return path.Join(elems...)
+	}
+	return filepath.Join(elems...)
 }
 
 // Host returns the workspace's execution host, defaulting to LocalHost when
@@ -164,14 +307,11 @@ func (w *Workspace) ResolvePath(pathStr string) (string, error) {
 	return real, nil
 }
 
-// resolveExistingPrefix canonicalizes all existing path components using EvalSymlinks.
-// For paths where the target does not exist, it finds the deepest existing ancestor,
-// resolves symlinks on that ancestor, appends the remaining non-existent components,
-// and repeats until all existing symlink components have been fully resolved.
-func resolveExistingPrefix(h Host, abs string) (string, error) {
-	return resolveExistingPrefixForOS(h, abs, HostTargetOS(h) != targetOSWindows)
-}
-
+// resolveExistingPrefixForOS canonicalizes all existing path components using
+// EvalSymlinks. For paths where the target does not exist, it finds the deepest
+// existing ancestor, resolves symlinks on that ancestor, appends the remaining
+// non-existent components, and repeats until all existing symlink components
+// have been fully resolved.
 func resolveExistingPrefixForOS(h Host, abs string, posix bool) (string, error) {
 	current := abs
 	for range 255 {

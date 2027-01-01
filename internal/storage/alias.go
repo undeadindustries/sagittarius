@@ -76,6 +76,10 @@ func (r *projectRegistry) mergeAliasSlugs(data *registryData) {
 				slog.Warn("storage: could not merge chats from alias slug",
 					"project", canonical, "alias", alias, "primary", primary, "err", err)
 			}
+			if err := r.linkAliasPlans(alias, primary); err != nil {
+				slog.Warn("storage: could not merge plans from alias slug",
+					"project", canonical, "alias", alias, "primary", primary, "err", err)
+			}
 		}
 	}
 }
@@ -126,6 +130,51 @@ func (r *projectRegistry) linkAliasChats(alias, primary string) error {
 				continue
 			}
 			errs = append(errs, fmt.Errorf("link %s: %w", e.Name(), err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// linkAliasPlans hard-links non-dotfile regular files in plans/<alias> into
+// plans/<primary> so alias merges preserve plans alongside chats without
+// clobbering .project_root ownership markers.
+func (r *projectRegistry) linkAliasPlans(alias, primary string) error {
+	if r.plansDir == "" {
+		return nil
+	}
+	src := filepath.Join(r.plansDir, alias)
+	dst := filepath.Join(r.plansDir, primary)
+
+	entries, err := os.ReadDir(src)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("read %s: %w", src, err)
+	}
+	var regular []string
+	for _, e := range entries {
+		if !e.Type().IsRegular() || strings.HasPrefix(e.Name(), ".") {
+			continue
+		}
+		regular = append(regular, e.Name())
+	}
+	if len(regular) == 0 {
+		return nil
+	}
+	if err := os.MkdirAll(dst, chatsDirPerm); err != nil {
+		return fmt.Errorf("create %s: %w", dst, err)
+	}
+
+	var errs []error
+	for _, name := range regular {
+		from := filepath.Join(src, name)
+		to := filepath.Join(dst, name)
+		if err := os.Link(from, to); err != nil {
+			if errors.Is(err, fs.ErrExist) && sameFile(from, to) {
+				continue
+			}
+			errs = append(errs, fmt.Errorf("link %s: %w", name, err))
 		}
 	}
 	return errors.Join(errs...)

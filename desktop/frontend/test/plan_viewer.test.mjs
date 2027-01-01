@@ -343,3 +343,83 @@ test("PlanViewerTab keeps footer buttons mounted in place and auto-commits unsav
     dom.restore();
   }
 });
+
+test("PlanViewerTab inline Edit File saves via rpc.planSave and re-renders Markdown", async () => {
+  const dom = installFakeDom();
+  const origPlanGet = rpc.planGet;
+  const origPlanSave = rpc.planSave;
+  const savedCalls = [];
+  rpc.planGet = async () => ({
+    path: "~/.sagittarius/plans/myproj/feature.md",
+    title: "Feature Plan",
+    content: "# Feature Plan\n\nInitial body.\n",
+    truncated: false,
+  });
+  rpc.planSave = async (params) => {
+    savedCalls.push(params);
+    return {
+      path: params.path,
+      title: "Updated Feature Plan",
+      bytes: params.content.length,
+    };
+  };
+
+  try {
+    let savedPath = "";
+    const host = document.createElement("div");
+    const tab = new PlanViewerTab({
+      sessionId: "sess-edit",
+      path: "~/.sagittarius/plans/myproj/feature.md",
+      initialTitle: "Feature Plan",
+      isMac: true,
+      readOnlyLabel: null,
+      busy: false,
+      getDrafts: () => [],
+      setDrafts: () => {},
+      getExecModel: () => ({
+        providerId: "p",
+        model: "m",
+        label: "p/m",
+        tag: "Default",
+        isOverride: false,
+      }),
+      onOpenExecModelMenu: () => {},
+      onRespond: async () => {},
+      onCopyCode: () => {},
+      onSaved: (p) => {
+        savedPath = p;
+      },
+    });
+    tab.render(host);
+    await tab.reload(false);
+
+    const editBtn = host.querySelector(".sag-plan-edit-file-btn");
+    assert.ok(editBtn, "expected Edit File button");
+    editBtn.dispatch("click");
+
+    const editorTa = host.querySelector(".sag-plan-file-editor");
+    assert.ok(editorTa, "expected inline plan editor textarea");
+    editorTa.value = "# Updated Feature Plan\n\nSaved via plan/save.\n";
+    editorTa.dispatch("input");
+
+    const saveBtn = host.querySelector(".sag-plan-edit-save-btn");
+    assert.ok(saveBtn, "expected Save button");
+    saveBtn.dispatch("click");
+    await new Promise((r) => setTimeout(r, 0));
+
+    assert.equal(savedCalls.length, 1);
+    assert.equal(savedCalls[0].path, "~/.sagittarius/plans/myproj/feature.md");
+    assert.equal(savedPath, "~/.sagittarius/plans/myproj/feature.md");
+    assert.equal(host.querySelector(".sag-plan-file-editor"), null, "editor should close after save");
+    assert.ok(
+      (host.textContent ?? "").includes("Saved via plan/save."),
+      "viewer should render saved Markdown content",
+    );
+
+    tab.dispose();
+  } finally {
+    rpc.planGet = origPlanGet;
+    rpc.planSave = origPlanSave;
+    dom.restore();
+  }
+});

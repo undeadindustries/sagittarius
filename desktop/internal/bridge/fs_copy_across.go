@@ -162,8 +162,9 @@ func (s *Service) fsCopyAcrossWithLimits(ctx context.Context, in FsCopyAcrossPar
 	// transparently fall back to chunked streaming below.
 	if initRes != nil && initRes.Capabilities.FSCopyAcross && isFastPathCopyAcrossEligible(in.SrcRef, in.DstRef) {
 		fastProg := &uploadProgressTracker{
-			svc:   s,
-			jobID: jobID,
+			svc:     s,
+			winName: s.windowName(ctx),
+			jobID:   jobID,
 		}
 		fastProg.emitForce("")
 		fastRes, fastErr := cli.FSCopyAcross(transferCtx, protocol.FSCopyAcrossParams{
@@ -318,6 +319,7 @@ func (s *Service) fsCopyAcrossWithLimits(ctx context.Context, in FsCopyAcrossPar
 
 	prog := &uploadProgressTracker{
 		svc:        s,
+		winName:    s.windowName(ctx),
 		jobID:      jobID,
 		totalBytes: plan.totalBytes,
 		totalFiles: plan.totalFiles,

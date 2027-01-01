@@ -436,6 +436,18 @@ export interface PlanGetResult {
   truncated?: boolean | undefined;
 }
 
+export interface PlanSaveParams {
+  sessionId: string;
+  path: string;
+  content: string;
+}
+
+export interface PlanSaveResult {
+  path: string;
+  title: string;
+  bytes: number;
+}
+
 export interface PlanComment {
   headingTrail?: string | undefined;
   quote?: string | undefined;

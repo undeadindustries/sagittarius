@@ -192,6 +192,7 @@ var daemonMethodPolicies = map[string]methodPolicy{
 	protocol.MethodModesSet: {kind: policyCap, cap: tlsca.CapAdmin},
 
 	protocol.MethodPlanGet:     {kind: policyCap, cap: tlsca.CapRead},
+	protocol.MethodPlanSave:    {kind: policyCap, cap: tlsca.CapApprove},
 	protocol.MethodPlanRespond: {kind: policyCap, cap: tlsca.CapPrompt},
 
 	protocol.MethodTeamConfigure: {kind: policyCap, cap: tlsca.CapApprove},

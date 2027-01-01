@@ -57,7 +57,10 @@ type RuntimeConfig struct {
 	// ProjectDirName overrides the workspace-local metadata directory name
 	// (defaults to config.SagittariusDir when blank).
 	ProjectDirName string
-	Host           tools.Host
+	// PlansConfig configures the workspace's active plans directory (global home
+	// or workspace fallback) for file tools bound to this Runtime.
+	PlansConfig tools.PlansConfig
+	Host        tools.Host
 	// LSPPool, when non-nil, shares an externally refcounted project LSP pool
 	// across sessions on the same workspace; Runtime.Close leaves its lifecycle
 	// to the caller.
@@ -115,6 +118,7 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
 	if pd := strings.TrimSpace(cfg.ProjectDirName); pd != "" {
 		ws.SetProjectDirName(pd)
 	}
+	ws.ApplyPlansConfig(cfg.PlansConfig)
 	hostEnv, _ := ws.Host().Env(ctx)
 	var clientEnv []string
 	if !isDefaultLocalHost(ws.Host()) {

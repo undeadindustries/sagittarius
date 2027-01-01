@@ -101,6 +101,8 @@ func GenerateSchema() ([]byte, error) {
 		reflect.TypeFor[PlanCard](),
 		reflect.TypeFor[PlanGetParams](),
 		reflect.TypeFor[PlanGetResult](),
+		reflect.TypeFor[PlanSaveParams](),
+		reflect.TypeFor[PlanSaveResult](),
 		reflect.TypeFor[PlanComment](),
 		reflect.TypeFor[PlanRespondParams](),
 		reflect.TypeFor[PlanRespondResult](),

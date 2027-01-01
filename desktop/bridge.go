@@ -33,8 +33,9 @@ type wailsHost struct {
 }
 
 var (
-	_ bridge.Host            = (*wailsHost)(nil)
-	_ bridge.MultiWindowHost = (*wailsHost)(nil)
+	_ bridge.Host              = (*wailsHost)(nil)
+	_ bridge.MultiWindowHost   = (*wailsHost)(nil)
+	_ bridge.WindowSpecUpdater = (*wailsHost)(nil)
 )
 
 func (h *wailsHost) EmitEvent(name string, data any) {
@@ -66,6 +67,12 @@ func (h *wailsHost) OpenOrFocusWindow(params bridge.OpenWindowParams) (bridge.Wi
 		return bridge.WindowSpec{}, errors.New("window manager not initialized")
 	}
 	return h.wm.OpenOrFocus(params)
+}
+
+func (h *wailsHost) UpdateWindowSpec(spec bridge.WindowSpec) {
+	if h.wm != nil {
+		h.wm.UpdateWindowSpec(spec)
+	}
 }
 
 func (h *wailsHost) FocusWindow(winName string) {

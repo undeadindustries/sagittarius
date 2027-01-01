@@ -73,6 +73,27 @@ func TestProceedCommand(t *testing.T) {
 		}
 	})
 
+	t.Run("appends leading @skill: tokens after planflow preamble without breaking path resolution", func(t *testing.T) {
+		deps, _, hooks := testDeps(t, nil)
+		hooks.interactionMode = modes.ModePlan
+		hooks.latestPlan = &planflow.Card{
+			Path:  "docs/plans/auth.md",
+			Title: "Auth Plan",
+		}
+		proc := slash.NewProcessor()
+		res := proc.Process(context.Background(), `/proceed @skill:golang @skill:my\ skill`, deps)
+		if res.Err != nil {
+			t.Fatalf("unexpected error: %v", res.Err)
+		}
+		kind, card, _, ok := planflow.ParseResponse(res.SubmitPrompt)
+		if !ok || kind != planflow.ActionProceed || card.Path != "docs/plans/auth.md" {
+			t.Fatalf("ParseResponse failed on skill-annotated proceed prompt: %q", res.SubmitPrompt)
+		}
+		if !strings.HasSuffix(res.SubmitPrompt, `@skill:golang @skill:my\ skill`) {
+			t.Fatalf("SubmitPrompt missing trailing skills: %q", res.SubmitPrompt)
+		}
+	})
+
 	t.Run("errors cleanly when no plan presented and no path passed", func(t *testing.T) {
 		deps, _, hooks := testDeps(t, nil)
 		hooks.interactionMode = modes.ModePlan

@@ -16,12 +16,19 @@ func TestPresentPlanTool(t *testing.T) {
 	t.Parallel()
 
 	root := t.TempDir()
-	plansDir := filepath.Join(root, tools.PlansDirRelative)
+	plansDir := filepath.Join(root, tools.SagittariusDirName, tools.PlansSubdirName)
 	if err := os.MkdirAll(plansDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	planFile := filepath.Join(plansDir, "add-flag.md")
 	if err := os.WriteFile(planFile, []byte("# Add Flag\n\nDetails."), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	legacyDir := filepath.Join(root, tools.PlansDirRelative)
+	if err := os.MkdirAll(legacyDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(legacyDir, "legacy.md"), []byte("# Legacy\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -43,14 +50,28 @@ func TestPresentPlanTool(t *testing.T) {
 		if execErr != nil {
 			t.Fatalf("ExecuteInteractive: %v", execErr)
 		}
-		if res["status"] != "presented" || res["path"] != "docs/plans/add-flag.md" {
+		if res["status"] != "presented" || res["path"] != ".sagittarius/plans/add-flag.md" {
 			t.Fatalf("unexpected result: %+v", res)
 		}
 		if len(gotEvents) != 1 || gotEvents[0].Type != ui.StreamPlanReady || gotEvents[0].Plan == nil {
 			t.Fatalf("expected 1 StreamPlanReady event, got %+v", gotEvents)
 		}
-		if gotEvents[0].Plan.Path != "docs/plans/add-flag.md" || gotEvents[0].Plan.Title != "Add Version Flag" {
+		if gotEvents[0].Plan.Path != ".sagittarius/plans/add-flag.md" || gotEvents[0].Plan.Title != "Add Version Flag" {
 			t.Errorf("unexpected plan card: %+v", gotEvents[0].Plan)
+		}
+	})
+
+	t.Run("presents legacy docs/plans file explicitly", func(t *testing.T) {
+		res, execErr := tool.ExecuteInteractive(context.Background(), map[string]any{
+			tools.PresentPlanParamPath:    "docs/plans/legacy.md",
+			tools.PresentPlanParamTitle:   "Legacy Plan",
+			tools.PresentPlanParamSummary: "Still supported.",
+		}, true, nil)
+		if execErr != nil {
+			t.Fatalf("ExecuteInteractive legacy: %v", execErr)
+		}
+		if res["path"] != "docs/plans/legacy.md" {
+			t.Fatalf("unexpected legacy path: %+v", res)
 		}
 	})
 

@@ -69,7 +69,7 @@ func (t *editTool) Execute(ctx context.Context, args map[string]any) (map[string
 	if err != nil {
 		return nil, err
 	}
-	absPath, err := t.ws.ResolvePath(relPath)
+	absPath, host, filePerm, dirPerm, _, err := t.ws.ResolveFileIO(relPath, true)
 	if err != nil {
 		return nil, err
 	}
@@ -93,7 +93,6 @@ func (t *editTool) Execute(ctx context.Context, args map[string]any) (map[string
 		return nil, fmt.Errorf("old_string and new_string are identical; no changes to make")
 	}
 
-	host := t.ws.Host()
 	contentBytes, err := host.ReadFile(absPath)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -104,10 +103,10 @@ func (t *editTool) Execute(ctx context.Context, args map[string]any) (map[string
 				return nil, err
 			}
 			// Create new file
-			if err := host.MkdirAll(hostDir(absPath), 0o755); err != nil {
+			if err := host.MkdirAll(hostDir(absPath), dirPerm); err != nil {
 				return nil, fmt.Errorf("create parent directories: %w", err)
 			}
-			if err := host.WriteFile(absPath, []byte(newStr), 0o644); err != nil {
+			if err := host.WriteFile(absPath, []byte(newStr), filePerm); err != nil {
 				return nil, fmt.Errorf("failed to write new file: %w", err)
 			}
 			return map[string]any{
@@ -126,7 +125,7 @@ func (t *editTool) Execute(ctx context.Context, args map[string]any) (map[string
 			return nil, fmt.Errorf("old_string is empty but the file exists and is not empty. Use write_file if you intend to completely replace the file's contents, or provide the exact old_string to replace")
 		}
 		// Existing 0-byte file with empty old_string: write new_string directly.
-		if err := host.WriteFile(absPath, []byte(newStr), 0o644); err != nil {
+		if err := host.WriteFile(absPath, []byte(newStr), filePerm); err != nil {
 			return nil, fmt.Errorf("failed to write file: %w", err)
 		}
 		return map[string]any{
@@ -191,7 +190,7 @@ func (t *editTool) Execute(ctx context.Context, args map[string]any) (map[string
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if err := host.WriteFile(absPath, []byte(newContent), 0o644); err != nil {
+	if err := host.WriteFile(absPath, []byte(newContent), filePerm); err != nil {
 		return nil, fmt.Errorf("failed to write file: %w", err)
 	}
 

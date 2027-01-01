@@ -483,6 +483,7 @@ func (s *Service) FsUploadDropped(ctx context.Context, in FsUploadDroppedParams)
 
 	prog := &uploadProgressTracker{
 		svc:        s,
+		winName:    s.windowName(ctx),
 		jobID:      jobID,
 		totalBytes: entry.totalBytes,
 		totalFiles: countRegularFiles(entry.paths),
@@ -621,6 +622,7 @@ func (s *Service) FsUploadDropped(ctx context.Context, in FsUploadDroppedParams)
 
 type uploadProgressTracker struct {
 	svc        *Service
+	winName    string
 	jobID      string
 	totalFiles int
 	filesDone  int
@@ -650,13 +652,7 @@ func (p *uploadProgressTracker) emitForce(currentPath string) {
 }
 
 func (p *uploadProgressTracker) emit(currentPath string) {
-	p.svc.mu.Lock()
-	h := p.svc.host
-	p.svc.mu.Unlock()
-	if h == nil {
-		return
-	}
-	h.EmitEvent(EventUploadProgress, UploadProgressEvent{
+	p.svc.emitToWindow(p.winName, EventUploadProgress, UploadProgressEvent{
 		JobID:       p.jobID,
 		CurrentPath: currentPath,
 		FilesDone:   p.filesDone,

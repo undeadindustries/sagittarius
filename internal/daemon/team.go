@@ -2039,24 +2039,35 @@ func (tc *teamCoordinator) ConfigureMember(ctx context.Context, leadMS *managedS
 		if ws == nil {
 			return agent.TeamMemberInfo{}, fmt.Errorf("member has no workspace")
 		}
-		absPath, relPath, rErr := ws.ResolvePlanOrTeamPath(req.ApprovePlanPath, true)
+		rp, rErr := ws.ResolvePlanTarget(req.ApprovePlanPath, tools.PlanResolveOptions{
+			AllowBareName:      true,
+			AllowTeam:          true,
+			AllowLegacyDocs:    true,
+			AllowMigratedRemap: true,
+		})
 		if rErr != nil {
 			return agent.TeamMemberInfo{}, fmt.Errorf("approve_plan_path: %w", rErr)
 		}
-		data, readErr := ws.Host().ReadFile(absPath)
+		data, readErr := rp.Host.ReadFile(rp.AbsPath)
 		if readErr != nil {
-			return agent.TeamMemberInfo{}, fmt.Errorf("approve_plan_path %q could not be read: %w", relPath, readErr)
+			return agent.TeamMemberInfo{}, fmt.Errorf("approve_plan_path %q could not be read: %w", rp.DisplayPath, readErr)
 		}
 		if len(strings.TrimSpace(string(data))) < minApprovedPlanBytes {
-			return agent.TeamMemberInfo{}, fmt.Errorf("approve_plan_path %q is empty or too short (< %d bytes) to be a valid plan", relPath, minApprovedPlanBytes)
+			return agent.TeamMemberInfo{}, fmt.Errorf("approve_plan_path %q is empty or too short (< %d bytes) to be a valid plan", rp.DisplayPath, minApprovedPlanBytes)
 		}
 		sum := sha256.Sum256(data)
-		approvedRel = relPath
+		approvedRel = rp.DisplayPath
 		approvedSHA = hex.EncodeToString(sum[:])
 	}
 
 	if (targetMode == modes.ModeAgent || targetMode == modes.ModeDebug) && reqPlan && !alreadyApproved && !approveRequested {
-		return agent.TeamMemberInfo{}, fmt.Errorf("plan approval required before switching member %q to %s: keep member in 'plan' mode to write a plan under docs/plans/ or .sagittarius/team/, inspect the file, and call team_configure_member with approve_plan_path", lease.name, targetMode.String())
+		plansHint := "~/.sagittarius/plans/<project-slug>/"
+		teamHint := ".sagittarius/team/"
+		if ws := memberMS.eng.Runner.Workspace(); ws != nil {
+			plansHint = ws.PlansDisplayDir() + "/"
+			teamHint = ws.ProjectDirName() + "/" + tools.TeamSubdirName + "/"
+		}
+		return agent.TeamMemberInfo{}, fmt.Errorf("plan approval required before switching member %q to %s: keep member in 'plan' mode to write a plan under %s or %s, inspect the file, and call team_configure_member with approve_plan_path", lease.name, targetMode.String(), plansHint, teamHint)
 	}
 
 	reqOrch := req.Orchestrator
@@ -2971,19 +2982,22 @@ func (tc *teamCoordinator) ReadGrantedFile(ctx context.Context, leadMS *managedS
 	if err != nil {
 		return "", nil, err
 	}
-	absPath, err := toolWS.ResolvePath(relPath)
+	if absPlansDir, slug, pErr := storage.EnsureProjectPlansDir(ws.Key()); pErr == nil {
+		toolWS.ConfigurePlansDir(absPlansDir, config.FormatGlobalDirDisplay(absPlansDir), slug, tools.LocalHost{}, false)
+	}
+	absPath, readHost, _, _, _, err := toolWS.ResolveFileIO(relPath, false)
 	if err != nil {
 		return "", nil, err
 	}
 	if promptimg.IsImageExtension(absPath) {
-		fi, sErr := host.Stat(absPath)
+		fi, sErr := readHost.Stat(absPath)
 		if sErr != nil {
 			return "", nil, sErr
 		}
 		if fi.Size() > promptimg.DefaultMaxBytes {
 			return "", nil, fmt.Errorf("image %q is %d bytes (max %d)", relPath, fi.Size(), promptimg.DefaultMaxBytes)
 		}
-		raw, rErr := host.ReadFile(absPath)
+		raw, rErr := readHost.ReadFile(absPath)
 		if rErr != nil {
 			return "", nil, rErr
 		}
@@ -2998,7 +3012,7 @@ func (tc *teamCoordinator) ReadGrantedFile(ctx context.Context, leadMS *managedS
 			Height:   h,
 		}}, nil
 	}
-	content, truncated, rErr := tools.ReadFileCapped(host, absPath, maxTeamEvalReadBytes)
+	content, truncated, rErr := tools.ReadFileCapped(readHost, absPath, maxTeamEvalReadBytes)
 	if rErr != nil {
 		return "", nil, rErr
 	}
@@ -3626,7 +3640,11 @@ func (tc *teamCoordinator) onMemberTurnFinished(
 		changedFiles = []string{}
 	}
 
-	planPath, planSHA := detectLatestPlanArtifact(memberMS, changedFiles, approvedPlanPath)
+	turnHist := hist
+	if startIdx >= 0 && startIdx <= len(hist) {
+		turnHist = hist[startIdx:]
+	}
+	planPath, planSHA := detectLatestPlanArtifact(memberMS, changedFiles, turnHist, approvedPlanPath)
 
 	outcome := "done"
 	errStr := ""
@@ -4324,17 +4342,50 @@ func writeSpilledReply(memberMS *managedSession, scratchRel, turnID, fullText st
 	return relPath
 }
 
-func detectLatestPlanArtifact(memberMS *managedSession, changedFiles []string, fallbackPath string) (string, string) {
+func detectLatestPlanArtifact(memberMS *managedSession, changedFiles []string, turnHist []provider.Message, fallbackPath string) (string, string) {
 	ws := memberMS.eng.Runner.Workspace()
 	if ws == nil {
 		return "", ""
 	}
 	var candidate string
-	for _, rel := range changedFiles {
-		slashRel := filepath.ToSlash(rel)
-		if strings.HasPrefix(slashRel, "docs/plans/") || strings.Contains(slashRel, "/team/") {
+	resolveOpts := tools.PlanResolveOptions{
+		AllowBareName:      true,
+		AllowTeam:          true,
+		AllowLegacyDocs:    true,
+		AllowMigratedRemap: true,
+	}
+	// First scan turn tool calls (write_file, edit, present_plan) so plans
+	// written to <globalDir>/plans/<slug>/ — which Snapshotter intentionally
+	// skips because they live outside wsRoot — are still detected and hashed.
+	for _, msg := range turnHist {
+		for _, part := range msg.Parts {
+			fc := part.FunctionCall
+			if fc == nil {
+				continue
+			}
+			switch fc.Name {
+			case tools.WriteFileToolName, tools.EditToolName:
+				if p, ok := fc.Args[tools.ParamFilePath].(string); ok && strings.HasSuffix(strings.ToLower(strings.TrimSpace(p)), ".md") {
+					if _, err := ws.ResolvePlanTarget(p, resolveOpts); err == nil {
+						candidate = p
+					}
+				}
+			case tools.PresentPlanToolName:
+				if p, ok := fc.Args[tools.PresentPlanParamPath].(string); ok && strings.TrimSpace(p) != "" {
+					if _, err := ws.ResolvePlanTarget(p, resolveOpts); err == nil {
+						candidate = p
+					}
+				}
+			}
+		}
+	}
+	if candidate == "" {
+		for _, rel := range changedFiles {
+			slashRel := filepath.ToSlash(rel)
 			if strings.HasSuffix(strings.ToLower(slashRel), ".md") {
-				candidate = slashRel
+				if _, err := ws.ResolvePlanTarget(slashRel, resolveOpts); err == nil {
+					candidate = slashRel
+				}
 			}
 		}
 	}
@@ -4344,16 +4395,16 @@ func detectLatestPlanArtifact(memberMS *managedSession, changedFiles []string, f
 	if candidate == "" {
 		return "", ""
 	}
-	abs, rel, err := ws.ResolvePlanOrTeamPath(candidate, true)
+	rp, err := ws.ResolvePlanTarget(candidate, resolveOpts)
 	if err != nil {
 		return "", ""
 	}
-	data, rErr := ws.Host().ReadFile(abs)
+	data, rErr := rp.Host.ReadFile(rp.AbsPath)
 	if rErr != nil {
-		return rel, ""
+		return rp.DisplayPath, ""
 	}
 	sum := sha256.Sum256(data)
-	return rel, hex.EncodeToString(sum[:])
+	return rp.DisplayPath, hex.EncodeToString(sum[:])
 }
 
 func buildSendResultFromRecord(lease *memberLease, tr *memberTurnRecord) agent.TeamSendResult {

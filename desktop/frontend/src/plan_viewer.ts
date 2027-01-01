@@ -28,6 +28,7 @@ export interface PlanViewerOptions {
   onRespond: (action: "proceed" | "feedback") => Promise<void>;
   onCopyCode: (code: string) => void;
   onOpenInEditor?: () => void;
+  onSaved?: (path: string) => void;
 }
 
 /**
@@ -50,6 +51,7 @@ export class PlanViewerTab implements DocTab {
   private readonly onRespond: (action: "proceed" | "feedback") => Promise<void>;
   private readonly onCopyCode: (code: string) => void;
   private readonly onOpenInEditor: (() => void) | undefined;
+  private readonly onSaved: ((path: string) => void) | undefined;
 
   private readOnlyLabel: string | null;
   private busy: boolean;
@@ -70,6 +72,10 @@ export class PlanViewerTab implements DocTab {
   private stale = false;
   private loadError = "";
   private loading = false;
+  private editingFile = false;
+  private editDraftContent = "";
+  private savingFile = false;
+  private saveError = "";
   private anchors: PlanAnchor[] = [];
   private hoveredOrdinal: number | null = null;
   private activeEditor:
@@ -110,6 +116,7 @@ export class PlanViewerTab implements DocTab {
     this.onRespond = opts.onRespond;
     this.onCopyCode = opts.onCopyCode;
     this.onOpenInEditor = opts.onOpenInEditor;
+    this.onSaved = opts.onSaved;
 
     this.keydownHandler = (ev: KeyboardEvent) => this.onKeydown(ev);
   }
@@ -181,6 +188,10 @@ export class PlanViewerTab implements DocTab {
     if (readOnlyLabel && this.activeEditor) {
       this.activeEditor = null;
     }
+    if (readOnlyLabel && this.editingFile) {
+      this.editingFile = false;
+      this.saveError = "";
+    }
     if (!this.container) return;
     if (readOnlyChanged) {
       this.renderDocument();
@@ -190,8 +201,15 @@ export class PlanViewerTab implements DocTab {
     }
   }
 
-  /** Cancels an open inline comment editor on Escape; returns true if handled. */
+  /** Cancels an open inline comment or file editor on Escape; returns true if handled. */
   public cancelOpenEditor(): boolean {
+    if (this.editingFile && !this.savingFile) {
+      this.editingFile = false;
+      this.saveError = "";
+      this.renderDocument();
+      this.renderFooter();
+      return true;
+    }
     if (!this.activeEditor) return false;
     this.activeEditor = null;
     this.renderDocument();
@@ -454,6 +472,67 @@ export class PlanViewerTab implements DocTab {
     this.renderFooter();
   }
 
+  private startFileEdit(): void {
+    if (this.isReadOnly() || !this.loaded || this.loaded.truncated) return;
+    this.activeEditor = null;
+    this.editingFile = true;
+    this.editDraftContent = this.loaded.content;
+    this.saveError = "";
+    this.renderDocument();
+    this.renderFooter();
+    const ta = this.scrollEl?.querySelector<HTMLTextAreaElement>(".sag-plan-file-editor");
+    ta?.focus();
+  }
+
+  private cancelFileEdit(): void {
+    if (this.savingFile) return;
+    this.editingFile = false;
+    this.saveError = "";
+    this.renderDocument();
+    this.renderFooter();
+  }
+
+  private async saveFileEdit(): Promise<void> {
+    if (this.savingFile || !this.editingFile) return;
+    const ta = this.scrollEl?.querySelector<HTMLTextAreaElement>(".sag-plan-file-editor");
+    const nextContent = ta ? ta.value : this.editDraftContent;
+    this.editDraftContent = nextContent;
+    this.savingFile = true;
+    this.saveError = "";
+    this.renderDocument();
+    this.renderFooter();
+
+    try {
+      const saved = await rpc.planSave({
+        sessionId: this.sessionId,
+        path: this.path,
+        content: nextContent,
+      });
+      this.loaded = {
+        path: saved.path || this.path,
+        title: saved.title || this.title,
+        content: nextContent,
+        truncated: false,
+      };
+      this.title = this.loaded.title || this.title;
+      const blocks = parseMarkdownBlocks(nextContent);
+      this.anchors = anchorsFor(blocks);
+      const existing = this.getDrafts();
+      if (existing.length > 0) {
+        this.setDrafts(reanchor(existing, this.anchors));
+      }
+      this.editingFile = false;
+      this.saveError = "";
+      this.onSaved?.(this.loaded.path);
+    } catch (err) {
+      this.saveError = formatError(err);
+    } finally {
+      this.savingFile = false;
+      this.renderDocument();
+      this.renderFooter();
+    }
+  }
+
   private renderDocument(): void {
     if (!this.scrollEl) return;
     const prevTa = this.scrollEl.querySelector<HTMLTextAreaElement>(".sag-plan-comment-textarea");
@@ -462,6 +541,10 @@ export class PlanViewerTab implements DocTab {
     const selEnd = prevTa ? prevTa.selectionEnd : null;
     if (prevTa && this.activeEditor) {
       this.activeEditor.initialBody = prevTa.value;
+    }
+    const prevFileTa = this.scrollEl.querySelector<HTMLTextAreaElement>(".sag-plan-file-editor");
+    if (prevFileTa && this.editingFile) {
+      this.editDraftContent = prevFileTa.value;
     }
     clearNode(this.scrollEl);
 
@@ -472,13 +555,35 @@ export class PlanViewerTab implements DocTab {
         el("span", { className: "badge text-bg-secondary", text: this.readOnlyLabel }),
       );
     }
-    if (this.onOpenInEditor) {
+    if (this.editingFile) {
+      const cancelBtn = btn(
+        "Cancel",
+        "btn btn-sm btn-outline-secondary py-0 px-2 sag-plan-edit-cancel-btn",
+        () => this.cancelFileEdit(),
+      );
+      cancelBtn.disabled = this.savingFile;
+      const saveBtn = btn(
+        this.savingFile ? "Saving…" : "Save",
+        "btn btn-sm btn-primary py-0 px-2 sag-plan-edit-save-btn",
+        () => {
+          void this.saveFileEdit();
+        },
+      );
+      saveBtn.disabled = this.savingFile;
+      metaRight.push(cancelBtn, saveBtn);
+    } else if (!this.isReadOnly() && this.loaded && !this.loaded.truncated) {
       const editBtn = btn(
         "Edit File",
         "btn btn-sm btn-outline-secondary py-0 px-2 sag-plan-edit-file-btn",
-        () => this.onOpenInEditor?.(),
+        () => {
+          if (this.onOpenInEditor) {
+            this.onOpenInEditor();
+          } else {
+            this.startFileEdit();
+          }
+        },
       );
-      editBtn.title = `Open ${this.path} in editor`;
+      editBtn.title = `Edit ${this.path}`;
       metaRight.push(editBtn);
     }
     const metaRow = el("div", { className: "sag-plan-meta" }, [
@@ -505,6 +610,37 @@ export class PlanViewerTab implements DocTab {
       return;
     }
     if (!this.loaded) return;
+
+    if (this.editingFile) {
+      if (this.saveError) {
+        this.scrollEl.appendChild(
+          el("div", {
+            className: "alert alert-danger py-2 px-3 small my-2",
+            text: `Could not save plan: ${this.saveError}`,
+          }),
+        );
+      }
+      const editorTa = el("textarea", {
+        className: "form-control font-monospace sag-plan-file-editor",
+      });
+      editorTa.value = this.editDraftContent;
+      editorTa.disabled = this.savingFile;
+      editorTa.setAttribute("aria-label", `Edit plan ${this.path}`);
+      editorTa.addEventListener("input", () => {
+        this.editDraftContent = editorTa.value;
+      });
+      editorTa.addEventListener("keydown", (ev) => {
+        if ((this.isMac ? ev.metaKey : ev.ctrlKey) && ev.key.toLowerCase() === "s") {
+          ev.preventDefault();
+          void this.saveFileEdit();
+        } else if (ev.key === "Escape") {
+          ev.preventDefault();
+          this.cancelFileEdit();
+        }
+      });
+      this.scrollEl.appendChild(editorTa);
+      return;
+    }
 
     if (this.loaded.truncated) {
       this.scrollEl.appendChild(

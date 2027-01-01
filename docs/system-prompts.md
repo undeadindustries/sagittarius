@@ -61,8 +61,11 @@ distinguishable from a user-pinned one:
   `gpt-5*`/`gpt-6*`/`o1*`/`o3*`/`o4*` (excluding non-reasoning `gpt-5-chat*`),
   Anthropic Claude 4.7+/5+ (and any Claude model on `openai-chat` when extended
   thinking is active), `deepseek-r1*`/`deepseek-reasoner`/`deepseek-v4*`/`deepseek-flash*`,
-  `qwq*`/`qwen3-coder*`/`qwen3.8*`/`qwen4*`, `kimi-k2*`/`kimi-k3*`, and
-  `mistral-5*`. On `openai-chat` and `openai-responses`, if an endpoint returns
+  `qwq*`/`qwen3-coder*`/`qwen3.8*`/`qwen4*`, `kimi-k2*`/`kimi-k3*`,
+  `mistral-5*`/`devstral*`/`codestral*`/`magistral*`, `nemotron*`, `minicpm*`,
+  `glm-4.5*` through `glm-5*`, `minimax-m2*`, `gemma-4*`, `llama-4*`, `gpt-oss*`,
+  `grok-3*`/`grok-4*`, `phi-4-reasoning*`, `granite-4*`, `olmo-3*think*`, and
+  `step-3*`/`step-5*`. On `openai-chat` and `openai-responses`, if an endpoint returns
   HTTP 400 or 422 rejecting `temperature`, Sagittarius retries once without
   `temperature` and remembers that endpoint and model for the session.
 - **compressionThreshold**: user pin -> variant default (`full` 0.45, `lite`

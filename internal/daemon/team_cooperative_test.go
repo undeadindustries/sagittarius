@@ -140,13 +140,13 @@ func (f *coopFixture) handle(w http.ResponseWriter, r *http.Request) {
 		switch toolCount {
 		case 0:
 			raw, _ := json.Marshal(map[string]any{
-				"file_path": "docs/plans/master-plan.md",
+				"file_path": ".sagittarius/plans/master-plan.md",
 				"content":   "# Master Plan\n\n## Phase 1\nBuild core loop.\n",
 			})
 			writeSSEToolCall(w, flusher, "plan-write-1", "write_file", string(raw))
 		case 1:
 			raw, _ := json.Marshal(map[string]any{
-				"path":    "docs/plans/master-plan.md",
+				"path":    ".sagittarius/plans/master-plan.md",
 				"title":   "Master Plan",
 				"summary": "Initial multi-phase master plan.",
 			})
@@ -169,14 +169,14 @@ func (f *coopFixture) handle(w http.ResponseWriter, r *http.Request) {
 		switch toolCount {
 		case 0:
 			raw, _ := json.Marshal(map[string]any{
-				"file_path":  "docs/plans/master-plan.md",
+				"file_path":  ".sagittarius/plans/master-plan.md",
 				"old_string": "Build core loop.",
 				"new_string": "Build core loop and run QA.",
 			})
 			writeSSEToolCall(w, flusher, "plan-edit-1", "edit", string(raw))
 		case 1:
 			raw, _ := json.Marshal(map[string]any{
-				"path":    "docs/plans/master-plan.md",
+				"path":    ".sagittarius/plans/master-plan.md",
 				"title":   "Master Plan",
 				"summary": "Updated master plan with QA.",
 			})
@@ -499,7 +499,7 @@ func TestTeamLeadPresentPlanFeedbackAndProceedKeepsMembers(t *testing.T) {
 	if leadSnap.Session.Mode != "team-lead" {
 		t.Fatalf("mode after present_plan = %q, want team-lead", leadSnap.Session.Mode)
 	}
-	planDoc, err := f.cli.PlanGet(f.ctx, f.lead.SessionID, "docs/plans/master-plan.md")
+	planDoc, err := f.cli.PlanGet(f.ctx, f.lead.SessionID, ".sagittarius/plans/master-plan.md")
 	if err != nil {
 		t.Fatalf("PlanGet: %v", err)
 	}
@@ -510,14 +510,14 @@ func TestTeamLeadPresentPlanFeedbackAndProceedKeepsMembers(t *testing.T) {
 	// 2. Send feedback; Team Lead edits the plan file with edit_file and re-presents.
 	if _, err := f.cli.PlanRespond(f.ctx, protocol.PlanRespondParams{
 		SessionID: f.lead.SessionID,
-		Path:      "docs/plans/master-plan.md",
+		Path:      ".sagittarius/plans/master-plan.md",
 		Action:    "feedback",
 		Comments:  []protocol.PlanComment{{HeadingTrail: "Phase 1", Body: "Add QA."}},
 	}); err != nil {
 		t.Fatalf("PlanRespond(feedback): %v", err)
 	}
 	waitForTurnIdle(t, f.ctx, f.cli, f.lead.SessionID)
-	updatedDoc, err := f.cli.PlanGet(f.ctx, f.lead.SessionID, "docs/plans/master-plan.md")
+	updatedDoc, err := f.cli.PlanGet(f.ctx, f.lead.SessionID, ".sagittarius/plans/master-plan.md")
 	if err != nil {
 		t.Fatalf("PlanGet after feedback: %v", err)
 	}
@@ -529,7 +529,7 @@ func TestTeamLeadPresentPlanFeedbackAndProceedKeepsMembers(t *testing.T) {
 	// receives the Team-Lead coordination prompt + plan_proceed chip.
 	procRes, err := f.cli.PlanRespond(f.ctx, protocol.PlanRespondParams{
 		SessionID: f.lead.SessionID,
-		Path:      "docs/plans/master-plan.md",
+		Path:      ".sagittarius/plans/master-plan.md",
 		Action:    "proceed",
 	})
 	if err != nil {

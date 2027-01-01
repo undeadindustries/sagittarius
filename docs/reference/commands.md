@@ -60,7 +60,7 @@ to later phases — see [Deferred commands](#deferred-commands).
 - **Description:** Manage autonomous run-until-done goals. Starts an objective that evaluates automatically across turns without user input until complete or blocked.
 - **Usage:**
   - `/goal <objective>`: Starts a new one-and-done goal immediately (alias for `/goal start`), replacing any previously finished or paused goal without requiring `/goal clear`. Requires `agent`, `debug`, or `team-lead` mode and `/readonly off`.
-  - `/goal --interview <objective>` (aliases `--clarify`, `-i`): Runs a bounded read-only discovery interview first (asking structured questions via `ask_user`), writes a specification and locked acceptance criteria to `docs/plans/<slug>-goal.md`, and transitions into autonomous execution (immediately under `--yolo`, or after a 1-click **Proceed with Goal** confirmation in `default`/`autoEdit` modes).
+  - `/goal --interview <objective>` (aliases `--clarify`, `-i`): Runs a bounded read-only discovery interview first (asking structured questions via `ask_user`), writes a specification and locked acceptance criteria to `<globalDir>/plans/<project-slug>/<slug>-goal.md` (falling back to `<projectDir>/plans/<slug>-goal.md`), and transitions into autonomous execution (immediately under `--yolo`, or after a 1-click **Proceed with Goal** confirmation in `default`/`autoEdit` modes).
   - `/goal status`: Show current goal status, turn counts, spec path, criteria progress, and evaluator notes.
   - `/goal pause`: Pauses the active goal (or in-progress interview) so the user can intervene.
   - `/goal resume [<note>]`: Reactivates a paused, interrupted, blocked, or budget-limited goal and immediately starts a continuation turn from where work left off (restoring discovery if paused mid-interview).
@@ -644,11 +644,11 @@ again.
 
 ### `/proceed`
 
-- **Description:** Approve a plan under `docs/plans/` and start implementing it
-  in `agent` mode.
+- **Description:** Approve a plan from the active plans directory (or a legacy
+  `docs/plans/` file) and start implementing it in `agent` mode.
 - **Usage:** `/proceed` (uses the latest plan presented in the current session)
-  or `/proceed docs/plans/<file>.md` (validates the path and reads the title
-  from the plan file).
+  or `/proceed <plan-file>.md` (validates the path and reads the title from the
+  plan file).
 - **Behavior:** Switches the session from `plan` mode to `agent` mode if needed
   and submits the structured approval prompt so the agent reads and implements
   the plan. Refuses while a turn is already running.

@@ -566,11 +566,36 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 	}
 
 	projectDir := docs.ProjectDirName()
+	var plansCfg tools.PlansConfig
+	if absPlansDir, slug, pErr := storage.EnsureProjectPlansDir(workspaceKey); pErr == nil {
+		plansCfg = tools.PlansConfig{
+			Dir:        absPlansDir,
+			DisplayDir: config.FormatGlobalDirDisplay(absPlansDir),
+			Slug:       slug,
+			Host:       tools.LocalHost{},
+			Fallback:   false,
+		}
+	} else {
+		slog.Warn("plans: global plans dir unavailable; falling back to project plans dir",
+			"workspace", workspaceKey, "project_dir", projectDir, "err", pErr)
+		fallbackDir := filepath.Join(root, projectDir, tools.PlansSubdirName)
+		if wsIdent.IsRemote() {
+			fallbackDir = path.Join(root, projectDir, tools.PlansSubdirName)
+		}
+		plansCfg = tools.PlansConfig{
+			Dir:        fallbackDir,
+			DisplayDir: projectDir + "/" + tools.PlansSubdirName,
+			Host:       host,
+			Fallback:   true,
+		}
+	}
+
 	skillsEnabled := config.SkillsEnabled(settings, nil)
 	runtime, err := agent.NewRuntime(ctx, agent.RuntimeConfig{
 		Settings:                 settings,
 		WorkDir:                  root,
 		ProjectDirName:           projectDir,
+		PlansConfig:              plansCfg,
 		Host:                     host,
 		LSPPool:                  opts.LSPPool,
 		ClientName:               "sagittarius",
@@ -738,10 +763,7 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 	}
 
 	globalHome, _ := storage.EnsureGlobalHome()
-	plansDir := filepath.Join(root, "docs", "plans")
-	if wsIdent.IsRemote() {
-		plansDir = path.Join(root, "docs", "plans")
-	}
+	plansDir := plansCfg.Dir
 	var clientEnv []string
 	if !isLocalDefaultHost {
 		clientEnv = os.Environ()
@@ -785,6 +807,7 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 		Model:                 model,
 		WorkDir:               root,
 		ProjectDirName:        projectDir,
+		PlansConfig:           plansCfg,
 		Host:                  host,
 		Interactive:           runnerInteractive,
 		ApprovalMode:          approvalMode,

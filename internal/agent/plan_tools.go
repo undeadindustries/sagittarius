@@ -11,9 +11,9 @@ import (
 	"github.com/undeadindustries/sagittarius/internal/ui"
 )
 
-// presentPlanTool lets the model hand a completed plan under docs/plans/ to
-// the user as a structured review card (ui.StreamPlanReady). It is non-blocking
-// and only permitted in plan mode (see tools.InteractionModeAllowTool).
+// presentPlanTool lets the model hand a completed plan file to the user as a
+// structured review card (ui.StreamPlanReady). It is non-blocking and only
+// permitted in plan and team-lead modes (see tools.InteractionModeAllowTool).
 type presentPlanTool struct {
 	runner *Runner
 }
@@ -24,14 +24,14 @@ func (t *presentPlanTool) RequiresConfirmation() bool { return false }
 func (t *presentPlanTool) Declaration() provider.ToolDeclaration {
 	return provider.ToolDeclaration{
 		Name: tools.PresentPlanToolName,
-		Description: "Present a finished plan file under docs/plans/ to the user for review and approval. " +
+		Description: "Present a finished plan file from the active project plans directory to the user for review and approval. " +
 			"Call this only after writing or updating the plan file, then stop your turn and wait for the user to proceed or send feedback.",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				tools.PresentPlanParamPath: map[string]any{
 					"type":        "string",
-					"description": "Repo-relative path to the plan file under docs/plans/ (for example docs/plans/my-feature.md).",
+					"description": "Path to the plan file in the active plans directory (full path, ~/... path, or bare filename like my-feature.md).",
 				},
 				tools.PresentPlanParamTitle: map[string]any{
 					"type":        "string",
@@ -80,19 +80,24 @@ func (t *presentPlanTool) ExecuteInteractive(
 	if ws == nil {
 		return nil, fmt.Errorf("present_plan requires a workspace")
 	}
-	abs, rel, err := ws.ResolvePlanOrTeamPath(card.Path, true)
+	rp, err := ws.ResolvePlanTarget(card.Path, tools.PlanResolveOptions{
+		AllowBareName:      true,
+		AllowTeam:          true,
+		AllowLegacyDocs:    true,
+		AllowMigratedRemap: true,
+	})
 	if err != nil {
 		return nil, err
 	}
-	info, err := ws.Host().Stat(abs)
+	info, err := rp.Host.Stat(rp.AbsPath)
 	if err != nil {
-		return nil, fmt.Errorf("plan file %s not found: write it before calling present_plan", rel)
+		return nil, fmt.Errorf("plan file %s not found: write it before calling present_plan", rp.DisplayPath)
 	}
 	if info.IsDir() {
-		return nil, fmt.Errorf("plan path %s is a directory, not a plan file", rel)
+		return nil, fmt.Errorf("plan path %s is a directory, not a plan file", rp.DisplayPath)
 	}
 
-	card.Path = rel
+	card.Path = rp.DisplayPath
 	cardCopy := card
 	if emit != nil {
 		emit(ui.StreamEvent{

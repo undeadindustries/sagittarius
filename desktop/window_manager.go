@@ -112,7 +112,7 @@ func (wm *windowManager) OpenOrFocus(params bridge.OpenWindowParams) (bridge.Win
 	wm.mu.Unlock()
 
 	if wm.shell != nil {
-		wm.shell.RegisterWindowSpec(spec)
+		wm.shell.RegisterWindowOpen(spec, params.Action)
 	}
 
 	if title == "" {
@@ -235,6 +235,14 @@ func (wm *windowManager) windowByName(name string) *application.WebviewWindow {
 	return nil
 }
 
+func (wm *windowManager) UpdateWindowSpec(spec bridge.WindowSpec) {
+	wm.mu.Lock()
+	if entry, ok := wm.windows[spec.Name]; ok {
+		entry.spec = spec
+	}
+	wm.mu.Unlock()
+}
+
 // ActiveWindow returns the currently focused window, falling back to the most
 // recently focused open window, then "main", then any open window.
 func (wm *windowManager) ActiveWindow() *application.WebviewWindow {
@@ -312,7 +320,11 @@ func (wm *windowManager) FocusWindowForSession(sessionID string) string {
 
 func (wm *windowManager) EmitWindowEvent(winName, eventName string, data any) {
 	if w := wm.windowByName(winName); w != nil {
-		w.EmitEvent(eventName, data)
+		w.DispatchWailsEvent(&application.CustomEvent{
+			Name:   eventName,
+			Data:   data,
+			Sender: winName,
+		})
 	}
 }
 

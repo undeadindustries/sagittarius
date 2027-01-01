@@ -101,8 +101,15 @@ func TestInteractionModeAllowPlanWritesPlansOnly(t *testing.T) {
 	t.Parallel()
 
 	root := t.TempDir()
-	plansDir := filepath.Join(root, PlansDirRelative)
+	plansDir := filepath.Join(root, SagittariusDirName, PlansSubdirName)
 	if err := os.MkdirAll(plansDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	legacyDir := filepath.Join(root, PlansDirRelative)
+	if err := os.MkdirAll(legacyDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(legacyDir, "existing.md"), []byte("# Old"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	ws, err := NewWorkspace(root)
@@ -111,11 +118,25 @@ func TestInteractionModeAllowPlanWritesPlansOnly(t *testing.T) {
 	}
 
 	allowed, _ := InteractionModeAllow(modes.ModePlan, WriteFileToolName, map[string]any{
-		ParamFilePath:         PlansDirRelative + "/new-plan.md",
+		ParamFilePath:         SagittariusDirName + "/" + PlansSubdirName + "/new-plan.md",
 		WriteFileParamContent: "plan body",
 	}, ws)
 	if !allowed {
-		t.Fatal("plan mode should allow write under docs/plans")
+		t.Fatal("plan mode should allow write under active plans dir")
+	}
+
+	// Legacy docs/plans/ allows editing an existing file but blocks creating new files.
+	if ok, reason := InteractionModeAllow(modes.ModePlan, WriteFileToolName, map[string]any{
+		ParamFilePath:         PlansDirRelative + "/existing.md",
+		WriteFileParamContent: "revised",
+	}, ws); !ok {
+		t.Fatalf("plan mode should allow updating an existing legacy docs/plans file, got reason=%q", reason)
+	}
+	if ok, _ := InteractionModeAllow(modes.ModePlan, WriteFileToolName, map[string]any{
+		ParamFilePath:         PlansDirRelative + "/brand-new.md",
+		WriteFileParamContent: "new legacy",
+	}, ws); ok {
+		t.Fatal("plan mode must reject creating brand-new files under legacy docs/plans/")
 	}
 
 	allowed, reason := InteractionModeAllow(modes.ModePlan, WriteFileToolName, map[string]any{
@@ -620,12 +641,20 @@ func TestTeamLeadAndPlanModeToolAndPathGates(t *testing.T) {
 	}
 
 	// 3. Path containment for write_file in ModeTeamLead and write_file/edit in ModePlan.
+	if err := os.MkdirAll(filepath.Join(root, PlansDirRelative), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, PlansDirRelative, "existing-spec.md"), []byte("# existing"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	pathCases := []struct {
 		name    string
 		relPath string
 		wantOK  bool
 	}{
-		{name: "docs plans allowed", relPath: "docs/plans/game-spec.md", wantOK: true},
+		{name: "active fallback plans allowed", relPath: ".sagittarius/plans/game-spec.md", wantOK: true},
+		{name: "existing legacy docs plans allowed", relPath: "docs/plans/existing-spec.md", wantOK: true},
+		{name: "new legacy docs plans blocked", relPath: "docs/plans/new-spec.md", wantOK: false},
 		{name: "sagittarius team handoff allowed", relPath: ".sagittarius/team/team-1/coder/plan.md", wantOK: true},
 		{name: "source file blocked", relPath: "src/main.go", wantOK: false},
 		{name: "dotdot traversal out of team blocked", relPath: ".sagittarius/team/../../evil.go", wantOK: false},
@@ -661,8 +690,9 @@ func TestTeamLeadAndPlanModeToolAndPathGates(t *testing.T) {
 			gotLeadPresent, _ := InteractionModeAllow(modes.ModeTeamLead, PresentPlanToolName, map[string]any{
 				PresentPlanParamPath: tc.relPath,
 			}, ws)
-			if gotLeadPresent != tc.wantOK {
-				t.Errorf("ModeTeamLead present_plan(%q) = %v, want %v", tc.relPath, gotLeadPresent, tc.wantOK)
+			wantPresent := tc.wantOK || tc.name == "new legacy docs plans blocked"
+			if gotLeadPresent != wantPresent {
+				t.Errorf("ModeTeamLead present_plan(%q) = %v, want %v", tc.relPath, gotLeadPresent, wantPresent)
 			}
 		})
 	}

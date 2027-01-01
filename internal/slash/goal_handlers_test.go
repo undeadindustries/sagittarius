@@ -25,6 +25,36 @@ func TestGoalStartAnnouncesEvaluator(t *testing.T) {
 	}
 }
 
+func TestGoalStartHandlesSkillPrefixesAndInterviewFlag(t *testing.T) {
+	t.Parallel()
+	p := slash.NewProcessor()
+
+	t.Run("skill prefix before --interview", func(t *testing.T) {
+		t.Parallel()
+		deps, _, hooks := testDeps(t, nil)
+		res := p.Process(context.Background(), `/goal @skill:golang @skill:my\ skill --interview build a CLI`, deps)
+		if res.Err != nil {
+			t.Fatalf("Process: %v", res.Err)
+		}
+		if hooks.goal == nil || hooks.goal.Status != goal.StatusInterviewing {
+			t.Fatalf("goal = %+v, want interviewing", hooks.goal)
+		}
+		wantObj := `@skill:golang @skill:my\ skill build a CLI`
+		if hooks.goal.Objective != wantObj {
+			t.Fatalf("Objective = %q, want %q", hooks.goal.Objective, wantObj)
+		}
+	})
+
+	t.Run("rejects empty objective when only @skill: prefix is passed", func(t *testing.T) {
+		t.Parallel()
+		deps, _, _ := testDeps(t, nil)
+		res := p.Process(context.Background(), `/goal @skill:golang`, deps)
+		if res.Err == nil {
+			t.Fatal("expected usage error when objective text is empty")
+		}
+	})
+}
+
 func TestGoalStatusShowsEvaluator(t *testing.T) {
 	t.Parallel()
 	deps, _, hooks := testDeps(t, nil)

@@ -205,6 +205,12 @@ func (r *Runner) rebuildBasePrompt() {
 	} else {
 		customBody = r.customPromptBodyFor(config.ResolveCustomPrompt(settings, providerID, model))
 	}
+	plansDisplay := ""
+	projDirName := r.ProjectDirName()
+	if r.workspace != nil {
+		plansDisplay = r.workspace.PlansDisplayDir()
+		projDirName = r.workspace.ProjectDirName()
+	}
 	base := prompt.Build(prompt.Options{
 		CustomBody:    customBody,
 		ToolsDisabled: toolsDisabled,
@@ -214,13 +220,15 @@ func (r *Runner) rebuildBasePrompt() {
 			Model:        model,
 			ProviderName: r.providerDisplayName(providerID),
 		},
-		ToolNames:      toolNames,
-		Interactive:    r.interactive,
-		IsGitRepo:      isGitRepoWithHost(r.workDir, r.hostOrLocal()),
-		OS:             r.hostOS(),
-		EditEnabled:    containsString(toolNames, tools.EditToolName),
-		SymbolsEnabled: containsString(toolNames, tools.FindSymbolToolName),
-		MemoryEnabled:  containsString(toolNames, tools.SaveMemoryToolName),
+		ToolNames:       toolNames,
+		Interactive:     r.interactive,
+		IsGitRepo:       isGitRepoWithHost(r.workDir, r.hostOrLocal()),
+		OS:              r.hostOS(),
+		EditEnabled:     containsString(toolNames, tools.EditToolName),
+		SymbolsEnabled:  containsString(toolNames, tools.FindSymbolToolName),
+		MemoryEnabled:   containsString(toolNames, tools.SaveMemoryToolName),
+		PlansDirDisplay: plansDisplay,
+		ProjectDirName:  projDirName,
 		// Resolved from the live registry rather than settings so a /settings
 		// toggle or a subagent's OmitSessionTools registry cannot leave the
 		// prompt teaching a tool the model has no way to call (AD-074, AD-078).
@@ -257,22 +265,28 @@ func (r *Runner) applyModeSystemSuffix() {
 		return
 	}
 
+	promptPaths := modes.PromptPaths{ProjectDirName: r.ProjectDirName()}
+	if r.workspace != nil {
+		promptPaths.PlansDirDisplay = r.workspace.PlansDisplayDir()
+		promptPaths.ProjectDirName = r.workspace.ProjectDirName()
+	}
+
 	var suffix string
 	if r.InteractionMode() == modes.ModeTeamLead {
 		if tc := r.TeamController(); tc != nil {
 			if roster, allowCreate, ok := tc.TeamRosterPrompt(); ok {
-				suffix = modes.TeamLeadSystemPromptSuffix(r.sagittariusSettings(), toolsEnabled, allowCreate)
+				suffix = modes.TeamLeadSystemPromptSuffixWithPaths(r.sagittariusSettings(), toolsEnabled, allowCreate, promptPaths)
 				if roster != "" {
 					suffix = appendDirective(suffix, roster)
 				}
 			} else {
-				suffix = modes.SystemPromptSuffixWithTools(modes.ModeTeamLead, r.sagittariusSettings(), toolsEnabled)
+				suffix = modes.SystemPromptSuffixWithPaths(modes.ModeTeamLead, r.sagittariusSettings(), toolsEnabled, promptPaths)
 			}
 		} else {
-			suffix = modes.SystemPromptSuffixWithTools(modes.ModeTeamLead, r.sagittariusSettings(), toolsEnabled)
+			suffix = modes.SystemPromptSuffixWithPaths(modes.ModeTeamLead, r.sagittariusSettings(), toolsEnabled, promptPaths)
 		}
 	} else {
-		suffix = modes.SystemPromptSuffixWithTools(r.InteractionMode(), r.sagittariusSettings(), toolsEnabled)
+		suffix = modes.SystemPromptSuffixWithPaths(r.InteractionMode(), r.sagittariusSettings(), toolsEnabled, promptPaths)
 	}
 	// Only inject the interrogation directive while actively grilling. Paused
 	// sessions must not steer the model to keep asking questions, and
@@ -282,7 +296,11 @@ func (r *Runner) applyModeSystemSuffix() {
 	}
 	if ag := r.Goal(); ag != nil && ag.Status == goal.StatusInterviewing {
 		grillCfg := r.grillDirectiveConfig()
-		suffix = appendDirective(suffix, goal.InterviewDirective(ag.Objective, grillCfg.MaxQuestions, grillCfg.Recommend))
+		specPath := goal.SpecPathForObjective(ag.Objective)
+		if promptPaths.PlansDirDisplay != "" {
+			specPath = promptPaths.PlansDirDisplay + "/" + goal.SpecFileNameForObjective(ag.Objective)
+		}
+		suffix = appendDirective(suffix, goal.InterviewDirectiveForSpec(ag.Objective, specPath, grillCfg.MaxQuestions, grillCfg.Recommend))
 	}
 	// A subagent's charter tells it what it is and what it may touch. It comes
 	// before constraints so a standing constraint still has the last word.

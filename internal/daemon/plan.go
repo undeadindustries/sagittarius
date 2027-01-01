@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"path"
+	"path/filepath"
 	"strings"
 
 	"github.com/undeadindustries/sagittarius/internal/agent"
@@ -31,6 +33,18 @@ func (s *Server) handlePlanGet(ctx context.Context, raw json.RawMessage) (any, e
 	return ms.PlanGet(ctx, in.Path)
 }
 
+func (s *Server) handlePlanSave(ctx context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.PlanSaveParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	ms, err := s.lookupSession(in.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	return ms.PlanSave(ctx, in)
+}
+
 func (s *Server) handlePlanRespond(ctx context.Context, raw json.RawMessage) (any, error) {
 	if err := s.checkCanStartTurn(); err != nil {
 		return nil, err
@@ -46,9 +60,9 @@ func (s *Server) handlePlanRespond(ctx context.Context, raw json.RawMessage) (an
 	return ms.PlanRespond(ctx, in)
 }
 
-// PlanGet reads a plan document strictly under docs/plans/ via the session's
-// ToolHost (so remote SSH workspaces work transparently) and caps the returned
-// content at planflow.MaxPlanViewBytes.
+// PlanGet reads a plan document from the session's active plans directory (or
+// legacy/team plan paths) via the owning Host and caps the returned content at
+// planflow.MaxPlanViewBytes.
 func (ms *managedSession) PlanGet(ctx context.Context, planPath string) (protocol.PlanGetResult, error) {
 	if err := ms.waitWarmup(ctx); err != nil {
 		return protocol.PlanGetResult{}, err
@@ -60,34 +74,102 @@ func (ms *managedSession) PlanGet(ctx context.Context, planPath string) (protoco
 			Message: "session has no workspace",
 		}
 	}
-	abs, rel, err := ws.ResolvePlanOrTeamPath(planPath, true)
+	rp, err := ws.ResolvePlanTarget(planPath, tools.PlanResolveOptions{
+		AllowBareName:      true,
+		AllowTeam:          true,
+		AllowLegacyDocs:    true,
+		AllowMigratedRemap: true,
+	})
 	if err != nil {
 		return protocol.PlanGetResult{}, &jsonrpc.RPCError{
 			Code:    jsonrpc.ErrInvalidParams,
 			Message: err.Error(),
 		}
 	}
-	content, truncated, err := ws.ReadFileCapped(abs, planflow.MaxPlanViewBytes)
+	content, truncated, err := tools.ReadFileCapped(rp.Host, rp.AbsPath, planflow.MaxPlanViewBytes)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return protocol.PlanGetResult{}, &jsonrpc.RPCError{
 				Code:    jsonrpc.ErrInvalidParams,
-				Message: fmt.Sprintf("plan file %s not found", rel),
+				Message: fmt.Sprintf("plan file %s not found", rp.DisplayPath),
 			}
 		}
-		return protocol.PlanGetResult{}, fmt.Errorf("read plan %s: %w", rel, err)
+		return protocol.PlanGetResult{}, fmt.Errorf("read plan %s: %w", rp.DisplayPath, err)
 	}
 
-	title := ms.planTitleForPath(rel)
+	title := ms.planTitleForPath(rp.DisplayPath)
 	if title == "" {
-		title = planflow.ExtractTitleFromMarkdown(content, rel)
+		title = planflow.ExtractTitleFromMarkdown(content, rp.DisplayPath)
 	}
 
 	return protocol.PlanGetResult{
-		Path:      rel,
+		Path:      rp.DisplayPath,
 		Title:     title,
 		Content:   content,
 		Truncated: truncated,
+	}, nil
+}
+
+// PlanSave validates and writes updated Markdown content to a plan file owned
+// by the session's active plans directory, fallback/team directory, or an
+// existing legacy docs/plans file.
+func (ms *managedSession) PlanSave(ctx context.Context, in protocol.PlanSaveParams) (protocol.PlanSaveResult, error) {
+	if ms.team != nil {
+		if err := ms.team.CheckProjectWriteAllowed(ms); err != nil {
+			return protocol.PlanSaveResult{}, err
+		}
+	}
+	if err := ms.waitWarmup(ctx); err != nil {
+		return protocol.PlanSaveResult{}, err
+	}
+	if strings.ContainsRune(in.Content, '\x00') {
+		return protocol.PlanSaveResult{}, &jsonrpc.RPCError{
+			Code:    jsonrpc.ErrInvalidParams,
+			Message: "plan content must be valid text without NUL bytes",
+		}
+	}
+	if len(in.Content) > planflow.MaxPlanViewBytes {
+		return protocol.PlanSaveResult{}, &jsonrpc.RPCError{
+			Code:    jsonrpc.ErrInvalidParams,
+			Message: fmt.Sprintf("plan content exceeds maximum size of %d bytes", planflow.MaxPlanViewBytes),
+		}
+	}
+	ws := ms.eng.Runner.Workspace()
+	if ws == nil {
+		return protocol.PlanSaveResult{}, &jsonrpc.RPCError{
+			Code:    protocol.ErrCodeWorkspaceReq,
+			Message: "session has no workspace",
+		}
+	}
+	rp, err := ws.ResolvePlanTarget(in.Path, tools.PlanResolveOptions{
+		AllowBareName:      true,
+		AllowTeam:          true,
+		AllowLegacyDocs:    true,
+		AllowMigratedRemap: true,
+		ForWrite:           true,
+	})
+	if err != nil {
+		return protocol.PlanSaveResult{}, &jsonrpc.RPCError{
+			Code:    jsonrpc.ErrInvalidParams,
+			Message: err.Error(),
+		}
+	}
+	parentDir := filepath.Dir(rp.AbsPath)
+	if tools.HostTargetOS(rp.Host) != "windows" {
+		parentDir = path.Dir(rp.AbsPath)
+	}
+	if err := rp.Host.MkdirAll(parentDir, rp.DirPerm); err != nil {
+		return protocol.PlanSaveResult{}, fmt.Errorf("create plan directory for %s: %w", rp.DisplayPath, err)
+	}
+	if err := rp.Host.WriteFile(rp.AbsPath, []byte(in.Content), rp.FilePerm); err != nil {
+		return protocol.PlanSaveResult{}, fmt.Errorf("write plan %s: %w", rp.DisplayPath, err)
+	}
+
+	title := planflow.ExtractTitleFromMarkdown(in.Content, rp.DisplayPath)
+	return protocol.PlanSaveResult{
+		Path:  rp.DisplayPath,
+		Title: title,
+		Bytes: len(in.Content),
 	}, nil
 }
 
@@ -117,7 +199,12 @@ func (ms *managedSession) PlanRespond(ctx context.Context, in protocol.PlanRespo
 			Message: "session has no workspace",
 		}
 	}
-	abs, rel, err := ws.ResolvePlanOrTeamPath(in.Path, true)
+	rp, err := ws.ResolvePlanTarget(in.Path, tools.PlanResolveOptions{
+		AllowBareName:      true,
+		AllowTeam:          true,
+		AllowLegacyDocs:    true,
+		AllowMigratedRemap: true,
+	})
 	if err != nil {
 		return protocol.PlanRespondResult{}, &jsonrpc.RPCError{
 			Code:    jsonrpc.ErrInvalidParams,
@@ -127,19 +214,19 @@ func (ms *managedSession) PlanRespond(ctx context.Context, in protocol.PlanRespo
 
 	// Verify the plan file exists outside session locks; derive fallback title
 	// from the file when this path was not presented earlier in the session.
-	info, statErr := ws.Host().Stat(abs)
+	info, statErr := rp.Host.Stat(rp.AbsPath)
 	if statErr != nil || info.IsDir() {
 		return protocol.PlanRespondResult{}, &jsonrpc.RPCError{
 			Code:    jsonrpc.ErrInvalidParams,
-			Message: fmt.Sprintf("plan file %s not found", rel),
+			Message: fmt.Sprintf("plan file %s not found", rp.DisplayPath),
 		}
 	}
-	title := ms.planTitleForPath(rel)
+	title := ms.planTitleForPath(rp.DisplayPath)
 	if title == "" {
-		if head, _, readErr := ws.ReadFileCapped(abs, tools.PlanTitleScanBytes); readErr == nil {
-			title = planflow.ExtractTitleFromMarkdown(head, rel)
+		if head, _, readErr := tools.ReadFileCapped(rp.Host, rp.AbsPath, tools.PlanTitleScanBytes); readErr == nil {
+			title = planflow.ExtractTitleFromMarkdown(head, rp.DisplayPath)
 		} else {
-			title = planflow.ExtractTitleFromMarkdown("", rel)
+			title = planflow.ExtractTitleFromMarkdown("", rp.DisplayPath)
 		}
 	}
 
@@ -152,7 +239,7 @@ func (ms *managedSession) PlanRespond(ctx context.Context, in protocol.PlanRespo
 			Outdated:     c.Outdated,
 		})
 	}
-	card := planflow.Card{Path: rel, Title: title}
+	card := planflow.Card{Path: rp.DisplayPath, Title: title}
 
 	if action == planflow.ActionFeedback && (strings.TrimSpace(in.ProviderID) != "" || strings.TrimSpace(in.Model) != "") {
 		return protocol.PlanRespondResult{}, &jsonrpc.RPCError{

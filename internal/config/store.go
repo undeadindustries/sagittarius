@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -299,6 +300,14 @@ func (g *GlobalStore) notify(ev ChangeEvent) {
 	}
 }
 
+// PooledProjectFS may be implemented by refcounted ProjectFS handles (such as
+// remote.Lease and toolhost.LocalSudoLease) whose wrapper pointer differs per
+// Acquire call while sharing one underlying pooled transport entry.
+type PooledProjectFS interface {
+	ProjectFS
+	ProjectFSPoolEntry() (entry any, alive bool)
+}
+
 // ProjectStore coordinates atomic reads and writes to a single workspace's
 // <workDir>/<projectDirName>/settings.json across sessions sharing that project.
 type ProjectStore struct {
@@ -307,6 +316,8 @@ type ProjectStore struct {
 	workDir        string
 	projectDirName string
 	projectFS      ProjectFS
+	fsSeq          uint64
+	fsLoading      chan struct{}
 	current        *Settings // nil when no project file exists yet
 	version        uint64
 
@@ -417,6 +428,8 @@ func (p *ProjectStore) rebindDir(newDirName string, pfs ProjectFS) error {
 	}
 
 	p.mu.Lock()
+	p.fsSeq++
+	p.fsLoading = nil
 	p.projectDirName = dirName
 	if pfs != nil {
 		p.projectFS = pfs
@@ -444,23 +457,56 @@ func (p *ProjectStore) ProjectFS() ProjectFS {
 
 // SetProjectFS replaces the active ProjectFS (e.g. a fresh remote Lease, a
 // LocalSudoLease, or nil to reset back to local OS I/O) used by subsequent
-// reads and mutations on p. Whenever the ProjectFS changes, p reloads its
-// snapshot off-lock so a previously unreadable/empty store picks up project
-// settings (and clearing a sudo lease drops sudo-only state) immediately.
+// reads and mutations on p. Sibling PooledProjectFS handles over the same live
+// pool entry are treated as identical without re-reading disk or remote I/O;
+// when a genuine ProjectFS change reloads an identical snapshot, p updates its
+// handle without advancing version or emitting a spurious ChangeEvent.
 // Safe for concurrent use.
 func (p *ProjectStore) SetProjectFS(pfs ProjectFS) {
 	if p == nil {
 		return
 	}
-	p.mu.Lock()
-	if sameProjectFS(p.projectFS, pfs) {
+	var (
+		workDir string
+		dirName string
+		seq     uint64
+		done    chan struct{}
+	)
+	for {
+		p.mu.Lock()
+		if sameLiveProjectFS(p.projectFS, pfs) {
+			wait := p.fsLoading
+			p.mu.Unlock()
+			if wait == nil {
+				return
+			}
+			<-wait
+			continue
+		}
+		p.fsSeq++
+		seq = p.fsSeq
+		done = make(chan struct{})
+		p.fsLoading = done
+		p.projectFS = pfs
+		workDir = p.workDir
+		dirName = p.projectDirName
 		p.mu.Unlock()
-		return
+		break
 	}
-	p.projectFS = pfs
-	workDir := p.workDir
-	dirName := p.projectDirName
-	p.mu.Unlock()
+	var closeOnce sync.Once
+	closeDone := func() {
+		closeOnce.Do(func() {
+			close(done)
+		})
+	}
+	defer func() {
+		p.mu.Lock()
+		if p.fsSeq == seq && p.fsLoading == done {
+			p.fsLoading = nil
+		}
+		p.mu.Unlock()
+		closeDone()
+	}()
 
 	if strings.TrimSpace(dirName) == "" {
 		dirName = SagittariusDir
@@ -477,31 +523,78 @@ func (p *ProjectStore) SetProjectFS(pfs ProjectFS) {
 	}
 
 	p.mu.Lock()
-	if !sameProjectFS(p.projectFS, pfs) {
+	if p.fsSeq != seq {
 		p.mu.Unlock()
 		return
 	}
+	changed := !settingsSnapshotsEqual(p.current, snap)
 	p.current = snap
+	p.fsLoading = nil
+	if !changed {
+		p.mu.Unlock()
+		closeDone()
+		return
+	}
 	p.version++
 	rootKey := gOrKey(p.key, p.workDir)
 	verNum := p.version
 	p.mu.Unlock()
 
+	closeDone()
 	p.notify(ChangeEvent{Scope: ScopeProject, Root: rootKey, Version: verNum})
 }
 
-func sameProjectFS(a, b ProjectFS) bool {
+func sameLiveProjectFS(a, b ProjectFS) bool {
 	if a == nil && b == nil {
 		return true
 	}
 	if a == nil || b == nil {
 		return false
 	}
+	pa, okA := a.(PooledProjectFS)
+	pb, okB := b.(PooledProjectFS)
+	if okA && okB {
+		ea, aliveA := pa.ProjectFSPoolEntry()
+		eb, aliveB := pb.ProjectFSPoolEntry()
+		if !aliveA || !aliveB || ea == nil || eb == nil {
+			return false
+		}
+		ta, tb := reflect.TypeOf(ea), reflect.TypeOf(eb)
+		if ta != tb || !ta.Comparable() {
+			return false
+		}
+		return ea == eb
+	}
 	ta, tb := reflect.TypeOf(a), reflect.TypeOf(b)
 	if ta != tb || !ta.Comparable() {
 		return false
 	}
 	return a == b
+}
+
+func settingsSnapshotsEqual(a, b *Settings) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	rawA, errA := encodeSettingsDocument(a)
+	rawB, errB := encodeSettingsDocument(b)
+	if errA != nil || errB != nil {
+		return false
+	}
+	if bytes.Equal(rawA, rawB) {
+		return true
+	}
+	var va, vb any
+	if err := json.Unmarshal(rawA, &va); err != nil {
+		return false
+	}
+	if err := json.Unmarshal(rawB, &vb); err != nil {
+		return false
+	}
+	return reflect.DeepEqual(va, vb)
 }
 
 // Snapshot returns an isolated copy of the current project Settings (nil when

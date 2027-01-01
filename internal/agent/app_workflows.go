@@ -609,8 +609,9 @@ func (h *appHooks) LatestPlan() (planflow.Card, bool) {
 	return h.app.runner.LatestPlan()
 }
 
-// ResolvePlanCard implements slash.Hooks, validating planPath under docs/plans/
-// through the workspace's ToolHost so remote sessions work transparently.
+// ResolvePlanCard implements slash.Hooks, validating planPath against the
+// active plans directory (with fallback and legacy compatibility) and reading
+// through the resolved target's Host.
 func (h *appHooks) ResolvePlanCard(planPath string) (planflow.Card, error) {
 	if h.app == nil || h.app.runner == nil {
 		return planflow.Card{}, fmt.Errorf("runner not available")
@@ -619,27 +620,32 @@ func (h *appHooks) ResolvePlanCard(planPath string) (planflow.Card, error) {
 	if ws == nil {
 		return planflow.Card{}, fmt.Errorf("workspace not available")
 	}
-	abs, rel, err := ws.ResolvePlanPath(planPath)
+	rp, err := ws.ResolvePlanTarget(planPath, tools.PlanResolveOptions{
+		AllowBareName:      true,
+		AllowTeam:          true,
+		AllowLegacyDocs:    true,
+		AllowMigratedRemap: true,
+	})
 	if err != nil {
 		return planflow.Card{}, err
 	}
-	info, err := ws.Host().Stat(abs)
+	info, err := rp.Host.Stat(rp.AbsPath)
 	if err != nil || info.IsDir() {
-		return planflow.Card{}, fmt.Errorf("plan file %s not found", rel)
+		return planflow.Card{}, fmt.Errorf("plan file %s not found", rp.DisplayPath)
 	}
 	cards := PresentedPlansFromHistory(h.app.runner.History())
 	for i := len(cards) - 1; i >= 0; i-- {
-		if cards[i].Path == rel && cards[i].Title != "" {
+		if cards[i].Path == rp.DisplayPath && cards[i].Title != "" {
 			return cards[i], nil
 		}
 	}
 	title := ""
-	if content, _, readErr := ws.ReadFileCapped(abs, tools.PlanTitleScanBytes); readErr == nil {
-		title = planflow.ExtractTitleFromMarkdown(content, rel)
+	if content, _, readErr := tools.ReadFileCapped(rp.Host, rp.AbsPath, tools.PlanTitleScanBytes); readErr == nil {
+		title = planflow.ExtractTitleFromMarkdown(content, rp.DisplayPath)
 	} else {
-		title = planflow.ExtractTitleFromMarkdown("", rel)
+		title = planflow.ExtractTitleFromMarkdown("", rp.DisplayPath)
 	}
-	return planflow.Normalize(planflow.Card{Path: rel, Title: title})
+	return planflow.Normalize(planflow.Card{Path: rp.DisplayPath, Title: title})
 }
 
 // ResolveSystemPromptPreview returns the effective system-prompt preset ID and

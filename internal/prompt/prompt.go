@@ -118,6 +118,13 @@ type Options struct {
 	// TaskEnabled reports whether the read-only research subagent tool (task)
 	// is registered in the active mode.
 	TaskEnabled bool
+	// PlansDirDisplay is the active plans directory display prefix (for example
+	// "~/.sagittarius/plans/<slug>" or ".sagittarius/plans"). Empty uses the
+	// default "~/.sagittarius/plans/<project-slug>".
+	PlansDirDisplay string
+	// ProjectDirName is the active per-project metadata directory name (for
+	// example ".sagittarius" or ".agents"). Empty defaults to ".sagittarius".
+	ProjectDirName string
 	// CodeTaskEnabled reports whether the write-capable coding subagent tool
 	// (code_task) is registered in the active mode.
 	CodeTaskEnabled bool

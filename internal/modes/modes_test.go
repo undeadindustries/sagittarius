@@ -207,8 +207,15 @@ func TestSystemPromptSuffixBuiltinReadOnlyModes(t *testing.T) {
 	t.Parallel()
 
 	plan := SystemPromptSuffix(ModePlan, nil)
-	if plan == "" || !strings.Contains(plan, "CRITICAL") || !strings.Contains(plan, "docs/plans") {
-		t.Fatalf("plan suffix = %q, want CRITICAL read-only framing", plan)
+	if plan == "" || !strings.Contains(plan, "CRITICAL") || !strings.Contains(plan, "~/.sagittarius/plans/") {
+		t.Fatalf("plan suffix = %q, want CRITICAL read-only framing with plans dir", plan)
+	}
+	planCustom := SystemPromptSuffixWithPaths(ModePlan, nil, true, PromptPaths{
+		PlansDirDisplay: "~/.agents/plans/myproj",
+		ProjectDirName:  ".agents",
+	})
+	if !strings.Contains(planCustom, "~/.agents/plans/myproj/") || !strings.Contains(planCustom, ".agents/team/") {
+		t.Fatalf("planCustom suffix missing custom paths: %q", planCustom)
 	}
 
 	ask := SystemPromptSuffix(ModeAsk, nil)

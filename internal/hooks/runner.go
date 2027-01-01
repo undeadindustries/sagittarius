@@ -30,6 +30,7 @@ type CommandExec func(ctx context.Context, dir string, env []string, cmdStr stri
 
 // Runner executes command hooks.
 type Runner struct {
+	mu sync.RWMutex
 	// PlansDir is optional path to plans directory for $GEMINI_PLANS_DIR.
 	PlansDir string
 	// Env seeds child hook environments when non-nil; nil falls back to
@@ -41,6 +42,23 @@ type Runner struct {
 	ClientExec CommandExec
 	// HostExec runs hooks whose EffectiveRunsOn() == "host" (defaults to ClientExec / local os/exec).
 	HostExec CommandExec
+}
+
+// SetPlansDir updates $GEMINI_PLANS_DIR for subsequent hook executions.
+func (r *Runner) SetPlansDir(plansDir string) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.PlansDir = plansDir
+	r.mu.Unlock()
+}
+
+func (r *Runner) effectivePlansDir() string {
+	r.mu.RLock()
+	dir := r.PlansDir
+	r.mu.RUnlock()
+	return dir
 }
 
 // NewRunner creates a new hook runner inheriting the process environment.
@@ -104,7 +122,7 @@ func (r *Runner) ExecuteHook(ctx context.Context, config HookConfig, event HookE
 	cmdEnv = append(cmdEnv,
 		"GEMINI_PROJECT_DIR="+input.CWD,
 		"GEMINI_CWD="+input.CWD,
-		"GEMINI_PLANS_DIR="+r.PlansDir,
+		"GEMINI_PLANS_DIR="+r.effectivePlansDir(),
 		"GEMINI_SESSION_ID="+input.SessionID,
 		"CLAUDE_PROJECT_DIR="+input.CWD,
 		"SAGITTARIUS_PROJECT_DIR="+input.CWD,

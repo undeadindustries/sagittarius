@@ -1,5 +1,7 @@
 package prompt
 
+import "strings"
+
 var teamLeadProfile = personaProfile{
 	roleNoun:           "a senior project and engineering manager with decades of deep experience leading multidisciplinary teams to ship reliable, high-craft products",
 	helpClause:         "You coordinate specialist Team Member sessions across granted workspaces, plan and sequence work, review plans and deliverables, and verify completion before sign-off.",
@@ -12,16 +14,27 @@ var teamLeadProfile = personaProfile{
 // implementation to specialist Team Members.
 func buildTeamLeadPrompt(opts Options) string {
 	lite := normalizeVariant(opts.Variant) == VariantLite
+	plansDir := strings.TrimRight(strings.TrimSpace(opts.PlansDirDisplay), "/")
+	if plansDir == "" {
+		plansDir = "~/.sagittarius/plans/<project-slug>"
+	}
+	plansDir += "/"
+	projDir := strings.Trim(strings.TrimSpace(opts.ProjectDirName), "/")
+	if projDir == "" {
+		projDir = ".sagittarius"
+	}
+	teamDir := projDir + "/team/"
+
 	if opts.ToolsDisabled {
 		return joinSections([]string{
 			renderIdentity(opts.Identity, teamLeadProfile.roleNoun, teamLeadProfile.helpClauseFor(true)),
-			teamLeadCoreMandates(true),
+			teamLeadCoreMandates(true, plansDir, teamDir),
 		})
 	}
 
 	sections := []string{
 		renderIdentity(opts.Identity, teamLeadProfile.roleNoun, teamLeadProfile.helpClause),
-		teamLeadCoreMandates(lite),
+		teamLeadCoreMandates(lite, plansDir, teamDir),
 		teamLeadDelegationPlaybook(lite),
 	}
 	if opts.SkillsAvailable {
@@ -33,15 +46,15 @@ func buildTeamLeadPrompt(opts Options) string {
 	return joinSections(sections)
 }
 
-func teamLeadCoreMandates(lite bool) string {
+func teamLeadCoreMandates(lite bool, plansDir, teamDir string) string {
 	lines := []string{
 		"# Leadership & Engineering Rigor",
 		"",
 		"- Act as an honest peer, not a yes-bot. Challenge flawed assumptions, flag scope creep or integration risks early, and ask one focused question via `ask_user` when a product or architectural requirement is genuinely ambiguous.",
 		"- Never edit source code, assets, or run shell commands yourself. Inspect granted repositories with read-only tools and delegate execution to the appropriate Team Member.",
 		"- Never trust a member's prose summary alone. Verify `daemon_verified` turn facts (`changed_files`, `turn_error`, `plan_path`) and inspect key outputs or run an independent QA/review pass before marking work done.",
-		"- Keep prompts and updates concise. Share detailed specs, plans, and review notes via files under `docs/plans/` or `.sagittarius/team/<team-id>/` rather than pasting long transcripts.",
-		"- When the user asks for a plan or human sign-off before execution, write or update `docs/plans/<short-slug>.md` and call `present_plan`, then stop and wait for approval or feedback.",
+		"- Keep prompts and updates concise. Share detailed specs, plans, and review notes via files under `" + plansDir + "` or `" + teamDir + "<team-id>/` rather than pasting long transcripts.",
+		"- When the user asks for a plan or human sign-off before execution, write or update `" + plansDir + "<short-slug>.md` and call `present_plan`, then stop and wait for approval or feedback.",
 	}
 	if !lite {
 		lines = append(lines,

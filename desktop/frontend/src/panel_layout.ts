@@ -33,20 +33,34 @@ export type PanelWidthTier = "compact" | "editor";
 export type PanelTier = PanelWidthTier;
 export type EditorGroupIndex = 0 | 1;
 
+function normalizeSidebarWidth(sidebarWidthPx: number): number {
+  return Number.isFinite(sidebarWidthPx) && sidebarWidthPx >= 0
+    ? sidebarWidthPx
+    : SIDEBAR_WIDTH_PX;
+}
+
 /** Returns true when the viewport is narrower than the docked side-by-side breakpoint. */
-export function isDrawerWidth(windowWidth: number): boolean {
+export function isDrawerWidth(windowWidth: number, sidebarWidthPx = SIDEBAR_WIDTH_PX): boolean {
   if (!Number.isFinite(windowWidth) || windowWidth <= 0) {
     return false;
   }
-  return windowWidth < DRAWER_BREAKPOINT_PX;
+  const safeSidebar = normalizeSidebarWidth(sidebarWidthPx);
+  const minWorkspaceWidth = DRAWER_BREAKPOINT_PX - SIDEBAR_WIDTH_PX;
+  return windowWidth < safeSidebar + minWorkspaceWidth;
 }
 
 /** Computes the default editor-tier width (~50% of workspace area right of sidebar). */
-export function defaultEditorWidth(shellWidthPx: number): number {
+export function defaultEditorWidth(
+  shellWidthPx: number,
+  sidebarWidthPx = SIDEBAR_WIDTH_PX,
+): number {
   if (!Number.isFinite(shellWidthPx) || shellWidthPx <= 0) {
     return 560;
   }
-  const available = Math.max(MIN_EDITOR_PANE_PX, shellWidthPx - SIDEBAR_WIDTH_PX);
+  const available = Math.max(
+    MIN_EDITOR_PANE_PX,
+    shellWidthPx - normalizeSidebarWidth(sidebarWidthPx),
+  );
   return Math.max(MIN_EDITOR_PANE_PX, Math.round(available * DEFAULT_EDITOR_RATIO));
 }
 
@@ -59,8 +73,7 @@ export function maxDockedPaneWidth(
   if (!Number.isFinite(shellWidthPx) || shellWidthPx <= 0) {
     return Math.max(minPanePx, 560);
   }
-  const safeSidebar =
-    Number.isFinite(sidebarWidthPx) && sidebarWidthPx > 0 ? sidebarWidthPx : SIDEBAR_WIDTH_PX;
+  const safeSidebar = normalizeSidebarWidth(sidebarWidthPx);
   return Math.max(
     minPanePx,
     Math.floor(shellWidthPx - safeSidebar - SPLITTER_WIDTH_PX - MIN_TRANSCRIPT_PX),
@@ -75,7 +88,10 @@ export function clampPanelWidthForTier(
   sidebarWidthPx = SIDEBAR_WIDTH_PX,
 ): number {
   const minPx = tier === "editor" ? MIN_EDITOR_PANE_PX : MIN_COMPACT_PANE_PX;
-  const fallback = tier === "editor" ? defaultEditorWidth(shellWidthPx) : DEFAULT_COMPACT_PANE_PX;
+  const fallback =
+    tier === "editor"
+      ? defaultEditorWidth(shellWidthPx, sidebarWidthPx)
+      : DEFAULT_COMPACT_PANE_PX;
   const safeDesired = Number.isFinite(desiredPx) && desiredPx > 0 ? desiredPx : fallback;
   const maxPx = maxDockedPaneWidth(shellWidthPx, minPx, sidebarWidthPx);
   return Math.max(minPx, Math.min(maxPx, Math.round(safeDesired)));
@@ -103,11 +119,10 @@ export function panelDisplayMode(
   if (maximized) {
     return "max";
   }
-  if (isDrawerWidth(windowWidth)) {
+  const safeSidebar = normalizeSidebarWidth(sidebarWidthPx);
+  if (isDrawerWidth(windowWidth, safeSidebar)) {
     return "drawer";
   }
-  const safeSidebar =
-    Number.isFinite(sidebarWidthPx) && sidebarWidthPx > 0 ? sidebarWidthPx : SIDEBAR_WIDTH_PX;
   const safeMinPane =
     Number.isFinite(minPaneWidthPx) && minPaneWidthPx > 0 ? minPaneWidthPx : MIN_COMPACT_PANE_PX;
   if (
@@ -124,16 +139,21 @@ export function panelDisplayMode(
  * Returns the authoritative CSS `grid-template-columns` value for `.sag-shell`
  * across all four panel modes so JS and CSS never drift.
  */
-export function rightPanelGridColumns(mode: PanelDisplayMode, paneWidthPx: number): string {
+export function rightPanelGridColumns(
+  mode: PanelDisplayMode,
+  paneWidthPx: number,
+  hasSidebar = true,
+): string {
+  const prefix = hasSidebar ? "18.5rem " : "";
   switch (mode) {
     case "open":
-      return `18.5rem minmax(${MIN_TRANSCRIPT_PX}px, 1fr) ${SPLITTER_WIDTH_PX}px ${Math.round(paneWidthPx)}px`;
+      return `${prefix}minmax(${MIN_TRANSCRIPT_PX}px, 1fr) ${SPLITTER_WIDTH_PX}px ${Math.round(paneWidthPx)}px`;
     case "max":
-      return "18.5rem minmax(0, 1fr)";
+      return `${prefix}minmax(0, 1fr)`;
     case "drawer":
     case "rail":
     default:
-      return `18.5rem minmax(0, 1fr) ${RAIL_WIDTH_PX}px`;
+      return `${prefix}minmax(0, 1fr) ${RAIL_WIDTH_PX}px`;
   }
 }
 

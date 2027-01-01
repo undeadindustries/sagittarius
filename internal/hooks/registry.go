@@ -98,6 +98,22 @@ func (r *Registry) TrustManager() *TrustManager {
 	return r.trustMgr
 }
 
+// SetPlansDir updates the plans directory exported as $GEMINI_PLANS_DIR to
+// subsequent hooks (for example after a live paths.projectDir migration while
+// running in fallback mode).
+func (r *Registry) SetPlansDir(plansDir string) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.plansDir = plansDir
+	runner := r.runner
+	r.mu.Unlock()
+	if runner != nil {
+		runner.SetPlansDir(plansDir)
+	}
+}
+
 // LoadConfig builds hook definitions from global and project config documents.
 func (r *Registry) LoadConfig(globalCfg, projectCfg *config.HooksConfig) {
 	r.mu.Lock()

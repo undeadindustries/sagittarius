@@ -38,10 +38,18 @@ func SlugObjective(objective string) string {
 	return slug
 }
 
-// SpecPathForObjective returns the workspace-relative plan path where
-// `/goal --interview` writes its finalized specification and checklist.
+// SpecFileNameForObjective returns the bare Markdown filename (for example
+// "build-ui-goal.md") used for `/goal --interview` specifications inside the
+// workspace's active plans directory.
+func SpecFileNameForObjective(objective string) string {
+	return SlugObjective(objective) + "-goal.md"
+}
+
+// SpecPathForObjective returns the default plan path where `/goal --interview`
+// writes its finalized specification when no workspace-specific plans dir is
+// supplied.
 func SpecPathForObjective(objective string) string {
-	return "docs/plans/" + SlugObjective(objective) + "-goal.md"
+	return "~/.sagittarius/plans/<project-slug>/" + SpecFileNameForObjective(objective)
 }
 
 // InterviewDirective returns the system-prompt suffix active while a goal is in
@@ -49,6 +57,13 @@ func SpecPathForObjective(objective string) string {
 // focused ask_user discovery questions, and transition directly into autonomous
 // execution via update_goal(status="active", spec_markdown=..., criteria=...).
 func InterviewDirective(objective string, maxQuestions int, recommend bool) string {
+	return InterviewDirectiveForSpec(objective, SpecPathForObjective(objective), maxQuestions, recommend)
+}
+
+// InterviewDirectiveForSpec is InterviewDirective with an explicit active spec
+// display path (for example "~/.sagittarius/plans/myproj/build-ui-goal.md" or
+// ".sagittarius/plans/build-ui-goal.md").
+func InterviewDirectiveForSpec(objective, specPath string, maxQuestions int, recommend bool) string {
 	if maxQuestions <= 0 {
 		maxQuestions = DefaultInterviewMaxQuestions
 	}
@@ -56,7 +71,9 @@ func InterviewDirective(objective string, maxQuestions int, recommend bool) stri
 	if !recommend {
 		recommendBullet = "- Present 2-4 concrete, neutral options without steering toward one."
 	}
-	specPath := SpecPathForObjective(objective)
+	if strings.TrimSpace(specPath) == "" {
+		specPath = SpecPathForObjective(objective)
+	}
 	return fmt.Sprintf(`# Autonomous Goal Discovery Interview: %q
 
 You are in the read-only discovery phase before autonomous execution begins.

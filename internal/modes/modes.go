@@ -209,6 +209,25 @@ func globalDefault(cfg *config.SagittariusSettings) string {
 	return strings.TrimSpace(cfg.DefaultModel)
 }
 
+// PromptPaths carries the workspace's active plans and per-project directory
+// display names injected into Plan and Team Lead system-prompt suffixes.
+type PromptPaths struct {
+	PlansDirDisplay string
+	ProjectDirName  string
+}
+
+func normalizePromptPaths(p PromptPaths) (plansDisplay, projectDir string) {
+	plansDisplay = strings.TrimRight(strings.TrimSpace(p.PlansDirDisplay), "/")
+	if plansDisplay == "" {
+		plansDisplay = "~/.sagittarius/plans/<project-slug>"
+	}
+	projectDir = strings.Trim(strings.TrimSpace(p.ProjectDirName), "/")
+	if projectDir == "" {
+		projectDir = ".sagittarius"
+	}
+	return plansDisplay, projectDir
+}
+
 // SystemPromptSuffix returns an optional suffix for the active mode assuming
 // client-side workspace tools are enabled. Built-in read-only guidance applies
 // alongside any custom suffix configured on cfg.
@@ -220,7 +239,13 @@ func SystemPromptSuffix(mode Mode, cfg *config.SagittariusSettings) string {
 // selecting tool-aware or tool-disabled built-in guidance according to
 // toolsEnabled while preserving any user-configured mode suffix on cfg.
 func SystemPromptSuffixWithTools(mode Mode, cfg *config.SagittariusSettings, toolsEnabled bool) string {
-	return systemPromptSuffix(mode, cfg, toolsEnabled, config.ResolveTeamAllowCreateMembers(cfg))
+	return systemPromptSuffix(mode, cfg, toolsEnabled, config.ResolveTeamAllowCreateMembers(cfg), PromptPaths{})
+}
+
+// SystemPromptSuffixWithPaths returns an optional suffix for the active mode
+// using the workspace's live active plans and per-project directory paths.
+func SystemPromptSuffixWithPaths(mode Mode, cfg *config.SagittariusSettings, toolsEnabled bool, paths PromptPaths) string {
+	return systemPromptSuffix(mode, cfg, toolsEnabled, config.ResolveTeamAllowCreateMembers(cfg), paths)
 }
 
 // TeamLeadSystemPromptSuffix returns the Team Lead mode suffix using the live
@@ -228,16 +253,22 @@ func SystemPromptSuffixWithTools(mode Mode, cfg *config.SagittariusSettings, too
 // preventing contradictions when toggled mid-session via /team create-members
 // or the Desktop Team Lead bar.
 func TeamLeadSystemPromptSuffix(cfg *config.SagittariusSettings, toolsEnabled, allowCreateMembers bool) string {
-	return systemPromptSuffix(ModeTeamLead, cfg, toolsEnabled, allowCreateMembers)
+	return systemPromptSuffix(ModeTeamLead, cfg, toolsEnabled, allowCreateMembers, PromptPaths{})
 }
 
-func systemPromptSuffix(mode Mode, cfg *config.SagittariusSettings, toolsEnabled, allowCreateMembers bool) string {
+// TeamLeadSystemPromptSuffixWithPaths returns the Team Lead mode suffix with
+// live allowCreateMembers policy and active workspace plan/team paths.
+func TeamLeadSystemPromptSuffixWithPaths(cfg *config.SagittariusSettings, toolsEnabled, allowCreateMembers bool, paths PromptPaths) string {
+	return systemPromptSuffix(ModeTeamLead, cfg, toolsEnabled, allowCreateMembers, paths)
+}
+
+func systemPromptSuffix(mode Mode, cfg *config.SagittariusSettings, toolsEnabled, allowCreateMembers bool, paths PromptPaths) string {
 	custom := ""
 	mc := modeConfig(cfg, mode)
 	if mc != nil {
 		custom = strings.TrimSpace(mc.SystemPromptSuffix)
 	}
-	builtin := builtinModeSuffix(mode, toolsEnabled, allowCreateMembers)
+	builtin := builtinModeSuffix(mode, toolsEnabled, allowCreateMembers, paths)
 	switch {
 	case builtin != "" && custom != "":
 		return builtin + "\n\n" + custom
@@ -248,7 +279,7 @@ func systemPromptSuffix(mode Mode, cfg *config.SagittariusSettings, toolsEnabled
 	}
 }
 
-func builtinModeSuffix(mode Mode, toolsEnabled, allowCreateMembers bool) string {
+func builtinModeSuffix(mode Mode, toolsEnabled, allowCreateMembers bool, paths PromptPaths) string {
 	if !toolsEnabled {
 		switch mode {
 		case ModePlan:
@@ -266,15 +297,18 @@ func builtinModeSuffix(mode Mode, toolsEnabled, allowCreateMembers bool) string 
 			return ""
 		}
 	}
+	plansDisplay, projectDir := normalizePromptPaths(paths)
+	plansDir := plansDisplay + "/"
+	teamDir := projectDir + "/team/"
 	switch mode {
 	case ModePlan:
 		return "**CRITICAL: Plan mode ACTIVE** — you are in a read-only planning phase.\n\n" +
-			"STRICTLY FORBIDDEN: modifying project source files, running mutating shell commands or file redirects, or any write except plan and team handoff files under `docs/plans/` or `.sagittarius/team/`. " +
+			"STRICTLY FORBIDDEN: modifying project source files, running mutating shell commands or file redirects, or any write except plan and team handoff files under `" + plansDir + "` or `" + teamDir + "`. " +
 			"Do not use shell to manipulate files (no sed -i, tee, echo redirects, rm, mv, etc.). " +
 			"This constraint overrides other instructions, including direct edit requests.\n\n" +
 			"Allowed: read, search, read-only MCP tools, and read-only inspection shell commands (`git log`, `bq show`, `gcloud ... list`, etc.). " +
-			"Unverified inspection commands prompt the user for one-time approval; mutating commands are blocked. You may write only to `docs/plans/` or `.sagittarius/team/`.\n\n" +
-			"When the plan is complete, write it to `docs/plans/<short-slug>.md` and call `present_plan` with the path, a short title, and a 1-3 sentence summary, then stop. " +
+			"Unverified inspection commands prompt the user for one-time approval; mutating commands are blocked. You may write only to `" + plansDir + "` or `" + teamDir + "`.\n\n" +
+			"When the plan is complete, write it to `" + plansDir + "<short-slug>.md` and call `present_plan` with the path, a short title, and a 1-3 sentence summary, then stop. " +
 			"Do not ask \"should I proceed?\" in text; the reviewer approves or comments with the review controls. " +
 			"When you receive plan feedback, edit the same plan file to address every comment and call `present_plan` again."
 	case ModeTeamLead:
@@ -286,9 +320,9 @@ func builtinModeSuffix(mode Mode, toolsEnabled, allowCreateMembers bool) string 
 			"Role & Execution Boundaries:\n" +
 			"- Inspect granted repositories with read-only tools (`read_file`, `list_directory`, `grep_search`, `find_symbol`, `run_project_checks` with `fix=false`) and check active grants and members first via `team_status`.\n" +
 			createLine +
-			"- Match member mode to the task: use `ask` mode for fast read-only research or design critique (no plan required); use `plan` mode before any code or asset changes so the member writes a concrete plan to `docs/plans/<slug>.md` or `.sagittarius/team/<team-id>/<member>/plan.md`; read and critique that plan yourself, then call `team_configure_member` with `mode=\"agent\"` and `approve_plan_path` before sending execution instructions.\n" +
-			"- Exchange specs, checklists, and QA reports through `.sagittarius/team/<team-id>/` or `docs/plans/` files rather than pasting large transcripts into prompts.\n" +
-			"- When asked to draft a master plan (or before coordinating a major milestone that needs user sign-off), write or revise it under `docs/plans/<short-slug>.md` using `write_file` or `edit` and call `present_plan` with the path, title, and a 1-3 sentence summary, then end your turn and wait for user approval or feedback.\n" +
+			"- Match member mode to the task: use `ask` mode for fast read-only research or design critique (no plan required); use `plan` mode before any code or asset changes so the member writes a concrete plan to `" + plansDir + "<slug>.md` or `" + teamDir + "<team-id>/<member>/plan.md`; read and critique that plan yourself, then call `team_configure_member` with `mode=\"agent\"` and `approve_plan_path` before sending execution instructions.\n" +
+			"- Exchange specs, checklists, and QA reports through `" + teamDir + "<team-id>/` or `" + plansDir + "` files rather than pasting large transcripts into prompts.\n" +
+			"- When asked to draft a master plan (or before coordinating a major milestone that needs user sign-off), write or revise it under `" + plansDir + "<short-slug>.md` using `write_file` or `edit` and call `present_plan` with the path, title, and a 1-3 sentence summary, then end your turn and wait for user approval or feedback.\n" +
 			"- Treat member prose summaries as self-reports: always verify `daemon_verified` facts (`changed_files`, `turn_error`, `plan_path`) and run an independent QA/verification pass before declaring work complete.\n" +
 			"- Release finished members with `team_release_member` when your objective is complete so the user regains direct chat control."
 	case ModeAsk:

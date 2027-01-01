@@ -4682,6 +4682,46 @@
       ],
       "type": "object"
     },
+    "PlanSaveParams": {
+      "additionalProperties": false,
+      "properties": {
+        "content": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "content",
+        "path",
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "PlanSaveResult": {
+      "additionalProperties": false,
+      "properties": {
+        "bytes": {
+          "type": "integer"
+        },
+        "path": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "bytes",
+        "path",
+        "title"
+      ],
+      "type": "object"
+    },
     "PrincipalInfo": {
       "additionalProperties": false,
       "properties": {

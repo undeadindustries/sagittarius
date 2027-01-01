@@ -1,4 +1,8 @@
-import { Application, Call, Events } from "@wailsio/runtime";
+import { Application, Call, Events, clientId as wailsRuntimeClientId } from "@wailsio/runtime";
+import {
+  isWindowTargetedEventForSelf,
+  parseWindowNameFromSearch,
+} from "./window_mode_model.ts";
 import type {
   ActiveModelItem,
   AppCheckUpdateResult,
@@ -94,6 +98,8 @@ import type {
   PlanGetResult,
   PlanRespondParams,
   PlanRespondResult,
+  PlanSaveParams,
+  PlanSaveResult,
   ProvidersCurateResult,
   ProvidersSaveCustomResult,
   TerminalAckParams,
@@ -159,6 +165,11 @@ import type {
 const SERVICE_PREFIX =
   "github.com/undeadindustries/sagittarius/desktop/internal/bridge.Service";
 
+const WINDOW_NAME_HINT =
+  typeof window !== "undefined" && window.location
+    ? parseWindowNameFromSearch(window.location.search)
+    : "";
+
 async function invoke<T>(method: string, ...args: unknown[]): Promise<T> {
   const result: unknown = await Call.ByName(`${SERVICE_PREFIX}.${method}`, ...args);
   return result as T;
@@ -181,6 +192,13 @@ export function buildSessionListFilteredParams(
 
 export const rpc = {
   bootstrap(): Promise<BootstrapResult> {
+    if (WINDOW_NAME_HINT) {
+      return invoke<BootstrapResult>(
+        "BootstrapWindow",
+        WINDOW_NAME_HINT,
+        wailsRuntimeClientId ?? "",
+      );
+    }
     return invoke<BootstrapResult>("Bootstrap");
   },
   saveUIState(state: DesktopUIState): Promise<void> {
@@ -601,6 +619,9 @@ export const rpc = {
   planGet(sessionId: string, path: string): Promise<PlanGetResult> {
     return invoke<PlanGetResult>("PlanGet", sessionId, path);
   },
+  planSave(params: PlanSaveParams): Promise<PlanSaveResult> {
+    return invoke<PlanSaveResult>("PlanSave", params);
+  },
   planRespond(params: PlanRespondParams): Promise<PlanRespondResult> {
     return invoke<PlanRespondResult>("PlanRespond", params);
   },
@@ -922,6 +943,7 @@ export const rpc = {
 
   onDaemonEvent(cb: (ev: DaemonEvent) => void): () => void {
     return Events.On("sagittarius:event", (wailsEv) => {
+      if (!isWindowTargetedEventForSelf(WINDOW_NAME_HINT, wailsEv.sender)) return;
       const data: unknown = wailsEv.data;
       if (data && typeof data === "object") {
         cb(data as DaemonEvent);
@@ -930,6 +952,7 @@ export const rpc = {
   },
   onLaunchHandOff(cb: (flags: LaunchFlags) => void): () => void {
     return Events.On("sagittarius:handoff", (wailsEv) => {
+      if (!isWindowTargetedEventForSelf(WINDOW_NAME_HINT, wailsEv.sender)) return;
       const data: unknown = wailsEv.data;
       if (data && typeof data === "object") {
         cb(data as LaunchFlags);
@@ -938,6 +961,7 @@ export const rpc = {
   },
   onMenuAction(cb: (action: string) => void): () => void {
     return Events.On("sagittarius:menu", (wailsEv) => {
+      if (!isWindowTargetedEventForSelf(WINDOW_NAME_HINT, wailsEv.sender)) return;
       if (typeof wailsEv.data === "string") {
         cb(wailsEv.data);
       }
@@ -946,6 +970,7 @@ export const rpc = {
   /** Fires after the Go bridge re-establishes a lost daemon connection. */
   onReconnected(cb: (initInfo?: InitializeResult) => void): () => void {
     return Events.On("sagittarius:reconnected", (wailsEv) => {
+      if (!isWindowTargetedEventForSelf(WINDOW_NAME_HINT, wailsEv.sender)) return;
       const data: unknown = wailsEv.data;
       if (data && typeof data === "object") {
         cb(data as InitializeResult);
@@ -955,12 +980,14 @@ export const rpc = {
     });
   },
   onConfirmQuit(cb: () => void): () => void {
-    return Events.On("sagittarius:confirm-quit", () => {
+    return Events.On("sagittarius:confirm-quit", (wailsEv) => {
+      if (!isWindowTargetedEventForSelf(WINDOW_NAME_HINT, wailsEv.sender)) return;
       cb();
     });
   },
   onConfirmCloseWindow(cb: () => void): () => void {
-    return Events.On("sagittarius:confirm-close-window", () => {
+    return Events.On("sagittarius:confirm-close-window", (wailsEv) => {
+      if (!isWindowTargetedEventForSelf(WINDOW_NAME_HINT, wailsEv.sender)) return;
       cb();
     });
   },
@@ -971,6 +998,7 @@ export const rpc = {
   },
   onFilesDropped(cb: (ev: FilesDroppedEvent) => void): () => void {
     return Events.On("sagittarius:files-dropped", (wailsEv) => {
+      if (!isWindowTargetedEventForSelf(WINDOW_NAME_HINT, wailsEv.sender)) return;
       const data: unknown = wailsEv.data;
       if (data && typeof data === "object") {
         cb(data as FilesDroppedEvent);
@@ -979,6 +1007,7 @@ export const rpc = {
   },
   onPromptAttachmentsDropped(cb: (ev: PromptAttachmentsDroppedEvent) => void): () => void {
     return Events.On("sagittarius:prompt-attachments-dropped", (wailsEv) => {
+      if (!isWindowTargetedEventForSelf(WINDOW_NAME_HINT, wailsEv.sender)) return;
       const data: unknown = wailsEv.data;
       if (data && typeof data === "object") {
         cb(data as PromptAttachmentsDroppedEvent);
@@ -987,6 +1016,7 @@ export const rpc = {
   },
   onUploadProgress(cb: (ev: UploadProgressEvent) => void): () => void {
     return Events.On("sagittarius:upload-progress", (wailsEv) => {
+      if (!isWindowTargetedEventForSelf(WINDOW_NAME_HINT, wailsEv.sender)) return;
       const data: unknown = wailsEv.data;
       if (data && typeof data === "object") {
         cb(data as UploadProgressEvent);

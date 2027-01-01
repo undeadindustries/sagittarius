@@ -13,6 +13,82 @@ export function shellWindowModeAttr(spec: WindowSpec | null | undefined): Window
 }
 
 /**
+ * Extracts the native window identifier from `window.location.search`
+ * (for example `"/?window=win-1"` -> `"win-1"`), or `""` when absent.
+ */
+export function parseWindowNameFromSearch(search: string): string {
+  if (!search) return "";
+  const params = new URLSearchParams(search);
+  return (params.get("window") ?? "").trim();
+}
+
+/**
+ * Defense-in-depth window filter for Wails events: allows app-wide broadcasts
+ * (`eventSender` omitted/empty) and events addressed to this window's
+ * `?window=<name>` hint, while ignoring events stamped for another window.
+ */
+export function isWindowTargetedEventForSelf(
+  windowHint: string,
+  eventSender: string | undefined,
+): boolean {
+  const self = windowHint.trim();
+  const sender = (eventSender ?? "").trim();
+  if (!self || !sender) {
+    return true;
+  }
+  return sender === self;
+}
+
+const SESSION_CREATION_MENU_ACTIONS = new Set<string>([
+  "new-session",
+  "new-temp-session",
+  "new-general-session",
+  "new-temp-general-session",
+]);
+
+/**
+ * Reports whether `pendingMenuActions` already includes an explicit session
+ * creation action, so startup project selection does not also resume or create
+ * a second session beforehand.
+ */
+export function hasPendingSessionCreationAction(
+  actions: readonly string[] | null | undefined,
+): boolean {
+  if (!actions || actions.length === 0) return false;
+  return actions.some((action) => SESSION_CREATION_MENU_ACTIONS.has(action.trim()));
+}
+
+/**
+ * Rebinds a scoped `"project"` or `"chat"` window's root/hostId when the daemon
+ * canonicalizes a startup path (such as resolving a symlink), leaving `"all"`
+ * windows untouched.
+ */
+export function rebindScopedWindowSpecRoot(
+  spec: WindowSpec,
+  canonicalRoot: string,
+  canonicalHostId = "",
+): WindowSpec {
+  if (spec.kind !== "project" && spec.kind !== "chat") {
+    return spec;
+  }
+  const nextRoot = canonicalRoot.trim();
+  if (!nextRoot) {
+    return spec;
+  }
+  const effHost = canonicalHostId.trim() || (spec.hostId ?? "");
+  if (spec.root === nextRoot && (spec.hostId ?? "") === effHost) {
+    return spec;
+  }
+  return {
+    name: spec.name,
+    kind: spec.kind,
+    root: nextRoot,
+    ...(effHost ? { hostId: effHost } : {}),
+    ...(spec.sessionId ? { sessionId: spec.sessionId } : {}),
+  };
+}
+
+/**
  * Filters sidebar projects according to the window's scope:
  * - "all": returns all projects untouched.
  * - "project": returns only the pinned (hostId, root) project (synthesizing a

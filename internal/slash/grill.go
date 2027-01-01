@@ -47,7 +47,8 @@ func handleGrillStart(ctx *Context) Result {
 		return ErrorResult(fmt.Errorf("grill error: agent mode is required for grill sessions (current mode is %s)", mode.String()))
 	}
 
-	if ctx.Args == "" {
+	_, topicWithoutSkills := extractLeadingSkillMentions(ctx.Args)
+	if topicWithoutSkills == "" {
 		return ErrorResult(fmt.Errorf("usage: /grill <topic>"))
 	}
 

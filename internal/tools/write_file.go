@@ -58,14 +58,14 @@ func (t *writeFileTool) Execute(ctx context.Context, args map[string]any) (map[s
 	if err := validateWriteFileContent(content); err != nil {
 		return nil, err
 	}
-	abs, err := t.ws.ResolvePath(path)
+	abs, host, filePerm, dirPerm, _, err := t.ws.ResolveFileIO(path, true)
 	if err != nil {
 		return nil, err
 	}
-	if err := t.ws.Host().MkdirAll(hostDir(abs), 0o755); err != nil {
+	if err := host.MkdirAll(hostDir(abs), dirPerm); err != nil {
 		return nil, fmt.Errorf("create parent directories: %w", err)
 	}
-	if err := t.ws.Host().WriteFile(abs, []byte(content), 0o644); err != nil {
+	if err := host.WriteFile(abs, []byte(content), filePerm); err != nil {
 		return nil, fmt.Errorf("write file: %w", err)
 	}
 	return map[string]any{

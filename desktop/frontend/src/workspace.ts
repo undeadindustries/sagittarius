@@ -13,6 +13,8 @@ import { renderGitBranchIcon } from "./file_icons.ts";
 import {
   computeWindowTitle,
   filterProjectsForWindow,
+  hasPendingSessionCreationAction,
+  rebindScopedWindowSpecRoot,
   shellWindowModeAttr,
 } from "./window_mode_model.ts";
 import { RightPanel } from "./right_panel.ts";
@@ -240,12 +242,19 @@ import {
   addComposerChip,
   buildChipSubmission,
   decodeComposerDraftText,
+  extractLeadingSlashChain,
+  extractSlashTrigger,
   popupItemToChip,
   rankSlashPopupItems,
+  reconcileSlashPopupSelection,
   removeComposerChip,
   shouldFallThroughToArgCompletion,
+  slashSkillCatalogEqual,
+  spliceSlashTrigger,
+  splitChipSlots,
   type ComposerSlashChip,
   type SlashPopupItem,
+  type SlashTrigger,
 } from "./slash_chips_model.ts";
 import {
   appendDescSnippet,
@@ -464,6 +473,7 @@ export class WorkspaceController {
   private activeAttachModal: AttachModalHandle | null = null;
   private completions: CompleteItem[] = [];
   private slashPopupItems: SlashPopupItem[] = [];
+  private slashTrigger: SlashTrigger | null = null;
   private completionMode: "at" | "slash" = "at";
   private completionReplaceFrom = 0;
   private completionIndex = 0;
@@ -1318,6 +1328,7 @@ export class WorkspaceController {
       this.selfClientId = `${baseClientId}:${winSuffix}`;
       this.windowSpec = boot.window ?? { name: "main", kind: "all" };
       this.rootEl.setAttribute("data-window-mode", shellWindowModeAttr(this.windowSpec));
+      this.rightPanel.syncLayout();
       this.initInfo = boot.init;
       this.terminalTab.setSupported(Boolean(this.initInfo?.capabilities?.terminal ?? true));
       this.fsClient.setWatchSupported(Boolean(this.initInfo?.capabilities?.fsWatch));
@@ -1336,7 +1347,8 @@ export class WorkspaceController {
 
       void this.refreshUIPrefs();
 
-      await this.openInitialSession(boot.initialLaunch);
+      const skipProjectSession = hasPendingSessionCreationAction(boot.pendingMenuActions);
+      await this.openInitialSession(boot.initialLaunch, { skipProjectSession });
       this.syncActiveWorkspacePanel();
       for (const action of boot.pendingMenuActions ?? []) {
         void this.handleMenuAction(action);
@@ -1542,7 +1554,12 @@ export class WorkspaceController {
   public async openAndSelectProject(
     root: string,
     hostId = "",
-    opts?: { temporary?: boolean },
+    opts?: {
+      temporary?: boolean;
+      preferLatest?: boolean;
+      rebindWindowRoot?: boolean;
+      skipSession?: boolean;
+    },
   ): Promise<void> {
     try {
       const proj = await this.withRemoteBinaryCheck(() => rpc.projectOpen(root, hostId));
@@ -1559,6 +1576,9 @@ export class WorkspaceController {
           })
           .catch((e) => this.showToast(`Open window failed: ${formatError(e)}`, true));
         return;
+      }
+      if (this.windowSpec.kind === "project" && opts?.rebindWindowRoot) {
+        this.windowSpec = rebindScopedWindowSpecRoot(this.windowSpec, proj.root, effHost);
       }
       // Scoped project windows stay pinned to their workspace; route an
       // out-of-scope project open into its own project window instead.
@@ -1577,10 +1597,13 @@ export class WorkspaceController {
       this.activeHostId = effHost;
       this.syncActiveWorkspacePanel();
       await this.refreshLists();
+      if (opts?.skipSession) {
+        return;
+      }
       if (opts?.temporary) {
         await this.createNewSession(proj.root, effHost, true);
       } else {
-        await this.createOrResumeInRoot(proj.root, false, effHost);
+        await this.createOrResumeInRoot(proj.root, Boolean(opts?.preferLatest), effHost);
       }
     } catch (err) {
       if (err instanceof RemoteSkewCancelled) return;
@@ -1689,7 +1712,7 @@ export class WorkspaceController {
     root: string,
     ref: string,
     hostId = "",
-    opts?: { allowChatRebind?: boolean; silentNotFound?: boolean },
+    opts?: { allowChatRebind?: boolean; silentNotFound?: boolean; rebindWindowRoot?: boolean },
   ): Promise<boolean> {
     const matchesChatWorkspace =
       (!this.windowSpec.root || root === this.windowSpec.root) &&
@@ -1701,6 +1724,7 @@ export class WorkspaceController {
       !(opts?.allowChatRebind && matchesChatWorkspace);
     const outOfScopeProject =
       this.windowSpec.kind === "project" &&
+      !opts?.rebindWindowRoot &&
       Boolean(this.windowSpec.root) &&
       (root !== this.windowSpec.root || hostId !== (this.windowSpec.hostId ?? ""));
     if (outOfScopeChat || outOfScopeProject) {
@@ -1724,6 +1748,13 @@ export class WorkspaceController {
           ...(hostId ? { hostId } : {}),
         }),
       );
+      if (opts?.rebindWindowRoot && handle.root) {
+        this.windowSpec = rebindScopedWindowSpecRoot(
+          this.windowSpec,
+          handle.root,
+          handle.hostId ?? hostId,
+        );
+      }
       if (this.windowSpec.kind === "chat" && opts?.allowChatRebind) {
         this.windowSpec = { ...this.windowSpec, sessionId: handle.sessionId };
       }
@@ -2731,7 +2762,12 @@ export class WorkspaceController {
     }
   }
 
-  private async openInitialSession(launch: LaunchFlags): Promise<void> {
+  private async openInitialSession(
+    launch: LaunchFlags,
+    opts?: { skipProjectSession?: boolean },
+  ): Promise<void> {
+    const allowRebind =
+      this.windowSpec.kind === "project" || this.windowSpec.kind === "chat";
     if (launch.sessionId) {
       const matched = this.sessionSummaries.find(
         (s) => s.sessionId === launch.sessionId,
@@ -2739,12 +2775,18 @@ export class WorkspaceController {
       const root = launch.workDir || matched?.root || this.projects[0]?.root || "";
       const hostId = launch.hostId || matched?.hostId || "";
       if (root) {
-        await this.resumeAndActivate(root, launch.sessionId, hostId);
+        await this.resumeAndActivate(root, launch.sessionId, hostId, {
+          rebindWindowRoot: allowRebind,
+        });
         return;
       }
     }
     if (launch.workDir) {
-      await this.openAndSelectProject(launch.workDir, launch.hostId ?? "");
+      await this.openAndSelectProject(launch.workDir, launch.hostId ?? "", {
+        preferLatest: true,
+        rebindWindowRoot: this.windowSpec.kind === "project",
+        ...(opts?.skipProjectSession ? { skipSession: true } : {}),
+      });
       return;
     }
     const firstLive = pickStartupLiveSession(this.sessionSummaries);
@@ -2840,7 +2882,7 @@ export class WorkspaceController {
     this.restoreSessionDocPane(handle.sessionId);
     void this.hydrateSessionSideQuestions(handle.sessionId, handle.root, handle.hostId ?? "");
 
-    await this.refreshOperations(handle.sessionId);
+    void this.refreshOperations(handle.sessionId);
     void this.refreshSessionCatalog(handle.sessionId);
     void this.refreshSessionModelsList(handle.sessionId);
     this.resetTranscriptView();
@@ -2895,6 +2937,9 @@ export class WorkspaceController {
       const res = await rpc.opsList(sessionId);
       if (sessionId === this.activeSessionId) {
         this.operations = res.operations ?? [];
+        if (this.completionMode === "slash" && !this.completionsEl.hidden) {
+          this.onComposerInput({ preserveSlashSelection: true });
+        }
       }
     } catch {
       // Non-fatal; operations remain cached.
@@ -2905,10 +2950,17 @@ export class WorkspaceController {
     try {
       const res = await rpc.catalogGet(sessionId);
       if (sessionId === this.activeSessionId) {
+        const nextSkills = res.skills ?? [];
+        const changed = !slashSkillCatalogEqual(
+          this.sessionSkillsEnabled,
+          this.sessionSkills,
+          res.skillsEnabled,
+          nextSkills,
+        );
         this.sessionSkillsEnabled = res.skillsEnabled;
-        this.sessionSkills = res.skills ?? [];
-        if (this.completionMode === "slash" && !this.completionsEl.hidden) {
-          this.onComposerInput();
+        this.sessionSkills = nextSkills;
+        if (changed && this.completionMode === "slash" && !this.completionsEl.hidden) {
+          this.onComposerInput({ preserveSlashSelection: true });
         }
       }
     } catch {
@@ -7525,11 +7577,30 @@ export class WorkspaceController {
     }
   }
 
+  private isPlanMarkdownPath(rawPath: string): boolean {
+    const normalized = rawPath.trim().replace(/\\/g, "/");
+    if (!normalized) return false;
+    if (normalized.startsWith("~/") && normalized.includes("/plans/")) {
+      return true;
+    }
+    if (normalized.startsWith("/") && normalized.includes("/plans/") && normalized.toLowerCase().endsWith(".md")) {
+      return true;
+    }
+    return false;
+  }
+
   private async openMarkdownWorkspaceLink(
     kind: "rel" | "abs",
     path: string,
     line?: number,
   ): Promise<void> {
+    if (this.isPlanMarkdownPath(path)) {
+      const cur = this.sessions.get(this.activeSessionId);
+      if (cur) {
+        this.openPlanInPane(cur, path, "");
+        return;
+      }
+    }
     const root = this.getActiveRoot();
     const resolved = resolveWorkspaceLinkTarget({ kind, path, workspaceRoot: root });
     if (!resolved.ok) {
@@ -11286,7 +11357,7 @@ export class WorkspaceController {
     });
     if (!chosen) return;
     if (chosen === "open_spec" && specPath) {
-      this.openWorkspaceFile(specPath, true);
+      this.openPlanInPane(cur, specPath, "Goal Spec");
       return;
     }
     if (chosen === "resume" && teamPauseState === "paused") {
@@ -12755,18 +12826,18 @@ export class WorkspaceController {
 
   private composerPlaceholderFor(cur: SessionViewState | null | undefined): string {
     if (this.composerChips.length > 0) {
-      const primary = this.composerChips.find((c) => c.kind === "command");
-      if (primary?.modeTarget === "plan") return "Describe what to plan (or press Enter to switch to Plan mode)...";
-      if (primary?.modeTarget === "ask") return "Ask a read-only question (or press Enter to switch to Ask mode)...";
-      if (primary?.modeTarget === "debug") return "Describe what to debug (or press Enter to switch to Debug mode)...";
-      if (primary?.modeTarget === "agent") return "Describe what to build (or press Enter to switch to Agent mode)...";
-      if (primary?.modeTarget === "team-lead") return "Describe the multi-chat objective (or press Enter to switch to Team Lead mode)...";
-      if (primary?.isBang) return "Enter shell command to run...";
-      if (primary?.op === "btw") return "Ask a side question without interrupting the conversation...";
-      if (primary?.op === "proceed") return "Press Enter to execute the pending plan, or enter a plan file path...";
-      if (primary?.op.startsWith("grill")) return "Enter a topic to grill on...";
-      if (primary?.op.startsWith("goal")) return "Describe the autonomous goal objective...";
-      if (primary) return `Enter arguments for /${primary.op}...`;
+      const { mode, workflow } = splitChipSlots(this.composerChips);
+      if (workflow?.isBang) return "Enter shell command to run...";
+      if (workflow?.op === "btw") return "Ask a side question without interrupting the conversation...";
+      if (workflow?.op === "proceed") return "Press Enter to execute the pending plan, or enter a plan file path...";
+      if (workflow?.op.startsWith("grill")) return "Enter a topic to grill on...";
+      if (workflow?.op.startsWith("goal")) return "Describe the autonomous goal objective...";
+      if (workflow) return `Enter arguments for /${workflow.op}...`;
+      if (mode?.modeTarget === "plan") return "Describe what to plan (or press Enter to switch to Plan mode)...";
+      if (mode?.modeTarget === "ask") return "Ask a read-only question (or press Enter to switch to Ask mode)...";
+      if (mode?.modeTarget === "debug") return "Describe what to debug (or press Enter to switch to Debug mode)...";
+      if (mode?.modeTarget === "agent") return "Describe what to build (or press Enter to switch to Agent mode)...";
+      if (mode?.modeTarget === "team-lead") return "Describe the multi-chat objective (or press Enter to switch to Team Lead mode)...";
       return "Ask or instruct using selected skills...";
     }
     if (cur?.handle.status.leasedBy?.leadBusy) {
@@ -12829,7 +12900,7 @@ export class WorkspaceController {
     this.renderComposerChips();
   }
 
-  private onComposerInput(): void {
+  private onComposerInput(opts?: { preserveSlashSelection?: boolean }): void {
     const cur = this.getActiveSession();
     if (!cur) {
       this.hideCompletions();
@@ -12837,6 +12908,7 @@ export class WorkspaceController {
     }
     const val = this.composerInput.value;
     const cursor = this.composerInput.selectionStart ?? val.length;
+    const selEnd = this.composerInput.selectionEnd ?? cursor;
     const trimmed = val.trimStart();
     const startsWithBtw = trimmed.startsWith("/btw");
     if (startsWithBtw !== this.lastComposerStartsWithBtw) {
@@ -12844,41 +12916,62 @@ export class WorkspaceController {
       this.renderComposerControls();
     }
     const beforeCursor = val.slice(0, cursor);
-    const hasAtMention = /(?:^|\s)@[^\s]*$/.test(beforeCursor);
-    const isSlash = trimmed.startsWith("/") && !trimmed.includes("\n");
+    const hasAtMention = cursor === selEnd && /(?:^|\s)@[^\s]*$/.test(beforeCursor);
 
-    if (!isSlash && !hasAtMention) {
-      this.hideCompletions();
-      return;
-    }
+    if (!hasAtMention) {
+      const trigger = extractSlashTrigger(val, cursor, selEnd, this.composerChips);
+      if (!trigger) {
+        this.hideCompletions();
+        return;
+      }
 
-    // Unified `/` popup searches built-in slash commands, `/run`, and enabled skills locally.
-    if (isSlash && !hasAtMention) {
-      if (!shouldFallThroughToArgCompletion(trimmed, this.operations)) {
+      if (
+        trigger.scope === "leading" &&
+        shouldFallThroughToArgCompletion(trigger.raw, this.operations)
+      ) {
+        this.slashTrigger = null;
+      } else {
         const items = rankSlashPopupItems(
-          trimmed,
+          trigger.raw,
           this.operations,
           this.sessionSkills,
           this.sessionSkillsEnabled,
           this.composerChips,
           14,
+          trigger.scope,
         );
         if (items.length > 0) {
+          const prevSelectedId =
+            opts?.preserveSlashSelection &&
+            this.completionMode === "slash" &&
+            !this.completionsEl.hidden
+              ? (this.slashPopupItems[this.completionIndex]?.id ?? null)
+              : null;
+          const nextIndex =
+            opts?.preserveSlashSelection &&
+            this.completionMode === "slash" &&
+            !this.completionsEl.hidden
+              ? reconcileSlashPopupSelection(prevSelectedId, this.completionIndex, items, 14)
+              : 0;
           this.completeSeq++; // cancel any in-flight RPC completion
+          this.slashTrigger = trigger;
           this.completionMode = "slash";
           this.slashPopupItems = items;
           this.completions = [];
-          this.completionIndex = 0;
+          this.completionIndex = nextIndex;
           this.renderCompletions();
           return;
         }
+        // Only fall back to daemon arg completion for leading multi-token commands
+        // (e.g. "/theme ", "/chat resume ").
+        if (trigger.scope !== "leading" || !trigger.raw.includes(" ")) {
+          this.hideCompletions();
+          return;
+        }
+        this.slashTrigger = null;
       }
-      // No local command/skill match (or trailing args): fall back to daemon
-      // argument completion only when the user typed spaces (e.g. "/theme ", "/chat resume ").
-      if (!trimmed.includes(" ")) {
-        this.hideCompletions();
-        return;
-      }
+    } else {
+      this.slashTrigger = null;
     }
 
     const reqSeq = ++this.completeSeq;
@@ -12908,7 +13001,11 @@ export class WorkspaceController {
         return;
       }
       this.completionsEl.hidden = false;
-      this.slashPopupItems.slice(0, 14).forEach((item, idx) => {
+      const visible = this.slashPopupItems.slice(0, 14);
+      let selectedBtn: HTMLButtonElement | null = null;
+      for (let idx = 0; idx < visible.length; idx++) {
+        const item = visible[idx];
+        if (!item) continue;
         const selected = idx === this.completionIndex;
         const nameEl = el("span", { className: "sag-comp-name" });
         appendHighlightedText(nameEl, item.label, item.nameMatch);
@@ -12940,9 +13037,10 @@ export class WorkspaceController {
         });
         this.completionsEl.appendChild(b);
         if (selected) {
-          b.scrollIntoView({ block: "nearest" });
+          selectedBtn = b;
         }
-      });
+      }
+      selectedBtn?.scrollIntoView({ block: "nearest" });
       return;
     }
 
@@ -12951,7 +13049,11 @@ export class WorkspaceController {
       return;
     }
     this.completionsEl.hidden = false;
-    this.completions.slice(0, 14).forEach((item, idx) => {
+    const visible = this.completions.slice(0, 14);
+    let selectedBtn: HTMLButtonElement | null = null;
+    for (let idx = 0; idx < visible.length; idx++) {
+      const item = visible[idx];
+      if (!item) continue;
       const selected = idx === this.completionIndex;
       const b = el(
         "button",
@@ -12980,21 +13082,51 @@ export class WorkspaceController {
       });
       this.completionsEl.appendChild(b);
       if (selected) {
-        b.scrollIntoView({ block: "nearest" });
+        selectedBtn = b;
       }
-    });
+    }
+    selectedBtn?.scrollIntoView({ block: "nearest" });
+  }
+
+  private updateCompletionSelection(): void {
+    const children = this.completionsEl.children;
+    let selectedEl: HTMLElement | null = null;
+    for (let i = 0; i < children.length; i++) {
+      const child = children[i];
+      if (!(child instanceof HTMLElement)) continue;
+      const selected = i === this.completionIndex;
+      child.setAttribute("aria-selected", selected ? "true" : "false");
+      if (selected) {
+        selectedEl = child;
+      }
+    }
+    selectedEl?.scrollIntoView({ block: "nearest" });
   }
 
   private hideCompletions(): void {
     this.completions = [];
     this.slashPopupItems = [];
+    this.slashTrigger = null;
     this.completionsEl.hidden = true;
   }
 
   private checkCompletionCaretBounds(): void {
-    if (this.completionsEl.hidden || this.completionMode !== "at") return;
-    const cursor = this.composerInput.selectionStart ?? this.composerInput.value.length;
-    if (cursor < this.completionReplaceFrom) {
+    if (this.completionsEl.hidden) return;
+    const start = this.composerInput.selectionStart ?? this.composerInput.value.length;
+    const end = this.composerInput.selectionEnd ?? start;
+    if (start !== end) {
+      this.completeSeq++;
+      this.hideCompletions();
+      return;
+    }
+    if (this.completionMode === "slash") {
+      if (!this.slashTrigger || start < this.slashTrigger.start || start > this.slashTrigger.end) {
+        this.completeSeq++;
+        this.hideCompletions();
+      }
+      return;
+    }
+    if (start < this.completionReplaceFrom) {
       this.completeSeq++;
       this.hideCompletions();
     }
@@ -13014,6 +13146,7 @@ export class WorkspaceController {
   private acceptCompletion(idx: number, mode: "execute" | "complete" = "execute"): void {
     if (this.completionMode === "slash") {
       const item = this.slashPopupItems[idx];
+      const trigger = this.slashTrigger;
       if (!item) return;
       this.hideCompletions();
       if (item.behavior === "immediate") {
@@ -13044,7 +13177,11 @@ export class WorkspaceController {
       if (this.activeSessionId) {
         this.sessionComposerChips.set(this.activeSessionId, [...this.composerChips]);
       }
-      this.composerInput.value = "";
+      const spliced = trigger
+        ? spliceSlashTrigger(this.composerInput.value, trigger)
+        : { value: "", cursor: 0 };
+      this.composerInput.value = spliced.value;
+      this.composerInput.setSelectionRange(spliced.cursor, spliced.cursor);
       this.renderComposerChips();
       this.syncComposerHeight();
       this.noteActiveComposerChanged();
@@ -13081,14 +13218,14 @@ export class WorkspaceController {
       if (ev.key === "ArrowDown") {
         ev.preventDefault();
         this.completionIndex = (this.completionIndex + 1) % visibleCount;
-        this.renderCompletions();
+        this.updateCompletionSelection();
         return;
       }
       if (ev.key === "ArrowUp") {
         ev.preventDefault();
         this.completionIndex =
           (this.completionIndex - 1 + visibleCount) % visibleCount;
-        this.renderCompletions();
+        this.updateCompletionSelection();
         return;
       }
       if (ev.key === "Tab") {
@@ -13314,29 +13451,50 @@ export class WorkspaceController {
     const activeChips = [...this.composerChips];
     if (!trimmed && this.attachedImages.length === 0 && activeChips.length === 0) return;
 
+    let effectiveChips = activeChips;
+    let effectiveRaw = raw;
+    if (effectiveChips.length === 0 && trimmed.startsWith("/")) {
+      const leadingChain = extractLeadingSlashChain(
+        raw,
+        this.operations,
+        this.sessionSkills,
+        this.sessionSkillsEnabled,
+      );
+      if (leadingChain) {
+        effectiveChips = leadingChain.chips;
+        effectiveRaw = leadingChain.restText;
+      }
+    }
+
     if (cur.handle.status.leasedBy?.leadBusy) {
-      const isBtw = this.hasBtwComposerIntent();
-      const firstToken = trimmed.startsWith("/") ? trimmed.slice(1).split(/\s+/)[0]?.toLowerCase() ?? "" : "";
-      const busyMemberAllowed =
-        isBtw ||
-        firstToken === "takeover" ||
-        firstToken === "team" ||
-        firstToken === "model" ||
-        firstToken === "models" ||
-        firstToken === "orchestrator" ||
-        firstToken === "modes" ||
-        firstToken === "subagents" ||
-        firstToken === "reasoning" ||
-        firstToken === "thinking" ||
-        firstToken === "system-prompt" ||
-        firstToken === "yolo" ||
-        firstToken === "tools" ||
-        firstToken === "providers" ||
-        firstToken === "settings" ||
-        firstToken === "stats" ||
-        firstToken === "diff" ||
-        firstToken === "copy" ||
-        firstToken === "help";
+      let busyMemberAllowed = false;
+      if (effectiveChips.length > 0) {
+        const slots = splitChipSlots(effectiveChips);
+        busyMemberAllowed = slots.mode === null && slots.workflow?.op === "btw";
+      } else {
+        const isBtw = this.hasBtwComposerIntent();
+        const firstToken = trimmed.startsWith("/") ? trimmed.slice(1).split(/\s+/)[0]?.toLowerCase() ?? "" : "";
+        busyMemberAllowed =
+          isBtw ||
+          firstToken === "takeover" ||
+          firstToken === "team" ||
+          firstToken === "model" ||
+          firstToken === "models" ||
+          firstToken === "orchestrator" ||
+          firstToken === "modes" ||
+          firstToken === "subagents" ||
+          firstToken === "reasoning" ||
+          firstToken === "thinking" ||
+          firstToken === "system-prompt" ||
+          firstToken === "yolo" ||
+          firstToken === "tools" ||
+          firstToken === "providers" ||
+          firstToken === "settings" ||
+          firstToken === "stats" ||
+          firstToken === "diff" ||
+          firstToken === "copy" ||
+          firstToken === "help";
+      }
       if (!busyMemberAllowed) {
         this.showToast("Team Lead is actively working. Wait for pause/finish, use /btw, or click Detach from Team.");
         return;
@@ -13350,9 +13508,9 @@ export class WorkspaceController {
         this.activeInputHistory().record(trimmed);
       }
 
-      // Inline command and skill chips inside .sag-composer-box route here.
-      if (activeChips.length > 0) {
-        const sub = buildChipSubmission(activeChips, raw, this.attachedImages.length > 0);
+      // Inline command and skill chips (or peeled leading chains) route here.
+      if (effectiveChips.length > 0) {
+        const sub = buildChipSubmission(effectiveChips, effectiveRaw, this.attachedImages.length > 0);
         if (sub.kind === "empty") return;
         if (sub.kind === "error") {
           this.showToast(sub.message);
@@ -13391,6 +13549,57 @@ export class WorkspaceController {
           await this.sendPrompt(cur, { text: sub.text, images: imgs }, sub.text);
           return;
         }
+        if (sub.kind === "mode_and_slash_op") {
+          const pending = sub.op === "proceed" && sub.args === "" ? pendingPlanItem(cur.items) : null;
+          if (pending?.kind === "plan") {
+            if (cur.activeTurnId || this.planRespondInFlight.has(cur.handle.sessionId)) {
+              if (cur.activeTurnId) {
+                this.showToast("Wait for the current turn to finish before responding to the plan.", true);
+              }
+              return;
+            }
+          } else if (
+            cur.activeTurnId &&
+            !isMidTurnModeInvoke(sub.op, sub.args) &&
+            !opAllowedMidTurn(sub.op, this.operations)
+          ) {
+            this.showToast(`Wait for the current turn to finish before running /${sub.op}.`, true);
+            return;
+          }
+
+          const effectiveMode = (cur.handle.status.pending?.mode || cur.handle.mode).toLowerCase();
+          if (effectiveMode !== sub.modeTarget) {
+            const switched = await this.invokeSlashOp("mode", sub.modeTarget);
+            if (!switched) {
+              return;
+            }
+          }
+          if (pending?.kind === "plan") {
+            this.clearComposerChips(cur.handle.sessionId);
+            this.composerInput.value = "";
+            this.syncComposerHeight();
+            this.noteActiveComposerChanged();
+            await this.respondToPlan(cur.handle.sessionId, pending.plan.path, "proceed");
+            return;
+          }
+          const savedImgs = [...this.attachedImages];
+          this.clearComposerChips(cur.handle.sessionId);
+          this.composerInput.value = "";
+          this.syncComposerHeight();
+          this.noteActiveComposerChanged();
+          const ok = await this.invokeSlashOp(sub.op, sub.args);
+          if (!ok && !cur.activeTurnId && cur.handle.sessionId === this.activeSessionId) {
+            if (activeChips.length > 0 && this.composerChips.length === 0) {
+              this.composerChips = [...activeChips];
+              this.sessionComposerChips.set(cur.handle.sessionId, [...activeChips]);
+              this.renderComposerChips();
+            }
+            if (this.composerInput.value.trim() === "") {
+              this.restoreToComposer(raw, savedImgs.length > 0 && this.attachedImages.length === 0 ? savedImgs : []);
+            }
+          }
+          return;
+        }
         if (sub.kind === "slash_op") {
           if (sub.op === "btw") {
             const imgs = [...this.attachedImages];
@@ -13404,9 +13613,11 @@ export class WorkspaceController {
             this.renderComposerControls();
             const ok = await this.handleBtwSubmission(cur, sub.args, imgs);
             if (!ok && cur.handle.sessionId === this.activeSessionId) {
-              this.composerChips = [...activeChips];
-              this.sessionComposerChips.set(cur.handle.sessionId, [...activeChips]);
-              this.renderComposerChips();
+              if (activeChips.length > 0) {
+                this.composerChips = [...activeChips];
+                this.sessionComposerChips.set(cur.handle.sessionId, [...activeChips]);
+                this.renderComposerChips();
+              }
               this.restoreToComposer(raw, imgs);
             }
             return;
@@ -13443,7 +13654,7 @@ export class WorkspaceController {
           this.noteActiveComposerChanged();
           const ok = await this.invokeSlashOp(sub.op, sub.args);
           if (!ok && !cur.activeTurnId && cur.handle.sessionId === this.activeSessionId) {
-            if (this.composerChips.length === 0) {
+            if (activeChips.length > 0 && this.composerChips.length === 0) {
               this.composerChips = [...activeChips];
               this.sessionComposerChips.set(cur.handle.sessionId, [...activeChips]);
               this.renderComposerChips();
@@ -14683,8 +14894,8 @@ export class WorkspaceController {
       getExecModel: () => this.resolvePlanExecForSession(this.sessions.get(sessionId) ?? cur),
       onOpenExecModelMenu: (anchor) => this.openPlanExecModelMenu(sessionId, anchor),
       onRespond: (action) => this.respondToPlan(sessionId, path, action),
-      onOpenInEditor: () => {
-        this.openWorkspaceFile(path, true);
+      onSaved: () => {
+        this.showToast("Plan saved.");
       },
       onCopyCode: (code) => {
         void rpc
@@ -15003,7 +15214,7 @@ export class WorkspaceController {
   // ---------------------------------------------------------------------------
 
   private hasBtwComposerIntent(): boolean {
-    if (this.composerChips.some((c) => c.kind === "command" && c.op === "btw")) {
+    if (splitChipSlots(this.composerChips).workflow?.op === "btw") {
       return true;
     }
     return this.composerInput?.value.trimStart().startsWith("/btw") ?? false;

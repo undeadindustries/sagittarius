@@ -53,11 +53,32 @@ func (t *listDirectoryTool) Execute(ctx context.Context, args map[string]any) (m
 	if err != nil {
 		return nil, err
 	}
-	abs, err := t.ws.ResolvePath(dir)
-	if err != nil {
-		return nil, err
+	host := t.ws.Host()
+	isPlanDir := false
+	trimmedDir := strings.TrimSpace(dir)
+	var abs string
+	if strings.HasPrefix(trimmedDir, "~/") || strings.HasPrefix(trimmedDir, `~\`) {
+		planAbs, planHost, ok := t.ws.ResolvePlanDirForRead(dir)
+		if !ok {
+			return nil, fmt.Errorf("path %q is outside the trusted workspace", dir)
+		}
+		abs = planAbs
+		host = planHost
+		isPlanDir = true
+	} else {
+		var rErr error
+		abs, rErr = t.ws.ResolvePath(dir)
+		if rErr != nil {
+			planAbs, planHost, ok := t.ws.ResolvePlanDirForRead(dir)
+			if !ok {
+				return nil, rErr
+			}
+			abs = planAbs
+			host = planHost
+			isPlanDir = true
+		}
 	}
-	entries, err := t.ws.Host().ReadDir(abs)
+	entries, err := host.ReadDir(abs)
 	if err != nil {
 		return nil, fmt.Errorf("list directory: %w", err)
 	}
@@ -65,6 +86,9 @@ func (t *listDirectoryTool) Execute(ctx context.Context, args map[string]any) (m
 	var names []string
 	for _, entry := range entries {
 		name := entry.Name()
+		if isPlanDir && strings.EqualFold(name, projectRootMarkerFile) {
+			continue
+		}
 		if shouldIgnore(name, ignores) {
 			continue
 		}

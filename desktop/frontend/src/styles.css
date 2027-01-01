@@ -2828,12 +2828,14 @@ dialog.sag-dialog.sag-confirm-dialog {
   display: none;
 }
 
-.sag-shell[data-window-mode="chat"][data-pane="rail"] {
+.sag-shell[data-window-mode="chat"],
+.sag-shell[data-window-mode="chat"][data-pane="rail"],
+.sag-shell[data-window-mode="chat"][data-pane="drawer"] {
   grid-template-columns: minmax(0, 1fr) 44px;
 }
 
 .sag-shell[data-window-mode="chat"][data-pane="open"] {
-  grid-template-columns: minmax(400px, 1fr) 6px var(--sag-pane-w);
+  grid-template-columns: minmax(480px, 1fr) 6px var(--sag-pane-w);
 }
 
 .sag-shell[data-window-mode="chat"][data-pane="max"] {
@@ -4776,6 +4778,16 @@ mark.sag-fuzzy-hit {
   align-items: center;
   gap: 0.4rem;
   flex-shrink: 0;
+}
+
+.sag-plan-file-editor {
+  width: 100%;
+  min-height: 24rem;
+  height: calc(100% - 3rem);
+  font-size: 0.85rem;
+  line-height: 1.5;
+  resize: vertical;
+  tab-size: 2;
 }
 
 .sag-workspace-file-link {

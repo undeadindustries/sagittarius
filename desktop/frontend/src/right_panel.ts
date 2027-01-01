@@ -2625,7 +2625,14 @@ export class RightPanel {
     }
   }
 
+  private hasSidebar(): boolean {
+    return this.shell.getAttribute("data-window-mode") !== "chat";
+  }
+
   private measureSidebarWidth(): number {
+    if (!this.hasSidebar()) {
+      return 0;
+    }
     const nav = this.shell.firstElementChild;
     if (nav instanceof HTMLElement) {
       const w = nav.getBoundingClientRect().width;
@@ -2741,8 +2748,9 @@ export class RightPanel {
     const mode = panelDisplayMode(this.collapsed, this.maximized, shellW, minPx, sidebarW);
     this.displayMode = mode;
 
+    const hasSidebar = this.hasSidebar();
     this.shell.style.setProperty("--sag-pane-w", `${clampedPaneW}px`);
-    this.shell.style.gridTemplateColumns = rightPanelGridColumns(mode, clampedPaneW);
+    this.shell.style.gridTemplateColumns = rightPanelGridColumns(mode, clampedPaneW, hasSidebar);
     this.shell.setAttribute("data-pane", mode);
 
     const panelVisible = mode !== "rail";

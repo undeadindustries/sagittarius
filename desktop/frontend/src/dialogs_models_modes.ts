@@ -140,7 +140,7 @@ const MODE_SLOT_METADATA: Readonly<Record<string, SlotMetadata>> = {
   },
   plan: {
     label: "Plan",
-    description: "Read-only research and planning mode (writes only under docs/plans/).",
+    description: "Read-only research and planning mode (writes plan files only, never project source files).",
   },
   ask: {
     label: "Ask",

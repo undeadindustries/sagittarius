@@ -73,6 +73,38 @@ type MultiWindowHost interface {
 	CloseWindow(winName string)
 }
 
+// WindowSpecUpdater is an optional interface implemented by MultiWindowHost
+// implementations that cache WindowSpec entries for window deduplication.
+type WindowSpecUpdater interface {
+	UpdateWindowSpec(spec WindowSpec)
+}
+
+type runtimeClientIDKey struct{}
+
+// WithRuntimeClientID attaches the Wails runtime x-wails-client-id header value
+// to ctx so window-scoped RPCs resolve their owning window deterministically
+// even if native WebView window-header lookup falls back to DefaultWindowName.
+func WithRuntimeClientID(ctx context.Context, clientID string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	trimmed := strings.TrimSpace(clientID)
+	if trimmed == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, runtimeClientIDKey{}, trimmed)
+}
+
+// RuntimeClientIDFromContext extracts the Wails runtime client ID attached by
+// WithRuntimeClientID, or "" when absent.
+func RuntimeClientIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	v, _ := ctx.Value(runtimeClientIDKey{}).(string)
+	return v
+}
+
 // windowSlot holds the independent daemon connection, backoff state, attached
 // session set, dirty-editor count, and Hot Exit workspace claims for one open
 // desktop window. Giving each window its own Unix-socket client isolates
@@ -91,13 +123,14 @@ type windowSlot struct {
 	nextDialAt      time.Time
 	connectedBefore bool
 
-	attachedSessions   map[string]struct{}
-	unsavedEditors     int
-	allowClose         bool
-	hotExitClaims      map[string]struct{}
-	bootstrapped       bool
-	pendingLaunch      *LaunchFlags
-	pendingMenuActions []string
+	attachedSessions     map[string]struct{}
+	unsavedEditors       int
+	allowClose           bool
+	hotExitClaims        map[string]struct{}
+	bootstrapped         bool
+	registeredWithAction bool
+	pendingLaunch        *LaunchFlags
+	pendingMenuActions   []string
 }
 
 func newWindowSlot(name string, spec WindowSpec) *windowSlot {
@@ -119,7 +152,16 @@ func newWindowSlot(name string, spec WindowSpec) *windowSlot {
 }
 
 func (s *Service) windowName(ctx context.Context) string {
+	cid := RuntimeClientIDFromContext(ctx)
 	s.mu.Lock()
+	if cid != "" {
+		if bound, ok := s.clientWindows[cid]; ok && bound != "" {
+			if _, exists := s.slots[bound]; exists {
+				s.mu.Unlock()
+				return bound
+			}
+		}
+	}
 	h := s.host
 	s.mu.Unlock()
 	if mw, ok := h.(MultiWindowHost); ok && ctx != nil {
@@ -128,6 +170,42 @@ func (s *Service) windowName(ctx context.Context) string {
 		}
 	}
 	return DefaultWindowName
+}
+
+// resolveWindowName determines the target window for BootstrapWindow. An
+// explicit ?window=<name> hint is honored only when it names a slot already
+// registered by the native shell, preventing untrusted strings from minting
+// phantom window slots while rescuing calls where Wails' window-header lookup
+// fell back to DefaultWindowName.
+func (s *Service) resolveWindowName(ctx context.Context, windowHint string) string {
+	ctxName := s.windowName(ctx)
+	hint := strings.TrimSpace(windowHint)
+	if hint == "" {
+		return ctxName
+	}
+	s.mu.Lock()
+	_, registered := s.slots[hint]
+	s.mu.Unlock()
+	if registered && (ctxName == DefaultWindowName || ctxName == hint) {
+		return hint
+	}
+	return ctxName
+}
+
+func (s *Service) bindRuntimeClientWindow(runtimeClientID, winName string) {
+	cid := strings.TrimSpace(runtimeClientID)
+	if cid == "" {
+		return
+	}
+	name := normalizeWindowName(winName)
+	s.mu.Lock()
+	if s.clientWindows == nil {
+		s.clientWindows = make(map[string]string)
+	}
+	if _, registered := s.slots[name]; registered || name == DefaultWindowName {
+		s.clientWindows[cid] = name
+	}
+	s.mu.Unlock()
 }
 
 func normalizeWindowName(winName string) string {
@@ -179,7 +257,14 @@ func (s *Service) emitBroadcast(name string, data any) {
 // RegisterWindowSpec records the WindowSpec for a newly created native window
 // so Bootstrap(ctx) returns its exact scope and initial target.
 func (h *ShellHooks) RegisterWindowSpec(spec WindowSpec) {
-	h.svc.registerWindowSpec(spec)
+	h.svc.registerWindowOpen(spec, "")
+}
+
+// RegisterWindowOpen records the WindowSpec and optional initial menu action
+// for a newly created native window before its WebView starts loading, so an
+// early Bootstrap call drains both atomically without racing OpenWindow.
+func (h *ShellHooks) RegisterWindowOpen(spec WindowSpec, initialAction string) {
+	h.svc.registerWindowOpen(spec, initialAction)
 }
 
 // CloseWindow tears down one window's daemon connection, Hot Exit claims, and
@@ -255,16 +340,23 @@ func (s *Service) deliverWindowLaunch(winName string, launch LaunchFlags) {
 	s.emitToWindow(name, EventLaunchHandOff, launch)
 }
 
-func (s *Service) registerWindowSpec(spec WindowSpec) {
+func (s *Service) registerWindowOpen(spec WindowSpec, initialAction string) {
 	name := normalizeWindowName(spec.Name)
 	spec.Name = name
 	if spec.Kind == "" {
 		spec.Kind = WindowKindAll
 	}
+	action := strings.TrimSpace(initialAction)
 	s.mu.Lock()
 	slot := s.slotLocked(name)
 	slot.spec = spec
 	slot.allowClose = false
+	if !slot.bootstrapped && action != "" {
+		slot.pendingMenuActions = append(slot.pendingMenuActions, action)
+		slot.registeredWithAction = true
+	} else {
+		slot.registeredWithAction = false
+	}
 	s.mu.Unlock()
 }
 
@@ -279,6 +371,11 @@ func (s *Service) closeWindow(winName string) error {
 		return nil
 	}
 	delete(s.slots, winName)
+	for cid, bound := range s.clientWindows {
+		if bound == winName {
+			delete(s.clientWindows, cid)
+		}
+	}
 	slot.gen++
 	detached := s.detachSlotClientLocked(slot, false)
 	detachedSessions := make([]string, 0, len(slot.attachedSessions))
@@ -369,6 +466,12 @@ func (s *Service) OpenWindow(_ context.Context, params OpenWindowParams) (*Windo
 
 	s.mu.Lock()
 	h := s.host
+	bootedBefore := make(map[string]bool, len(s.slots))
+	for name, slot := range s.slots {
+		if slot.bootstrapped {
+			bootedBefore[name] = true
+		}
+	}
 	s.mu.Unlock()
 	if h == nil {
 		return nil, errors.New("multi-window host is unavailable")
@@ -392,11 +495,50 @@ func (s *Service) OpenWindow(_ context.Context, params OpenWindowParams) (*Windo
 		}
 	}
 
-	if launch.SessionID != "" || launch.WorkDir != "" || launch.HostID != "" {
-		s.deliverWindowLaunch(spec.Name, launch)
+	winName := normalizeWindowName(spec.Name)
+	hasLaunch := launch.SessionID != "" || launch.WorkDir != "" || launch.HostID != ""
+	if bootedBefore[winName] {
+		sameScopedProject := spec.Kind == WindowKindProject &&
+			launch.SessionID == "" &&
+			launch.WorkDir == spec.Root &&
+			launch.HostID == spec.HostID
+		sameScopedChat := spec.Kind == WindowKindChat &&
+			launch.SessionID != "" &&
+			launch.SessionID == spec.SessionID
+		if hasLaunch && !sameScopedProject && !sameScopedChat {
+			s.deliverWindowLaunch(winName, launch)
+		}
+		if action != "" {
+			s.deliverWindowMenuAction(winName, action)
+		}
+		return &spec, nil
 	}
-	if action != "" {
-		s.deliverWindowMenuAction(spec.Name, action)
+
+	// Window was created (or still unbooted) when OpenWindow started. Avoid
+	// emitting a duplicate EventLaunchHandOff if Bootstrap raced and already
+	// consumed InitialLaunch during OpenOrFocusWindow.
+	var emitLateAction bool
+	s.mu.Lock()
+	slot := s.slotLocked(winName)
+	actionSeeded := slot.registeredWithAction
+	slot.registeredWithAction = false
+	if slot.bootstrapped {
+		emitLateAction = action != "" && !actionSeeded
+	} else {
+		if spec.Kind != "" && slot.spec.Kind == WindowKindAll && spec.Kind != WindowKindAll {
+			slot.spec = spec
+		}
+		if hasLaunch {
+			launchCopy := launch
+			slot.pendingLaunch = &launchCopy
+		}
+		if action != "" && !actionSeeded {
+			slot.pendingMenuActions = append(slot.pendingMenuActions, action)
+		}
+	}
+	s.mu.Unlock()
+	if emitLateAction {
+		s.deliverWindowMenuAction(winName, action)
 	}
 	return &spec, nil
 }

@@ -25,7 +25,9 @@ func isGeminiLevelFamily(model string) bool {
 //     sampling), Gemini 2.5, GPT-5/GPT-6/o1/o3/o4 reasoning models (excluding
 //     non-reasoning gpt-5-chat*), Anthropic Claude 4.7+/5+, DeepSeek R1 /
 //     Reasoner / V4 / Flash, Qwen QwQ / Qwen3-Coder / 3.8 / 4, Kimi K2/K3,
-//     and Mistral 5.
+//     Mistral 5 / Devstral / Codestral / Magistral, NVIDIA Nemotron,
+//     OpenBMB MiniCPM, GLM-4.5+/5, MiniMax-M2, Gemma 4, Llama 4, gpt-oss,
+//     Grok 3/4, Phi-4 reasoning, Granite 4, OLMo-3 Think, and Step 3/5.
 //   - temp!=nil with omit=false: reserved for any family requiring an explicit
 //     fixed value.
 //   - matched=false: the family has no opinion; the caller falls through to
@@ -59,7 +61,22 @@ func ModelTemperatureRule(model string) (temp *float64, omit bool, matched bool)
 		strings.Contains(m, "qwen3-coder"),
 		hasFamilyPrefix(m, "qwen3.8", "qwen-3.8", "qwen4", "qwen-4"),
 		hasFamilyPrefix(m, "kimi-k2", "kimi_k2", "kimi-k3", "kimi_k3"),
-		hasFamilyPrefix(m, "mistral-5"):
+		hasFamilyPrefix(m, "mistral-5", "devstral", "codestral", "magistral"):
+		return nil, true, true
+	case hasFamilyPrefix(m,
+		"nemotron",
+		"minicpm",
+		"glm-4.5", "glm4.5", "glm-4.6", "glm4.6", "glm-4.7", "glm4.7", "glm-5", "glm5",
+		"minimax-m2", "minimax_m2",
+		"gemma-4", "gemma4",
+		"llama-4", "llama4",
+		"gpt-oss",
+		"grok-3", "grok-4",
+		"phi-4-reasoning", "phi-4-mini-reasoning",
+		"granite-4", "granite4",
+		"step-3", "step-5"):
+		return nil, true, true
+	case strings.Contains(m, "olmo-3") && strings.Contains(m, "think"):
 		return nil, true, true
 	default:
 		return nil, false, false

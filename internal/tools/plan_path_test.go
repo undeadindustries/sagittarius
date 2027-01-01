@@ -13,8 +13,12 @@ func TestWorkspaceResolvePlanPath(t *testing.T) {
 	t.Parallel()
 
 	root := t.TempDir()
-	plansDir := filepath.Join(root, PlansDirRelative)
-	if err := os.MkdirAll(plansDir, 0o755); err != nil {
+	activePlansDir := filepath.Join(root, SagittariusDirName, PlansSubdirName)
+	if err := os.MkdirAll(activePlansDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	legacyPlansDir := filepath.Join(root, PlansDirRelative)
+	if err := os.MkdirAll(legacyPlansDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	outside := t.TempDir()
@@ -22,8 +26,12 @@ func TestWorkspaceResolvePlanPath(t *testing.T) {
 	if err := os.WriteFile(outsideFile, []byte("secret"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	planFile := filepath.Join(plansDir, "alpha.md")
+	planFile := filepath.Join(activePlansDir, "alpha.md")
 	if err := os.WriteFile(planFile, []byte("# Alpha"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	legacyFile := filepath.Join(legacyPlansDir, "legacy.md")
+	if err := os.WriteFile(legacyFile, []byte("# Legacy"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -38,14 +46,17 @@ func TestWorkspaceResolvePlanPath(t *testing.T) {
 		wantRel string
 		wantErr bool
 	}{
-		{name: "workspace relative", in: "docs/plans/alpha.md", wantRel: "docs/plans/alpha.md"},
-		{name: "bare filename", in: "alpha.md", wantRel: "docs/plans/alpha.md"},
-		{name: "absolute inside plans", in: planFile, wantRel: "docs/plans/alpha.md"},
-		{name: "new file under plans", in: "docs/plans/sub/new.md", wantRel: "docs/plans/sub/new.md"},
-		{name: "plans dir itself rejected", in: "docs/plans", wantErr: true},
+		{name: "active workspace fallback relative", in: ".sagittarius/plans/alpha.md", wantRel: ".sagittarius/plans/alpha.md"},
+		{name: "legacy workspace relative", in: "docs/plans/legacy.md", wantRel: "docs/plans/legacy.md"},
+		{name: "bare filename resolves to active plans", in: "alpha.md", wantRel: ".sagittarius/plans/alpha.md"},
+		{name: "absolute inside active plans", in: planFile, wantRel: ".sagittarius/plans/alpha.md"},
+		{name: "new file under active plans", in: ".sagittarius/plans/sub/new.md", wantRel: ".sagittarius/plans/sub/new.md"},
+		{name: "plans dir itself rejected", in: ".sagittarius/plans", wantErr: true},
+		{name: "legacy plans dir itself rejected", in: "docs/plans", wantErr: true},
+		{name: "project_root marker rejected", in: ".sagittarius/plans/.project_root", wantErr: true},
 		{name: "empty rejected", in: "  ", wantErr: true},
 		{name: "traversal rejected", in: "../outside.md", wantErr: true},
-		{name: "traversal from plans rejected", in: "docs/plans/../../etc/passwd", wantErr: true},
+		{name: "traversal from plans rejected", in: ".sagittarius/plans/../../etc/passwd", wantErr: true},
 		{name: "other repo dir rejected", in: "src/main.go", wantErr: true},
 		{name: "absolute outside rejected", in: outsideFile, wantErr: true},
 	}
@@ -70,15 +81,21 @@ func TestWorkspaceResolvePlanPath(t *testing.T) {
 
 	if runtime.GOOS != "windows" {
 		t.Run("symlink escape rejected", func(t *testing.T) {
-			link := filepath.Join(plansDir, "escape.md")
+			link := filepath.Join(activePlansDir, "escape.md")
 			if err := os.Symlink(outsideFile, link); err != nil {
 				t.Skipf("symlink unavailable: %v", err)
 			}
-			if _, rel, err := ws.ResolvePlanPath("docs/plans/escape.md"); err == nil {
+			if _, rel, err := ws.ResolvePlanPath(".sagittarius/plans/escape.md"); err == nil {
 				t.Fatalf("expected symlink escape error, got rel=%q", rel)
 			}
 			if _, rel, err := ws.ResolvePlanPath("escape.md"); err == nil {
 				t.Fatalf("expected bare symlink escape error, got rel=%q", rel)
+			}
+			legacyLink := filepath.Join(legacyPlansDir, "escape.md")
+			if err := os.Symlink(outsideFile, legacyLink); err == nil {
+				if _, rel, err := ws.ResolvePlanPath("docs/plans/escape.md"); err == nil {
+					t.Fatalf("expected legacy symlink escape error, got rel=%q", rel)
+				}
 			}
 		})
 	}

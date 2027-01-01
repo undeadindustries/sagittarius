@@ -207,6 +207,10 @@ type RunnerConfig struct {
 	// TeamController binds the daemon TeamCoordinator when running inside the
 	// multi-session daemon. Nil in standalone CLI/TUI sessions.
 	TeamController TeamController
+	// PlansConfig configures the runner workspace's active plans directory.
+	// When Dir is empty and Runtime is set, the runner inherits Runtime's
+	// workspace plans configuration.
+	PlansConfig tools.PlansConfig
 }
 
 // Runner orchestrates conversation history and provider streaming for the agent loop.
@@ -498,12 +502,16 @@ func (r *Runner) ProjectDirName() string {
 }
 
 // SetProjectDirName updates the runner's workspace-local metadata directory
-// name (defaulting to config.SagittariusDir when blank).
+// name (defaulting to config.SagittariusDir when blank) and keeps the hooks
+// registry's $GEMINI_PLANS_DIR in sync when running in fallback mode.
 func (r *Runner) SetProjectDirName(name string) {
 	if r == nil || r.workspace == nil {
 		return
 	}
 	r.workspace.SetProjectDirName(name)
+	if r.hooksRegistry != nil {
+		r.hooksRegistry.SetPlansDir(r.workspace.PlansDir())
+	}
 }
 
 // skillResolver returns the skill manager backing "@skill:name" mentions, or
@@ -617,6 +625,11 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 	}
 	if projectDir != "" {
 		ws.SetProjectDirName(projectDir)
+	}
+	if strings.TrimSpace(cfg.PlansConfig.Dir) != "" {
+		ws.ApplyPlansConfig(cfg.PlansConfig)
+	} else if cfg.Runtime != nil && cfg.Runtime.Catalog != nil && cfg.Runtime.Catalog.Workspace() != nil {
+		ws.ApplyPlansConfig(cfg.Runtime.Catalog.Workspace().PlansConfig())
 	}
 
 	var memory string
