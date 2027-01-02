@@ -168,10 +168,11 @@ func (r *Runner) newSubagent(ctx context.Context, spec subagentSpec) (*subagent,
 		// model state, so they cross it.
 		InitialConstraints: r.Constraints(),
 		// Children share the parent's runtime, so MCP servers and skills are
-		// the same. The mode gate decides which are callable: a research child
-		// (ModeAsk) admits only read-only MCP tools (AD-133), and a coding
-		// child's lease admits read-only MCP tools and denies unbounded writes
-		// (AD-130). activate_skill is read-only and available to both.
+		// the same. Every child (ModeAsk research, leased coding, evaluator,
+		// /btw) admits only read-only MCP tools (AD-130, AD-133), so
+		// runtimeToolsForChild filters out non-read-only MCP tools up front
+		// (saving schema tokens and avoiding doomed calls) while the mode and
+		// lease gates remain active as defense-in-depth.
 		ExtraTools: r.runtimeToolsForChild(spec.approval),
 		Isolated:   r.isolated,
 	})
@@ -200,10 +201,11 @@ func (r *Runner) newSubagent(ctx context.Context, spec subagentSpec) (*subagent,
 }
 
 // runtimeToolsForChild builds the shared-runtime tools a child inherits:
-// activate_skill plus every discovered MCP tool. Children share the parent's
-// runtime (MCP servers, skills), so the tools are the same; the child's mode
-// and lease gates decide which are callable. Returns nil when the runtime or
-// its catalog is unavailable (tests, headless without MCP).
+// activate_skill plus every read-only discovered MCP tool that the child's
+// approval policy can run unattended. Non-read-only MCP tools are filtered out
+// up front because every child (research ModeAsk, leased code_task, evaluator,
+// and /btw) denies them at execution time; omitting them saves schema tokens
+// and prevents models from attempting calls that will always be rejected.
 func (r *Runner) runtimeToolsForChild(approval ApprovalMode) []tools.Tool {
 	if r.runtime == nil || r.runtime.Catalog == nil {
 		return nil
@@ -219,17 +221,24 @@ func (r *Runner) runtimeToolsForChild(approval ApprovalMode) []tools.Tool {
 			out = append(out, wrapMCPTool(tool))
 		}
 	}
-	return withoutUnconfirmable(out, approval)
+	return filterChildRuntimeTools(out, approval)
 }
 
-// withoutUnconfirmable drops tools a child could never run. A child is
-// non-interactive, so any call its approval policy would stop to confirm is
-// denied outright; declaring such a tool (an untrusted MCP server's, under
-// default approval) only invites the model to retry a call that always fails.
-func withoutUnconfirmable(in []tools.Tool, approval ApprovalMode) []tools.Tool {
+// filterChildRuntimeTools drops tools a child could never run:
+//  1. Non-read-only MCP tools (denied by ModeAsk in research/evaluator//btw
+//     and by leaseAllow in leased code_task children).
+//  2. Tools whose approval policy would stop to confirm (a non-interactive
+//     child cannot prompt the user).
+func filterChildRuntimeTools(in []tools.Tool, approval ApprovalMode) []tools.Tool {
 	policy := approvalToPolicy(approval)
-	out := in[:0]
+	out := make([]tools.Tool, 0, len(in))
 	for _, tool := range in {
+		if strings.HasPrefix(tool.Name(), "mcp_") {
+			ro, ok := tool.(interface{ ReadOnlyHint() bool })
+			if !ok || !ro.ReadOnlyHint() {
+				continue
+			}
+		}
 		if !policy.NeedsConfirmation(tool) {
 			out = append(out, tool)
 		}

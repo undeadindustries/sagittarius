@@ -83,27 +83,36 @@ type fakeUntrustedMCPTool struct{ fakeReadOnlyMCPTool }
 
 func (fakeUntrustedMCPTool) RequiresConfirmation() bool { return true }
 
-// TestWithoutUnconfirmable: a child only inherits tools its approval policy
-// lets it run unattended. Under default approval an untrusted MCP tool would be
-// denied on every call, so it must not be declared; yolo and autoEdit do not
-// confirm MCP calls, so the same tool stays.
-func TestWithoutUnconfirmable(t *testing.T) {
+// fakeMutatingMCPTool is a trusted write-capable (or unannotated) MCP double:
+// it skips confirmation, yet its ReadOnlyHint is false so leased code_task and
+// read-only children must not declare it.
+type fakeMutatingMCPTool struct{ fakeReadOnlyMCPTool }
+
+func (fakeMutatingMCPTool) ReadOnlyHint() bool { return false }
+
+// TestFilterChildRuntimeTools: a child only inherits tools its approval policy
+// and read-only/lease gates let it run unattended. Non-read-only MCP tools are
+// dropped even under yolo so code_task never advertises calls leaseAllow would
+// reject, while read-only MCP tools (such as calculator with readOnlyTools)
+// remain available.
+func TestFilterChildRuntimeTools(t *testing.T) {
 	t.Parallel()
-	trusted := fakeReadOnlyMCPTool{name: "mcp_trusted_search"}
-	untrusted := fakeUntrustedMCPTool{fakeReadOnlyMCPTool{name: "mcp_untrusted_search"}}
+	trustedRO := fakeReadOnlyMCPTool{name: "mcp_trusted_calculate"}
+	untrustedRO := fakeUntrustedMCPTool{fakeReadOnlyMCPTool{name: "mcp_untrusted_search"}}
+	trustedWrite := fakeMutatingMCPTool{fakeReadOnlyMCPTool{name: "mcp_trusted_delete"}}
 
 	cases := []struct {
 		approval ApprovalMode
 		want     []string
 	}{
-		{ApprovalDefault, []string{"mcp_trusted_search"}},
-		{ApprovalAutoEdit, []string{"mcp_trusted_search", "mcp_untrusted_search"}},
-		{ApprovalYolo, []string{"mcp_trusted_search", "mcp_untrusted_search"}},
+		{ApprovalDefault, []string{"mcp_trusted_calculate"}},
+		{ApprovalAutoEdit, []string{"mcp_trusted_calculate", "mcp_untrusted_search"}},
+		{ApprovalYolo, []string{"mcp_trusted_calculate", "mcp_untrusted_search"}},
 	}
 	for _, tc := range cases {
 		t.Run(string(tc.approval), func(t *testing.T) {
 			t.Parallel()
-			got := withoutUnconfirmable([]tools.Tool{trusted, untrusted}, tc.approval)
+			got := filterChildRuntimeTools([]tools.Tool{trustedRO, untrustedRO, trustedWrite}, tc.approval)
 			var names []string
 			for _, tool := range got {
 				names = append(names, tool.Name())
