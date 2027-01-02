@@ -191,6 +191,88 @@ func TestWebSearchTool_BackendSelection(t *testing.T) {
 			t.Fatalf("expected explicit gemini unavailable message, got %q", got)
 		}
 	})
+
+	t.Run("gemini explicit backend returns gemini error without falling back", func(t *testing.T) {
+		t.Parallel()
+		tool := newGoogleWebSearchTool(nil, config.WebSearchBackendGemini)
+		tool.geminiSearchFn = func(context.Context, string) (string, error) {
+			return "", errors.New("Error 404: models/gemini-2.5-flash is no longer available")
+		}
+		tool.braveKeyFn = func(context.Context) (string, error) {
+			t.Fatal("brave must not be called when backend=gemini")
+			return "", nil
+		}
+		tool.ddgSearchFn = func(context.Context, string) ([]web.SearchResult, error) {
+			t.Fatal("ddg must not be called when backend=gemini")
+			return nil, nil
+		}
+		res, err := tool.Execute(context.Background(), map[string]interface{}{ParamQuery: "go"})
+		if err != nil {
+			t.Fatalf("unexpected fatal err: %v", err)
+		}
+		if got, _ := res["results"].(string); !strings.Contains(got, "Error 404") {
+			t.Fatalf("expected explicit gemini 404 error, got %q", got)
+		}
+	})
+
+	t.Run("auto falls back from failing gemini to brave", func(t *testing.T) {
+		t.Parallel()
+		tool := newGoogleWebSearchTool(nil, config.WebSearchBackendAuto)
+		tool.geminiSearchFn = func(context.Context, string) (string, error) {
+			return "", errors.New("Error 404: models/gemini-2.5-flash is no longer available")
+		}
+		tool.braveKeyFn = func(context.Context) (string, error) { return "brave-token", nil }
+		tool.braveSearchFn = func(context.Context, string, string) ([]web.SearchResult, error) {
+			return []web.SearchResult{{Title: "Brave Fallback", URL: "https://brave.example"}}, nil
+		}
+		tool.ddgSearchFn = func(context.Context, string) ([]web.SearchResult, error) {
+			t.Fatal("ddg must not be called when brave fallback succeeds")
+			return nil, nil
+		}
+		res, err := tool.Execute(context.Background(), map[string]interface{}{ParamQuery: "go"})
+		if err != nil {
+			t.Fatalf("unexpected fatal err: %v", err)
+		}
+		if got, _ := res["results"].(string); !strings.Contains(got, "Brave Fallback") {
+			t.Fatalf("expected Brave fallback results, got %q", got)
+		}
+	})
+
+	t.Run("auto falls back from failing gemini and missing brave to ddg", func(t *testing.T) {
+		t.Parallel()
+		tool := newGoogleWebSearchTool(nil, config.WebSearchBackendAuto)
+		tool.geminiSearchFn = func(context.Context, string) (string, error) {
+			return "", errors.New("gemini quota exceeded")
+		}
+		tool.braveKeyFn = func(context.Context) (string, error) { return "", nil }
+		tool.ddgSearchFn = func(context.Context, string) ([]web.SearchResult, error) {
+			return []web.SearchResult{{Title: "DDG Rescue", URL: "https://ddg.example"}}, nil
+		}
+		res, err := tool.Execute(context.Background(), map[string]interface{}{ParamQuery: "go"})
+		if err != nil {
+			t.Fatalf("unexpected fatal err: %v", err)
+		}
+		if got, _ := res["results"].(string); !strings.Contains(got, "DDG Rescue") {
+			t.Fatalf("expected DDG fallback results, got %q", got)
+		}
+	})
+
+	t.Run("auto respects context cancellation without falling back", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithCancel(context.Background())
+		tool := newGoogleWebSearchTool(nil, config.WebSearchBackendAuto)
+		tool.geminiSearchFn = func(context.Context, string) (string, error) {
+			cancel()
+			return "", context.Canceled
+		}
+		tool.braveKeyFn = func(context.Context) (string, error) {
+			t.Fatal("brave must not run after context cancellation")
+			return "", nil
+		}
+		if _, err := tool.Execute(ctx, map[string]interface{}{ParamQuery: "go"}); !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+	})
 }
 
 func TestWithWebSearchBackendOptionWiresTool(t *testing.T) {

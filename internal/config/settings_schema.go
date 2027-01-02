@@ -342,6 +342,7 @@ func SettingsSchema(docs *Documents) []SettingDescriptor {
 			Label:       "Brave Search API key",
 			Description: "Key for the Brave Search backend of google_web_search. Stored in the OS keychain (encrypted file fallback), never in settings.json. " + EnvBraveAPIKey + " overrides it.",
 			Kind:        KindSecret,
+			GlobalOnly:  true,
 		},
 
 		{Label: "Security", Kind: KindHeader},
@@ -549,7 +550,7 @@ func SettingsSchema(docs *Documents) []SettingDescriptor {
 		{
 			Key:         "sagittarius.web.utilityModel",
 			Label:       "Web utility model",
-			Description: "Optional Gemini model override for web_fetch summarization and grounded search",
+			Description: "Optional Gemini model override for web_fetch summarization and grounded search (leave empty to auto-select the cheapest available Gemini model)",
 			Kind:        KindString,
 		},
 		{

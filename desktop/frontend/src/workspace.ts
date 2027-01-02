@@ -2,7 +2,6 @@ import { renderAnsiInto } from "./ansi.ts";
 import {
   attachmentChipInfo,
   browserFileToContentBlock,
-  extractClipboardFiles,
   isWailsNativeFileDropEnabled,
   openAttachModal,
   type AttachModalHandle,
@@ -60,8 +59,6 @@ import {
 } from "./dom.ts";
 import {
   combineQueued,
-  composerHeightPx,
-  escapeAtSymbols,
   formatDeadline,
   FORCE_STOP_DELAY_MS,
   hasFileEdits,
@@ -72,6 +69,14 @@ import {
   shouldNavigateHistoryUp,
   type QueuedPrompt,
 } from "./composer.ts";
+import { ComposerEditor } from "./composer_editor.ts";
+import {
+  decodeInlineComposerDraft,
+  extractInlineSubmission,
+  maskChipRanges,
+  type InlineChipSpan,
+  type InlineComposerSnapshot,
+} from "./composer_inline_model.ts";
 import { buildInteractionCardDom } from "./interaction_card.ts";
 import { chooseAction, confirmAction, promptInput, type ChoiceButton } from "./confirm.ts";
 import {
@@ -239,20 +244,15 @@ import {
 } from "./remote_status.ts";
 import { rpc } from "./rpc.ts";
 import {
-  addComposerChip,
   buildChipSubmission,
-  decodeComposerDraftText,
   extractLeadingSlashChain,
   extractSlashTrigger,
   popupItemToChip,
   rankSlashPopupItems,
   reconcileSlashPopupSelection,
-  removeComposerChip,
   shouldFallThroughToArgCompletion,
   slashSkillCatalogEqual,
-  spliceSlashTrigger,
   splitChipSlots,
-  type ComposerSlashChip,
   type SlashPopupItem,
   type SlashTrigger,
 } from "./slash_chips_model.ts";
@@ -478,8 +478,6 @@ export class WorkspaceController {
   private completionReplaceFrom = 0;
   private completionIndex = 0;
   private completeSeq = 0;
-  private composerChips: ComposerSlashChip[] = [];
-  private readonly sessionComposerChips = new Map<string, ComposerSlashChip[]>();
   private expandedProjectLists = new Set<string>();
   private readonly workspaceBranchCache = new Map<string, { isRepo: boolean; branch: string }>();
   private readonly workspaceBranchProbing = new Set<string>();
@@ -566,8 +564,7 @@ export class WorkspaceController {
   private queuedEl!: HTMLElement;
   private completionsEl!: HTMLElement;
   private composerBoxEl!: HTMLElement;
-  private composerChipsEl!: HTMLElement;
-  private composerInput!: HTMLTextAreaElement;
+  private composer!: ComposerEditor;
   private sendBtn!: HTMLButtonElement;
   private cancelBtn!: HTMLButtonElement;
   private attachBtn!: HTMLButtonElement;
@@ -660,8 +657,8 @@ export class WorkspaceController {
   /** Active floating Plan Execution Model selector cleanup handle, if open. */
   private planExecMenuCleanup: (() => void) | null = null;
   private planExecMenuAnchor: HTMLElement | null = null;
-  /** Per-session unsent composer text kept across session switches in this window. */
-  private readonly sessionComposerText = new Map<string, string>();
+  /** Per-session unsent composer snapshots (text + inline chip spans) kept across session switches. */
+  private readonly sessionComposerDrafts = new Map<string, InlineComposerSnapshot>();
   /** Sessions whose persisted composer draft has already been checked in this window. */
   private readonly composerDraftRestoredSessions = new Set<string>();
   /** Sessions with a known persisted composer draft on disk (or save in flight). */
@@ -682,7 +679,7 @@ export class WorkspaceController {
     hostId: string;
     sessionRef: string;
     draftText: string;
-    draftChips: ComposerSlashChip[];
+    draftSpans: InlineChipSpan[];
     draftImages: ContentBlock[];
     fallbackTimer: ReturnType<typeof setTimeout> | null;
   } | null = null;
@@ -960,11 +957,8 @@ export class WorkspaceController {
    * instead of the op running with empty args.
    */
   public prefillComposer(text: string): void {
-    this.composerInput.value = text;
-    this.composerInput.focus();
-    const end = text.length;
-    this.composerInput.setSelectionRange(end, end);
-    this.composerInput.dispatchEvent(new Event("input"));
+    this.composer.setValue(text, { cursor: text.length, resetHistory: true, notify: true });
+    this.composer.focus();
   }
 
   public getProjects(): ProjectRef[] {
@@ -1013,7 +1007,7 @@ export class WorkspaceController {
   ): {
     sessionRef: string;
     draftText: string;
-    draftChips: ComposerSlashChip[];
+    draftSpans: InlineChipSpan[];
     draftImages: ContentBlock[];
   } | null {
     const cur = this.getActiveSession();
@@ -1023,10 +1017,11 @@ export class WorkspaceController {
     const isTemp = this.isTemporarySession(cur.handle.sessionId);
     const summary = this.sessionSummaries.find((s) => s.sessionId === cur.handle.sessionId);
     const sessionRef = isTemp ? "" : summary?.recordId || cur.handle.sessionId;
+    const snap = this.composer.getSnapshot();
     return {
       sessionRef,
-      draftText: this.composerInput.value,
-      draftChips: [...this.composerChips],
+      draftText: snap.text,
+      draftSpans: snap.spans,
       draftImages: [...this.attachedImages],
     };
   }
@@ -1040,22 +1035,26 @@ export class WorkspaceController {
 
   private restoreSavedComposerDraft(draft: {
     draftText: string;
-    draftChips: ComposerSlashChip[];
+    draftSpans: InlineChipSpan[];
     draftImages: ContentBlock[];
   }): void {
     if (
       draft.draftText === "" &&
-      draft.draftChips.length === 0 &&
+      draft.draftSpans.length === 0 &&
       draft.draftImages.length === 0
     ) {
       return;
     }
-    if (draft.draftChips.length > 0 && this.composerChips.length === 0) {
-      this.composerChips = [...draft.draftChips];
-      if (this.activeSessionId) {
-        this.sessionComposerChips.set(this.activeSessionId, [...this.composerChips]);
-      }
-      this.renderComposerChips();
+    if (
+      draft.draftSpans.length > 0 &&
+      this.composer.getValue().trim() === "" &&
+      this.composer.getSpans().length === 0
+    ) {
+      this.restoreSnapshotToComposer(
+        { text: draft.draftText, spans: draft.draftSpans },
+        draft.draftImages,
+      );
+      return;
     }
     if (draft.draftText !== "" || draft.draftImages.length > 0) {
       this.restoreToComposer(draft.draftText, draft.draftImages);
@@ -1072,7 +1071,7 @@ export class WorkspaceController {
     saved: {
       sessionRef: string;
       draftText: string;
-      draftChips: ComposerSlashChip[];
+      draftSpans: InlineChipSpan[];
       draftImages: ContentBlock[];
     } | null,
   ): Promise<void> {
@@ -1123,7 +1122,7 @@ export class WorkspaceController {
       savedResume: {
         sessionRef: string;
         draftText: string;
-        draftChips: ComposerSlashChip[];
+        draftSpans: InlineChipSpan[];
         draftImages: ContentBlock[];
       } | null;
       onUpdated?: () => void;
@@ -1305,7 +1304,7 @@ export class WorkspaceController {
         if (this.activeAttachModal?.isOpen()) {
           this.activeAttachModal.close();
         }
-        this.composerInput.focus();
+        this.composer.focus();
       }
     });
     rpc.onUploadProgress((ev) => {
@@ -2404,9 +2403,9 @@ export class WorkspaceController {
     const canRestoreDirectly =
       rawComposer !== null &&
       sid === this.activeSessionId &&
-      this.composerInput.value.trim() === "" &&
+      this.composer.getValue().trim() === "" &&
       this.attachedImages.length === 0 &&
-      this.composerChips.length === 0;
+      this.composer.getSpans().length === 0;
     if (canRestoreDirectly) {
       this.restoreToComposer(rawComposer, prompt.images);
       return;
@@ -2428,14 +2427,16 @@ export class WorkspaceController {
       this.restoreToComposer(queued.text, queued.images);
       return;
     }
-    const existingText = this.sessionComposerText.get(sid) ?? "";
+    const existing = this.sessionComposerDrafts.get(sid);
+    const existingText = existing?.text ?? "";
+    const existingSpans = existing?.spans ?? [];
     const mergedText =
       existingText.trim() && queued.text
         ? `${existingText}\n\n${queued.text}`
         : existingText.trim()
           ? existingText
           : queued.text;
-    this.sessionComposerText.set(sid, mergedText);
+    this.sessionComposerDrafts.set(sid, { text: mergedText, spans: existingSpans });
     if (queued.images.length > 0) {
       const prevImgs = this.sessionAttachedImages.get(sid) ?? [];
       this.sessionAttachedImages.set(sid, [...prevImgs, ...queued.images]);
@@ -2896,7 +2897,7 @@ export class WorkspaceController {
     if (state.handle.needsOnboarding) {
       this.callbacks.openDialog("onboarding");
     } else if (gen === this.attachGeneration && !document.querySelector("dialog[open]")) {
-      this.composerInput.focus({ preventScroll: true });
+      this.composer.focus({ preventScroll: true });
     }
   }
 
@@ -3133,13 +3134,14 @@ export class WorkspaceController {
         const fallbackTimer = setTimeout(() => {
           void this.flushPendingRunAsResume();
         }, 250);
+        const fallbackSnap = this.composer.getSnapshot();
         this.pendingRunAsResume = {
           wsKey: closedWsKey,
           root: closedRoot,
           hostId: closedHostId,
           sessionRef: captured?.sessionRef ?? "",
-          draftText: captured?.draftText ?? this.composerInput.value,
-          draftChips: captured?.draftChips ?? [...this.composerChips],
+          draftText: captured?.draftText ?? fallbackSnap.text,
+          draftSpans: captured?.draftSpans ?? fallbackSnap.spans,
           draftImages: captured?.draftImages ?? [...this.attachedImages],
           fallbackTimer,
         };
@@ -3742,7 +3744,7 @@ export class WorkspaceController {
       this.rightPanel.getActiveTabId() === TERMINAL_TAB_ID &&
       this.terminalTab.containsElement(document.activeElement)
     ) {
-      this.composerInput.focus();
+      this.composer.focus();
       return;
     }
     this.rightPanel.openSurfaceTab(TERMINAL_TAB_ID);
@@ -3941,69 +3943,55 @@ export class WorkspaceController {
     this.teamBarEl.hidden = true;
 
     const composerLabel = el("label", {
+      id: "composer-input-label",
       className: "visually-hidden",
       text: "Prompt or slash command",
       attrs: { for: "composer-input" },
     });
-    this.composerChipsEl = el("div", {
-      className: "sag-composer-chips",
-      attrs: { role: "list", "aria-label": "Active slash commands and skills" },
-    });
-    this.composerChipsEl.hidden = true;
 
-    this.composerInput = el("textarea", {
-      id: "composer-input",
-      className: "sag-composer-textarea",
-      attrs: {
-        rows: "2",
-        placeholder:
-          "Ask Sagittarius, reference @file / @skill:, or run a /command (Enter to send, Shift+Enter for newline)",
+    this.composer = new ComposerEditor({
+      placeholderText: this.composerPlaceholderFor(null),
+      callbacks: {
+        onChange: () => {
+          this.syncComposerVisualState();
+          this.noteActiveComposerChanged();
+          this.onComposerInput();
+        },
+        onSelectionChange: () => {
+          this.checkCompletionCaretBounds();
+        },
+        onKeyDown: (ev) => this.onComposerKeyDown(ev),
+        onPasteFiles: (files) => {
+          void this.attachBrowserFiles(files);
+        },
+        onBlur: (ev) => {
+          const nextFocus = ev.relatedTarget;
+          if (nextFocus instanceof Node && this.completionsEl.contains(nextFocus)) {
+            return;
+          }
+          this.completeSeq++;
+          this.hideCompletions();
+        },
+        onGeometryChange: () => {
+          if (this.autoFollowBottom && this.transcriptEl) {
+            this.scrollTranscriptToBottom();
+          }
+        },
+        getEscapeAtOnPaste: () => this.escapeAtOnPaste,
       },
-    });
-    this.composerInput.addEventListener("input", () => {
-      this.syncComposerHeight();
-      this.noteActiveComposerChanged();
-      this.onComposerInput();
-    });
-    this.composerInput.addEventListener("keydown", (ev) => {
-      this.onComposerKeyDown(ev);
-    });
-    this.composerInput.addEventListener("paste", (ev) => {
-      this.onComposerPaste(ev);
-    });
-    this.composerInput.addEventListener("blur", (ev) => {
-      const nextFocus = ev.relatedTarget;
-      if (nextFocus instanceof Node && this.completionsEl.contains(nextFocus)) {
-        return;
-      }
-      this.completeSeq++;
-      this.hideCompletions();
-    });
-    this.composerInput.addEventListener("click", () => {
-      this.checkCompletionCaretBounds();
-    });
-    this.composerInput.addEventListener("keyup", (ev) => {
-      if (
-        ev.key === "ArrowLeft" ||
-        ev.key === "ArrowRight" ||
-        ev.key === "Home" ||
-        ev.key === "End"
-      ) {
-        this.checkCompletionCaretBounds();
-      }
     });
 
     this.composerBoxEl = el(
       "div",
       { className: "sag-composer-box", attrs: { "data-mode": "agent" } },
-      [this.composerChipsEl, this.composerInput],
+      [this.composer.dom],
     );
     this.composerBoxEl.addEventListener("mousedown", (ev) => {
       const target = ev.target as HTMLElement | null;
       if (target && target.closest("button")) return;
-      if (target !== this.composerInput) {
+      if (!target || !target.closest(".cm-content")) {
         ev.preventDefault();
-        this.composerInput.focus();
+        this.composer.focus();
       }
     });
 
@@ -4741,11 +4729,11 @@ export class WorkspaceController {
           !cur.handle.status.leasedBy?.leadBusy &&
           !cur.handle.status.projectLockedBy &&
           pending?.kind === "plan" &&
-          this.composerChips.length === 0 &&
+          this.composer.getSpans().length === 0 &&
           shouldShortcutProceed(
             ev,
             this.isMac,
-            this.composerInput.value,
+            this.composer.getValue(),
             true,
             this.effectivePlanBusyId(cur),
           )
@@ -6066,8 +6054,7 @@ export class WorkspaceController {
     if (prevState?.handle.status.temporary) {
       this.discardComposerDraft(sessionId);
     }
-    this.sessionComposerText.delete(sessionId);
-    this.sessionComposerChips.delete(sessionId);
+    this.sessionComposerDrafts.delete(sessionId);
     this.sessionAttachedImages.delete(sessionId);
     this.sessionInputHistory.delete(sessionId);
     this.sessionModelsList.delete(sessionId);
@@ -6082,11 +6069,9 @@ export class WorkspaceController {
     this.hideBtwSelectionPill();
     this.closePlanExecModelMenu();
     this.activeSessionId = "";
-    this.composerInput.value = "";
-    this.composerChips = [];
+    this.composer.clear({ resetHistory: true });
     this.attachedImages = [];
-    this.renderComposerChips();
-    this.syncComposerHeight();
+    this.syncComposerVisualState();
     this.operations = [];
     this.sessionSkills = [];
     this.rightPanel.replacePlanTabs([], null, false);
@@ -8094,6 +8079,11 @@ export class WorkspaceController {
       else void this.explorerActions.runUndo();
       return;
     }
+    if (this.composer?.hasFocus()) {
+      if (redo) this.composer.redo();
+      else this.composer.undo();
+      return;
+    }
     const active = document.activeElement;
     if (
       active instanceof HTMLTextAreaElement ||
@@ -8129,19 +8119,14 @@ export class WorkspaceController {
       })
       .join(" ");
 
-    const input = this.composerInput;
-    const val = input.value;
-    const start = input.selectionStart ?? val.length;
-    const end = input.selectionEnd ?? val.length;
+    const val = this.composer.getValue();
+    const { from: start, to: end } = this.composer.getSelection();
     const needLeadSpace = start > 0 && !/\s$/.test(val.slice(0, start));
     const needTrailSpace = end < val.length ? !/^\s/.test(val.slice(end)) : true;
     const insertion = `${needLeadSpace ? " " : ""}${tokens}${needTrailSpace ? " " : ""}`;
-
-    input.value = `${val.slice(0, start)}${insertion}${val.slice(end)}`;
     const nextCaret = start + insertion.length;
-    input.focus();
-    input.setSelectionRange(nextCaret, nextCaret);
-    input.dispatchEvent(new Event("input"));
+    this.composer.replaceRange(start, end, insertion, nextCaret);
+    this.composer.focus();
   }
 
   private renderTopbarAndBanners(): void {
@@ -10180,10 +10165,9 @@ export class WorkspaceController {
       hasRunningWork: Boolean(cur && (cur.activeTurnId || cur.pendingOpLabel || isPausing)),
       isBtw,
     });
-    this.composerInput.placeholder = this.composerPlaceholderFor(cur);
-    if (this.composerInput.readOnly !== lockInput) {
-      this.composerInput.readOnly = lockInput;
-    }
+    this.composer.setPlaceholder(this.composerPlaceholderFor(cur));
+    this.composer.setReadOnly(lockInput);
+    this.composerBoxEl.classList.toggle("is-readonly", lockInput);
     this.cancelBtn.hidden = !canStop;
     const nextSendDisabled = !cur || lockInput;
     if (this.sendBtn.disabled !== nextSendDisabled) {
@@ -10679,17 +10663,14 @@ export class WorkspaceController {
           "Ask /btw",
           "btn btn-sm btn-outline-info py-0 px-2",
           () => {
-            this.composerChips = addComposerChip(this.composerChips, {
+            this.composer.insertChipProgrammatically({
               id: "cmd:btw",
               kind: "command",
               op: "btw",
-              label: "/btw",
+              label: "btw",
               icon: "btw",
             });
-            this.sessionComposerChips.set(cur.handle.sessionId, [...this.composerChips]);
-            this.renderComposerChips();
-            this.renderComposerControls();
-            this.composerInput.focus();
+            this.composer.focus();
           },
           { title: "Ask a read-only side question without interrupting this chat" },
         ),
@@ -11316,7 +11297,7 @@ export class WorkspaceController {
       await this.refreshActiveSessionSnapshot();
       await this.refreshLists();
       this.scheduleRender();
-      this.composerInput.focus();
+      this.composer.focus();
     } catch (err) {
       this.showToast(`Detach failed: ${formatError(err)}`, true);
     }
@@ -12825,8 +12806,9 @@ export class WorkspaceController {
   }
 
   private composerPlaceholderFor(cur: SessionViewState | null | undefined): string {
-    if (this.composerChips.length > 0) {
-      const { mode, workflow } = splitChipSlots(this.composerChips);
+    const activeChips = this.composer?.getChips() ?? [];
+    if (activeChips.length > 0) {
+      const { mode, workflow } = splitChipSlots(activeChips);
       if (workflow?.isBang) return "Enter shell command to run...";
       if (workflow?.op === "btw") return "Ask a side question without interrupting the conversation...";
       if (workflow?.op === "proceed") return "Press Enter to execute the pending plan, or enter a plan file path...";
@@ -12848,56 +12830,24 @@ export class WorkspaceController {
       : "Ask Sagittarius, reference @file / @skill:, or run a /command (Enter to send, Shift+Enter for newline)";
   }
 
-  private renderComposerChips(): void {
-    clearNode(this.composerChipsEl);
-    this.composerChipsEl.hidden = this.composerChips.length === 0;
-    this.composerBoxEl.classList.toggle("has-chips", this.composerChips.length > 0);
-    for (const chip of this.composerChips) {
-      const removeBtn = el("button", {
-        className: "sag-slash-chip-remove",
-        text: "×",
-        attrs: {
-          type: "button",
-          "aria-label": `Remove ${chip.label}`,
-          title: `Remove ${chip.label}`,
-        },
-      });
-      removeBtn.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        this.composerChips = removeComposerChip(this.composerChips, chip.id);
-        if (this.activeSessionId) {
-          this.sessionComposerChips.set(this.activeSessionId, [...this.composerChips]);
-        }
-        this.renderComposerChips();
-        this.noteActiveComposerChanged();
-        this.composerInput.focus();
-      });
-
-      const pill = el(
-        "span",
-        {
-          className: `sag-slash-chip is-${chip.kind}${chip.modeTarget ? ` is-mode-${chip.modeTarget}` : ""}`,
-          attrs: { role: "listitem" },
-        },
-        [
-          createSlashIconSvg(chip.icon, "sag-slash-chip-icon"),
-          el("span", { className: "sag-slash-chip-label", text: chip.label }),
-          removeBtn,
-        ],
-      );
-      this.composerChipsEl.appendChild(pill);
+  private syncComposerVisualState(): void {
+    const spans = this.composer?.getSpans() ?? [];
+    this.composerBoxEl?.classList.toggle("has-chips", spans.length > 0);
+    this.composer?.setPlaceholder(this.composerPlaceholderFor(this.getActiveSession()));
+    const startsWithBtw = this.hasBtwComposerIntent();
+    if (startsWithBtw !== this.lastComposerStartsWithBtw) {
+      this.lastComposerStartsWithBtw = startsWithBtw;
     }
-    this.composerInput.placeholder = this.composerPlaceholderFor(this.getActiveSession());
     this.renderComposerControls();
   }
 
-  private clearComposerChips(sessionId?: string): void {
-    this.composerChips = [];
+  private clearComposer(sessionId?: string): void {
+    this.composer.clear();
     const sid = sessionId ?? this.activeSessionId;
     if (sid) {
-      this.sessionComposerChips.set(sid, []);
+      this.sessionComposerDrafts.set(sid, { text: "", spans: [] });
     }
-    this.renderComposerChips();
+    this.syncComposerVisualState();
   }
 
   private onComposerInput(opts?: { preserveSlashSelection?: boolean }): void {
@@ -12906,20 +12856,16 @@ export class WorkspaceController {
       this.hideCompletions();
       return;
     }
-    const val = this.composerInput.value;
-    const cursor = this.composerInput.selectionStart ?? val.length;
-    const selEnd = this.composerInput.selectionEnd ?? cursor;
-    const trimmed = val.trimStart();
-    const startsWithBtw = trimmed.startsWith("/btw");
-    if (startsWithBtw !== this.lastComposerStartsWithBtw) {
-      this.lastComposerStartsWithBtw = startsWithBtw;
-      this.renderComposerControls();
-    }
-    const beforeCursor = val.slice(0, cursor);
+    const val = this.composer.getValue();
+    const spans = this.composer.getSpans();
+    const activeChips = spans.map((s) => s.chip);
+    const { from: cursor, to: selEnd } = this.composer.getSelection();
+    const masked = maskChipRanges(val, spans);
+    const beforeCursor = masked.slice(0, cursor);
     const hasAtMention = cursor === selEnd && /(?:^|\s)@[^\s]*$/.test(beforeCursor);
 
     if (!hasAtMention) {
-      const trigger = extractSlashTrigger(val, cursor, selEnd, this.composerChips);
+      const trigger = extractSlashTrigger(masked, cursor, selEnd, activeChips);
       if (!trigger) {
         this.hideCompletions();
         return;
@@ -12936,7 +12882,7 @@ export class WorkspaceController {
           this.operations,
           this.sessionSkills,
           this.sessionSkillsEnabled,
-          this.composerChips,
+          activeChips,
           14,
           trigger.scope,
         );
@@ -13112,8 +13058,7 @@ export class WorkspaceController {
 
   private checkCompletionCaretBounds(): void {
     if (this.completionsEl.hidden) return;
-    const start = this.composerInput.selectionStart ?? this.composerInput.value.length;
-    const end = this.composerInput.selectionEnd ?? start;
+    const { from: start, to: end } = this.composer.getSelection();
     if (start !== end) {
       this.completeSeq++;
       this.hideCompletions();
@@ -13152,11 +13097,8 @@ export class WorkspaceController {
       if (item.behavior === "immediate") {
         if (mode === "complete") {
           const filled = `/${item.op}`;
-          this.composerInput.value = filled;
-          this.composerInput.setSelectionRange(filled.length, filled.length);
-          this.syncComposerHeight();
-          this.noteActiveComposerChanged();
-          this.composerInput.focus();
+          this.composer.setValue(filled, { cursor: filled.length });
+          this.composer.focus();
           return;
         }
         const cur = this.getActiveSession();
@@ -13164,168 +13106,102 @@ export class WorkspaceController {
           this.showToast(`Wait for the current turn to finish before running /${item.op}.`, true);
           return;
         }
-        this.composerInput.value = "";
-        this.syncComposerHeight();
-        this.noteActiveComposerChanged();
-        this.composerInput.focus();
+        this.composer.clear();
+        this.composer.focus();
         void this.invokeSlashOp(item.op, "");
         return;
       }
 
       const chip = popupItemToChip(item);
-      this.composerChips = addComposerChip(this.composerChips, chip);
-      if (this.activeSessionId) {
-        this.sessionComposerChips.set(this.activeSessionId, [...this.composerChips]);
-      }
-      const spliced = trigger
-        ? spliceSlashTrigger(this.composerInput.value, trigger)
-        : { value: "", cursor: 0 };
-      this.composerInput.value = spliced.value;
-      this.composerInput.setSelectionRange(spliced.cursor, spliced.cursor);
-      this.renderComposerChips();
-      this.syncComposerHeight();
-      this.noteActiveComposerChanged();
-      this.composerInput.focus();
+      this.composer.insertChipAt(trigger ?? { start: 0, end: 0 }, chip);
+      this.composer.focus();
       return;
     }
 
     const item = this.completions[idx];
     if (!item) return;
-    const val = this.composerInput.value;
-    const cursor = this.composerInput.selectionStart ?? val.length;
+    const { from: cursor } = this.composer.getSelection();
     if (cursor < this.completionReplaceFrom) {
       this.hideCompletions();
       return;
     }
-    const prefix = val.slice(0, this.completionReplaceFrom);
-    const suffix = val.slice(cursor);
     const insert = item.insert + (item.appendSpace ? " " : "");
-    this.composerInput.value = prefix + insert + suffix;
-    const newPos = (prefix + insert).length;
-    this.composerInput.setSelectionRange(newPos, newPos);
-    this.composerInput.focus();
-    this.syncComposerHeight();
-    this.noteActiveComposerChanged();
+    const newPos = this.completionReplaceFrom + insert.length;
+    this.composer.replaceRange(this.completionReplaceFrom, cursor, insert, newPos);
+    this.composer.focus();
     this.hideCompletions();
   }
 
-  private onComposerKeyDown(ev: KeyboardEvent): void {
-    if (isIMEComposing(ev)) return;
+  private onComposerKeyDown(ev: KeyboardEvent): boolean {
+    if (isIMEComposing(ev)) return false;
     const activeCount =
       this.completionMode === "slash" ? this.slashPopupItems.length : this.completions.length;
     if (!this.completionsEl.hidden && activeCount > 0) {
       const visibleCount = Math.min(14, activeCount);
       if (ev.key === "ArrowDown") {
-        ev.preventDefault();
         this.completionIndex = (this.completionIndex + 1) % visibleCount;
         this.updateCompletionSelection();
-        return;
+        return true;
       }
       if (ev.key === "ArrowUp") {
-        ev.preventDefault();
         this.completionIndex =
           (this.completionIndex - 1 + visibleCount) % visibleCount;
         this.updateCompletionSelection();
-        return;
+        return true;
       }
       if (ev.key === "Tab") {
-        ev.preventDefault();
         this.acceptCompletion(this.completionIndex, "complete");
-        return;
+        return true;
       }
       if (ev.key === "Enter" && !ev.shiftKey) {
-        ev.preventDefault();
         this.acceptCompletion(this.completionIndex, "execute");
-        return;
+        return true;
       }
       if (ev.key === "Escape") {
-        ev.preventDefault();
         this.hideCompletions();
-        return;
+        return true;
       }
     }
 
     if (!ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey) {
-      const val = this.composerInput.value;
-      const start = this.composerInput.selectionStart ?? 0;
-      const end = this.composerInput.selectionEnd ?? 0;
-      if (
-        ev.key === "Backspace" &&
-        start === 0 &&
-        end === 0 &&
-        this.composerChips.length > 0
-      ) {
-        ev.preventDefault();
-        this.composerChips = this.composerChips.slice(0, -1);
-        if (this.activeSessionId) {
-          this.sessionComposerChips.set(this.activeSessionId, [...this.composerChips]);
-        }
-        this.renderComposerChips();
-        this.noteActiveComposerChanged();
-        return;
-      }
+      const val = this.composer.getValue();
+      const spans = this.composer.getSpans();
+      const { from: start, to: end } = this.composer.getSelection();
       if (ev.key === "ArrowUp") {
         if (shouldNavigateHistoryUp(start, end)) {
           const cur = this.getActiveSession();
-          if (val === "" && this.composerChips.length === 0 && cur && cur.queued.length > 0) {
-            ev.preventDefault();
+          if (val === "" && spans.length === 0 && cur && cur.queued.length > 0) {
             this.editQueued(cur);
-            return;
+            return true;
           }
-          if (this.composerChips.length === 0) {
+          if (spans.length === 0) {
             const prev = this.activeInputHistory().up(val);
             if (prev !== null) {
-              ev.preventDefault();
-              this.composerInput.value = prev;
               const pos = historyCursorOffset("up", prev);
-              this.composerInput.setSelectionRange(pos, pos);
-              this.syncComposerHeight();
-              this.noteActiveComposerChanged();
-              return;
+              this.composer.setValue(prev, { cursor: pos });
+              return true;
             }
           }
         } else if (start === end) {
-          // Cross-platform fallback for Windows WebView2 / Linux where ArrowUp on
-          // visual row 0 leaves the caret unchanged instead of jumping to offset 0.
-          window.setTimeout(() => {
-            if (
-              document.activeElement === this.composerInput &&
-              this.composerInput.value === val &&
-              this.composerInput.selectionStart === start &&
-              this.composerInput.selectionEnd === end
-            ) {
-              this.composerInput.setSelectionRange(0, 0);
-            }
-          }, 0);
+          if (this.composer.snapToVerticalBoundaryIfAtEdge("up")) {
+            return true;
+          }
         }
       }
       if (ev.key === "ArrowDown") {
         if (shouldNavigateHistoryDown(val.length, start, end)) {
-          if (this.composerChips.length === 0) {
+          if (spans.length === 0) {
             const next = this.activeInputHistory().down(val);
             if (next !== null) {
-              ev.preventDefault();
-              this.composerInput.value = next;
               const pos = historyCursorOffset("down", next);
-              this.composerInput.setSelectionRange(pos, pos);
-              this.syncComposerHeight();
-              this.noteActiveComposerChanged();
-              return;
+              this.composer.setValue(next, { cursor: pos });
+              return true;
             }
           }
         } else if (start === end) {
-          // Cross-platform fallback for Windows WebView2 / Linux where ArrowDown on
-          // the last visual row leaves the caret unchanged instead of jumping to end.
-          window.setTimeout(() => {
-            if (
-              document.activeElement === this.composerInput &&
-              this.composerInput.value === val &&
-              this.composerInput.selectionStart === start &&
-              this.composerInput.selectionEnd === end
-            ) {
-              this.composerInput.setSelectionRange(val.length, val.length);
-            }
-          }, 0);
+          if (this.composer.snapToVerticalBoundaryIfAtEdge("down")) {
+            return true;
+          }
         }
       }
     }
@@ -13335,24 +13211,24 @@ export class WorkspaceController {
     if (
       cur &&
       pending?.kind === "plan" &&
-      this.composerChips.length === 0 &&
+      this.composer.getSpans().length === 0 &&
       shouldShortcutProceed(
         ev,
         this.isMac,
-        this.composerInput.value,
+        this.composer.getValue(),
         true,
         this.effectivePlanBusyId(cur),
       )
     ) {
-      ev.preventDefault();
       void this.respondToPlan(cur.handle.sessionId, pending.plan.path, "proceed");
-      return;
+      return true;
     }
 
-    if (ev.key === "Enter" && !ev.shiftKey) {
-      ev.preventDefault();
+    if (ev.key === "Enter" && !ev.shiftKey && !ev.metaKey && !ev.ctrlKey && !ev.altKey) {
       void this.submitComposer();
+      return true;
     }
+    return false;
   }
 
   private onOpenAttachModal(): void {
@@ -13393,29 +13269,6 @@ export class WorkspaceController {
     }
   }
 
-  private onComposerPaste(ev: ClipboardEvent): void {
-    const pastedFiles = extractClipboardFiles(ev.clipboardData);
-    if (pastedFiles.length > 0) {
-      ev.preventDefault();
-      void this.attachBrowserFiles(pastedFiles);
-      return;
-    }
-    // ui.escapeAtOnPaste: pasted logs and emails often contain "@" that would
-    // otherwise expand as @file mentions (TUI pastebuffer.go parity).
-    const text = ev.clipboardData?.getData("text/plain") ?? "";
-    if (this.escapeAtOnPaste && text.includes("@")) {
-      ev.preventDefault();
-      const ta = this.composerInput;
-      ta.setRangeText(
-        escapeAtSymbols(text),
-        ta.selectionStart ?? ta.value.length,
-        ta.selectionEnd ?? ta.value.length,
-        "end",
-      );
-      ta.dispatchEvent(new Event("input"));
-    }
-  }
-
   private async attachBrowserFiles(files: FileList | File[]): Promise<AttachModalOutcome> {
     let added = 0;
     const errors: string[] = [];
@@ -13446,14 +13299,17 @@ export class WorkspaceController {
     const cur = this.getActiveSession();
     if (!cur) return;
 
-    const raw = this.composerInput.value;
+    const snap = this.composer.getSnapshot();
+    const raw = snap.text;
     const trimmed = raw.trim();
-    const activeChips = [...this.composerChips];
-    if (!trimmed && this.attachedImages.length === 0 && activeChips.length === 0) return;
+    const activeSpans = snap.spans;
+    const activeChips = activeSpans.map((s) => s.chip);
+    if (!trimmed && this.attachedImages.length === 0 && activeSpans.length === 0) return;
 
-    let effectiveChips = activeChips;
-    let effectiveRaw = raw;
-    if (effectiveChips.length === 0 && trimmed.startsWith("/")) {
+    let leadingChainChips = activeChips;
+    let leadingChainRest = raw;
+    let usedLeadingChain = false;
+    if (activeSpans.length === 0 && trimmed.startsWith("/")) {
       const leadingChain = extractLeadingSlashChain(
         raw,
         this.operations,
@@ -13461,15 +13317,16 @@ export class WorkspaceController {
         this.sessionSkillsEnabled,
       );
       if (leadingChain) {
-        effectiveChips = leadingChain.chips;
-        effectiveRaw = leadingChain.restText;
+        leadingChainChips = leadingChain.chips;
+        leadingChainRest = leadingChain.restText;
+        usedLeadingChain = true;
       }
     }
 
     if (cur.handle.status.leasedBy?.leadBusy) {
       let busyMemberAllowed = false;
-      if (effectiveChips.length > 0) {
-        const slots = splitChipSlots(effectiveChips);
+      if (leadingChainChips.length > 0) {
+        const slots = splitChipSlots(leadingChainChips);
         busyMemberAllowed = slots.mode === null && slots.workflow?.op === "btw";
       } else {
         const isBtw = this.hasBtwComposerIntent();
@@ -13509,17 +13366,18 @@ export class WorkspaceController {
       }
 
       // Inline command and skill chips (or peeled leading chains) route here.
-      if (effectiveChips.length > 0) {
-        const sub = buildChipSubmission(effectiveChips, effectiveRaw, this.attachedImages.length > 0);
+      if (activeSpans.length > 0 || usedLeadingChain) {
+        const sub =
+          activeSpans.length > 0
+            ? extractInlineSubmission(raw, activeSpans, this.attachedImages.length > 0)
+            : buildChipSubmission(leadingChainChips, leadingChainRest, this.attachedImages.length > 0);
         if (sub.kind === "empty") return;
         if (sub.kind === "error") {
           this.showToast(sub.message);
           return;
         }
         if (sub.kind === "mode_only") {
-          this.clearComposerChips(cur.handle.sessionId);
-          this.composerInput.value = "";
-          this.syncComposerHeight();
+          this.clearComposer(cur.handle.sessionId);
           this.noteActiveComposerChanged();
           await this.invokeSlashOp("mode", sub.modeTarget);
           return;
@@ -13533,12 +13391,9 @@ export class WorkspaceController {
             }
           }
           const imgs = [...this.attachedImages];
-          this.clearComposerChips(cur.handle.sessionId);
-          this.composerInput.value = "";
+          this.clearComposer(cur.handle.sessionId);
           this.attachedImages = [];
           this.syncActiveAttachedImages();
-          this.syncComposerHeight();
-          this.sessionComposerText.set(cur.handle.sessionId, "");
           if (cur.activeTurnId || cur.pendingOpLabel) {
             cur.queued.push({ text: sub.text, images: imgs });
             this.scheduleComposerDraftSync(cur.handle.sessionId);
@@ -13575,27 +13430,21 @@ export class WorkspaceController {
             }
           }
           if (pending?.kind === "plan") {
-            this.clearComposerChips(cur.handle.sessionId);
-            this.composerInput.value = "";
-            this.syncComposerHeight();
+            this.clearComposer(cur.handle.sessionId);
             this.noteActiveComposerChanged();
             await this.respondToPlan(cur.handle.sessionId, pending.plan.path, "proceed");
             return;
           }
           const savedImgs = [...this.attachedImages];
-          this.clearComposerChips(cur.handle.sessionId);
-          this.composerInput.value = "";
-          this.syncComposerHeight();
+          this.clearComposer(cur.handle.sessionId);
           this.noteActiveComposerChanged();
           const ok = await this.invokeSlashOp(sub.op, sub.args);
           if (!ok && !cur.activeTurnId && cur.handle.sessionId === this.activeSessionId) {
-            if (activeChips.length > 0 && this.composerChips.length === 0) {
-              this.composerChips = [...activeChips];
-              this.sessionComposerChips.set(cur.handle.sessionId, [...activeChips]);
-              this.renderComposerChips();
-            }
-            if (this.composerInput.value.trim() === "") {
-              this.restoreToComposer(raw, savedImgs.length > 0 && this.attachedImages.length === 0 ? savedImgs : []);
+            if (this.composer.getValue().trim() === "" && this.composer.getSpans().length === 0) {
+              this.restoreSnapshotToComposer(
+                snap,
+                savedImgs.length > 0 && this.attachedImages.length === 0 ? savedImgs : [],
+              );
             }
           }
           return;
@@ -13603,22 +13452,14 @@ export class WorkspaceController {
         if (sub.kind === "slash_op") {
           if (sub.op === "btw") {
             const imgs = [...this.attachedImages];
-            this.clearComposerChips(cur.handle.sessionId);
-            this.composerInput.value = "";
+            this.clearComposer(cur.handle.sessionId);
             this.attachedImages = [];
             this.syncActiveAttachedImages();
-            this.syncComposerHeight();
-            this.sessionComposerText.set(cur.handle.sessionId, "");
             this.scheduleComposerDraftSync(cur.handle.sessionId);
             this.renderComposerControls();
             const ok = await this.handleBtwSubmission(cur, sub.args, imgs);
             if (!ok && cur.handle.sessionId === this.activeSessionId) {
-              if (activeChips.length > 0) {
-                this.composerChips = [...activeChips];
-                this.sessionComposerChips.set(cur.handle.sessionId, [...activeChips]);
-                this.renderComposerChips();
-              }
-              this.restoreToComposer(raw, imgs);
+              this.restoreSnapshotToComposer(snap, imgs);
             }
             return;
           }
@@ -13631,9 +13472,7 @@ export class WorkspaceController {
                 }
                 return;
               }
-              this.clearComposerChips(cur.handle.sessionId);
-              this.composerInput.value = "";
-              this.syncComposerHeight();
+              this.clearComposer(cur.handle.sessionId);
               this.noteActiveComposerChanged();
               await this.respondToPlan(cur.handle.sessionId, pending.plan.path, "proceed");
               return;
@@ -13648,28 +13487,21 @@ export class WorkspaceController {
             return;
           }
           const savedImgs = [...this.attachedImages];
-          this.clearComposerChips(cur.handle.sessionId);
-          this.composerInput.value = "";
-          this.syncComposerHeight();
+          this.clearComposer(cur.handle.sessionId);
           this.noteActiveComposerChanged();
           const ok = await this.invokeSlashOp(sub.op, sub.args);
           if (!ok && !cur.activeTurnId && cur.handle.sessionId === this.activeSessionId) {
-            if (activeChips.length > 0 && this.composerChips.length === 0) {
-              this.composerChips = [...activeChips];
-              this.sessionComposerChips.set(cur.handle.sessionId, [...activeChips]);
-              this.renderComposerChips();
-            }
-            if (this.composerInput.value.trim() === "") {
-              this.restoreToComposer(raw, savedImgs.length > 0 && this.attachedImages.length === 0 ? savedImgs : []);
+            if (this.composer.getValue().trim() === "" && this.composer.getSpans().length === 0) {
+              this.restoreSnapshotToComposer(
+                snap,
+                savedImgs.length > 0 && this.attachedImages.length === 0 ? savedImgs : [],
+              );
             }
           }
           return;
         }
         if (sub.kind === "bang") {
-          this.clearComposerChips(cur.handle.sessionId);
-          this.composerInput.value = "";
-          this.syncComposerHeight();
-          this.sessionComposerText.set(cur.handle.sessionId, "");
+          this.clearComposer(cur.handle.sessionId);
           if (cur.activeTurnId || cur.pendingOpLabel) {
             cur.queued.push({ text: sub.text, images: [] });
             this.scheduleComposerDraftSync(cur.handle.sessionId);
@@ -13680,14 +13512,11 @@ export class WorkspaceController {
           await this.sendPrompt(cur, { text: sub.text, images: [] }, sub.text);
           return;
         }
-        // Skill chips only -> normal prompt with @skill:<name> prefixes.
+        // Skill chips only -> normal prompt with inline @skill:<name> tokens.
         const imgs = [...this.attachedImages];
-        this.clearComposerChips(cur.handle.sessionId);
-        this.composerInput.value = "";
+        this.clearComposer(cur.handle.sessionId);
         this.attachedImages = [];
         this.syncActiveAttachedImages();
-        this.syncComposerHeight();
-        this.sessionComposerText.set(cur.handle.sessionId, "");
         if (cur.activeTurnId || cur.pendingOpLabel) {
           cur.queued.push({ text: sub.text, images: imgs });
           this.scheduleComposerDraftSync(cur.handle.sessionId);
@@ -13704,12 +13533,10 @@ export class WorkspaceController {
       if (rawBtwMatch) {
         const btwArgs = (rawBtwMatch[1] ?? "").trim();
         const imgs = [...this.attachedImages];
-        this.composerInput.value = "";
+        this.clearComposer(cur.handle.sessionId);
         this.attachedImages = [];
         this.syncActiveAttachedImages();
         this.lastComposerStartsWithBtw = false;
-        this.syncComposerHeight();
-        this.sessionComposerText.set(cur.handle.sessionId, "");
         this.scheduleComposerDraftSync(cur.handle.sessionId);
         this.renderComposerControls();
         const ok = await this.handleBtwSubmission(cur, btwArgs, imgs);
@@ -13728,8 +13555,7 @@ export class WorkspaceController {
 
       // Slash commands without attached images route through ops/invoke!
       if (runKind !== "bang" && trimmed.startsWith("/") && this.attachedImages.length === 0) {
-        this.composerInput.value = "";
-        this.syncComposerHeight();
+        this.clearComposer(cur.handle.sessionId);
         const withoutSlash = trimmed.slice(1).trim();
         if (!withoutSlash) {
           this.noteActiveComposerChanged();
@@ -13745,8 +13571,7 @@ export class WorkspaceController {
           const pending = pendingPlanItem(cur.items);
           if (pending?.kind === "plan") {
             if (cur.activeTurnId || this.planRespondInFlight.has(cur.handle.sessionId)) {
-              this.composerInput.value = raw;
-              this.syncComposerHeight();
+              this.composer.setValue(raw, { cursor: raw.length });
               if (cur.activeTurnId) {
                 this.showToast("Wait for the current turn to finish before responding to the plan.", true);
               }
@@ -13768,12 +13593,11 @@ export class WorkspaceController {
           if (effectiveMode !== targetMode) {
             const switched = await this.invokeSlashOp("mode", targetMode);
             if (!switched) {
-              this.composerInput.value = raw;
-              this.syncComposerHeight();
+              this.composer.setValue(raw, { cursor: raw.length });
               return;
             }
           }
-          this.sessionComposerText.set(cur.handle.sessionId, "");
+          this.sessionComposerDrafts.set(cur.handle.sessionId, { text: "", spans: [] });
           if (cur.activeTurnId || cur.pendingOpLabel) {
             cur.queued.push({ text: match.args, images: [] });
             this.scheduleComposerDraftSync(cur.handle.sessionId);
@@ -13791,8 +13615,7 @@ export class WorkspaceController {
         ) {
           // The daemon refuses these mid-turn too; keep the text so the user
           // can send it once the turn ends.
-          this.composerInput.value = raw;
-          this.syncComposerHeight();
+          this.composer.setValue(raw, { cursor: raw.length });
           this.showToast(`Wait for the current turn to finish before running /${match.op}.`, true);
           return;
         }
@@ -13802,11 +13625,9 @@ export class WorkspaceController {
       }
 
       const imgs = [...this.attachedImages];
-      this.composerInput.value = "";
+      this.clearComposer(cur.handle.sessionId);
       this.attachedImages = [];
       this.syncActiveAttachedImages();
-      this.syncComposerHeight();
-      this.sessionComposerText.set(cur.handle.sessionId, "");
 
       // Busy session: queue like the TUI does. Queued prompts are joined into
       // one follow-up turn when the current turn finishes (drainQueue).
@@ -13984,17 +13805,30 @@ export class WorkspaceController {
    * appended after a blank line.
    */
   private restoreToComposer(text: string, images: ContentBlock[]): void {
-    const existing = this.composerInput.value;
-    this.composerInput.value =
-      existing.trim() && text ? `${existing}\n\n${text}` : existing.trim() ? existing : text;
+    const existing = this.composer.getValue();
+    if (existing.trim() && text) {
+      const suffix = `\n\n${text}`;
+      this.composer.replaceRange(existing.length, existing.length, suffix, existing.length + suffix.length);
+    } else if (!existing.trim() && text) {
+      this.composer.setValue(text, { cursor: text.length });
+    }
     this.attachedImages.push(...images);
     this.syncActiveAttachedImages();
-    const end = this.composerInput.value.length;
-    this.composerInput.focus();
-    this.composerInput.setSelectionRange(end, end);
-    this.syncComposerHeight();
+    this.composer.focus();
     this.noteActiveComposerChanged();
     this.renderComposerControls();
+  }
+
+  private restoreSnapshotToComposer(
+    snap: InlineComposerSnapshot,
+    images: ContentBlock[],
+  ): void {
+    this.composer.setSnapshot(snap.text, snap.spans, { cursor: snap.text.length });
+    this.attachedImages.push(...images);
+    this.syncActiveAttachedImages();
+    this.syncComposerVisualState();
+    this.composer.focus();
+    this.noteActiveComposerChanged();
   }
 
   /** Moves the queue into the composer for editing (Edit button, Up key). */
@@ -14011,16 +13845,18 @@ export class WorkspaceController {
 
   private stashSessionComposerText(sessionId: string): void {
     if (!sessionId) return;
-    const prev = this.sessionComposerText.get(sessionId) ?? "";
-    const curVal = this.composerInput.value;
-    this.sessionComposerText.set(sessionId, curVal);
-    this.sessionComposerChips.set(sessionId, [...this.composerChips]);
+    const prev = this.sessionComposerDrafts.get(sessionId);
+    const curSnap = this.composer.getSnapshot();
+    this.sessionComposerDrafts.set(sessionId, curSnap);
     if (this.attachedImages.length > 0) {
       this.sessionAttachedImages.set(sessionId, [...this.attachedImages]);
     } else {
       this.sessionAttachedImages.delete(sessionId);
     }
-    if (curVal !== prev) {
+    if (
+      curSnap.text !== (prev?.text ?? "") ||
+      curSnap.spans.length !== (prev?.spans.length ?? 0)
+    ) {
       this.scheduleComposerDraftSync(sessionId);
     }
   }
@@ -14034,13 +13870,13 @@ export class WorkspaceController {
     if (prevSessionId === "") {
       // Initial attach: keep anything the user already started typing or
       // attaching while the session spun up, and bind it to nextSessionId.
+      const curSnap = this.composer.getSnapshot();
       if (
-        this.composerInput.value !== "" ||
-        this.composerChips.length > 0 ||
+        curSnap.text !== "" ||
+        curSnap.spans.length > 0 ||
         this.attachedImages.length > 0
       ) {
-        this.sessionComposerText.set(nextSessionId, this.composerInput.value);
-        this.sessionComposerChips.set(nextSessionId, [...this.composerChips]);
+        this.sessionComposerDrafts.set(nextSessionId, curSnap);
         if (this.attachedImages.length > 0) {
           this.sessionAttachedImages.set(nextSessionId, [...this.attachedImages]);
         }
@@ -14048,35 +13884,28 @@ export class WorkspaceController {
         return;
       }
     }
-    const saved = this.sessionComposerText.get(nextSessionId) ?? "";
-    this.composerInput.value = saved;
-    this.composerChips = [...(this.sessionComposerChips.get(nextSessionId) ?? [])];
+    const saved = this.sessionComposerDrafts.get(nextSessionId) ?? { text: "", spans: [] };
+    this.composer.setSnapshot(saved.text, saved.spans, { cursor: saved.text.length });
     this.attachedImages = [...(this.sessionAttachedImages.get(nextSessionId) ?? [])];
-    this.renderComposerChips();
-    this.syncComposerHeight();
+    this.syncComposerVisualState();
   }
 
   private noteActiveComposerChanged(): void {
     const sid = this.activeSessionId;
     if (!sid) return;
-    this.sessionComposerText.set(sid, this.composerInput.value);
-    this.sessionComposerChips.set(sid, [...this.composerChips]);
+    this.sessionComposerDrafts.set(sid, this.composer.getSnapshot());
     this.scheduleComposerDraftSync(sid);
   }
 
   private collectSessionComposerSnapshot(sessionId: string): {
     text: string;
     queue: string[];
-    chips: ComposerSlashChip[];
+    spans: InlineChipSpan[];
   } {
-    const text =
+    const snap =
       sessionId === this.activeSessionId
-        ? this.composerInput.value
-        : (this.sessionComposerText.get(sessionId) ?? "");
-    const chips =
-      sessionId === this.activeSessionId
-        ? [...this.composerChips]
-        : [...(this.sessionComposerChips.get(sessionId) ?? [])];
+        ? this.composer.getSnapshot()
+        : (this.sessionComposerDrafts.get(sessionId) ?? { text: "", spans: [] });
     const state = this.sessions.get(sessionId);
     const queue = state
       ? state.queued
@@ -14084,7 +13913,7 @@ export class WorkspaceController {
           .filter((t) => t.length > 0)
           .slice(0, MAX_COMPOSER_DRAFT_QUEUE_ITEMS)
       : [];
-    return { text, queue, chips };
+    return { text: snap.text, queue, spans: snap.spans };
   }
 
   private isTemporarySession(sessionId: string): boolean {
@@ -14136,8 +13965,8 @@ export class WorkspaceController {
       return;
     }
 
-    const { text, queue, chips } = this.collectSessionComposerSnapshot(sessionId);
-    if (text === "" && queue.length === 0 && chips.length === 0) {
+    const { text, queue, spans } = this.collectSessionComposerSnapshot(sessionId);
+    if (text === "" && queue.length === 0 && spans.length === 0) {
       this.syncUnsavedEditorCount();
       if (this.composerDraftOnDisk.has(sessionId) || prevTimer !== undefined) {
         this.composerDraftOnDisk.delete(sessionId);
@@ -14148,7 +13977,7 @@ export class WorkspaceController {
           }
           if (!this.isTemporarySession(sessionId)) {
             const latest = this.collectSessionComposerSnapshot(sessionId);
-            if (latest.text !== "" || latest.queue.length > 0 || latest.chips.length > 0) return;
+            if (latest.text !== "" || latest.queue.length > 0 || latest.spans.length > 0) return;
           }
           await rpc.composerDraftDelete(composerDraftKey(sessionId)).catch(() => undefined);
         };
@@ -14186,13 +14015,14 @@ export class WorkspaceController {
       }
       return;
     }
-    const { text, queue, chips } = this.collectSessionComposerSnapshot(sessionId);
+    const { text, queue, spans } = this.collectSessionComposerSnapshot(sessionId);
     const built = buildComposerDraftRecord(
       sessionId,
       text,
       queue,
       new Date().toISOString(),
-      chips,
+      [],
+      spans,
     );
     if (built.kind === "empty") {
       if (this.composerDraftOnDisk.has(sessionId)) {
@@ -14224,8 +14054,7 @@ export class WorkspaceController {
   private async flushAllComposerDrafts(): Promise<void> {
     if (this.hotExitMode !== "onExit") return;
     if (this.activeSessionId) {
-      this.sessionComposerText.set(this.activeSessionId, this.composerInput.value);
-      this.sessionComposerChips.set(this.activeSessionId, [...this.composerChips]);
+      this.sessionComposerDrafts.set(this.activeSessionId, this.composer.getSnapshot());
     }
     const pendingIds = new Set<string>();
     for (const sid of this.composerDraftTimers.keys()) {
@@ -14237,7 +14066,7 @@ export class WorkspaceController {
     }
     if (this.activeSessionId && !this.isTemporarySession(this.activeSessionId)) {
       const snap = this.collectSessionComposerSnapshot(this.activeSessionId);
-      if (snap.text !== "" || snap.queue.length > 0 || snap.chips.length > 0) {
+      if (snap.text !== "" || snap.queue.length > 0 || snap.spans.length > 0) {
         pendingIds.add(this.activeSessionId);
       }
     }
@@ -14285,15 +14114,11 @@ export class WorkspaceController {
     if (this.composerDraftRestoredSessions.has(sessionId)) return;
     this.composerDraftRestoredSessions.add(sessionId);
 
-    const existingText =
+    const existingSnap =
       sessionId === this.activeSessionId
-        ? this.composerInput.value
-        : (this.sessionComposerText.get(sessionId) ?? "");
-    const existingChips =
-      sessionId === this.activeSessionId
-        ? this.composerChips
-        : (this.sessionComposerChips.get(sessionId) ?? []);
-    if (existingText !== "" || existingChips.length > 0) return;
+        ? this.composer.getSnapshot()
+        : (this.sessionComposerDrafts.get(sessionId) ?? { text: "", spans: [] });
+    if (existingSnap.text !== "" || existingSnap.spans.length > 0) return;
 
     let rec: ComposerDraftRecord | null = null;
     try {
@@ -14302,10 +14127,10 @@ export class WorkspaceController {
       return;
     }
     if (!rec) return;
-    const decoded = decodeComposerDraftText(rec.text);
+    const decoded = decodeInlineComposerDraft(rec.text);
     if (
       decoded.text === "" &&
-      decoded.chips.length === 0 &&
+      decoded.spans.length === 0 &&
       (!rec.queue || rec.queue.length === 0)
     ) {
       return;
@@ -14319,31 +14144,19 @@ export class WorkspaceController {
     const state = this.sessions.get(sessionId);
     if (!state) return;
 
-    const liveText =
+    const liveSnap =
       sessionId === this.activeSessionId
-        ? this.composerInput.value
-        : (this.sessionComposerText.get(sessionId) ?? "");
-    const liveChips =
-      sessionId === this.activeSessionId
-        ? this.composerChips
-        : (this.sessionComposerChips.get(sessionId) ?? []);
-    if (liveText !== "" || liveChips.length > 0) return;
+        ? this.composer.getSnapshot()
+        : (this.sessionComposerDrafts.get(sessionId) ?? { text: "", spans: [] });
+    if (liveSnap.text !== "" || liveSnap.spans.length > 0) return;
 
     this.composerDraftOnDisk.add(sessionId);
     let restoredAny = false;
-    if (decoded.chips.length > 0) {
-      this.sessionComposerChips.set(sessionId, [...decoded.chips]);
+    if (decoded.text !== "" || decoded.spans.length > 0) {
+      this.sessionComposerDrafts.set(sessionId, decoded);
       if (sessionId === this.activeSessionId) {
-        this.composerChips = [...decoded.chips];
-        this.renderComposerChips();
-      }
-      restoredAny = true;
-    }
-    if (decoded.text !== "") {
-      this.sessionComposerText.set(sessionId, decoded.text);
-      if (sessionId === this.activeSessionId) {
-        this.composerInput.value = decoded.text;
-        this.syncComposerHeight();
+        this.composer.setSnapshot(decoded.text, decoded.spans, { cursor: decoded.text.length });
+        this.syncComposerVisualState();
       }
       restoredAny = true;
     }
@@ -14360,42 +14173,6 @@ export class WorkspaceController {
       if (this.toastBannerEl.hidden || !this.toastBannerEl.classList.contains("alert-danger")) {
         this.showToast("Restored unsaved chat draft");
       }
-    }
-  }
-
-  /**
-   * Grows the composer with its content between COMPOSER_MIN_ROWS and
-   * COMPOSER_MAX_ROWS so long prompts stay readable without a manual resize.
-   */
-  private syncComposerHeight(): void {
-    const ta = this.composerInput;
-    if (!ta) return;
-    const wrap =
-      this.composerBoxEl?.closest<HTMLElement>(".sag-composer-wrap") ?? this.composerBoxEl;
-    const prevWrapH = wrap ? wrap.offsetHeight : 0;
-    const pinnedBottom = Boolean(this.transcriptEl) && this.autoFollowBottom;
-    if (wrap && prevWrapH > 0) {
-      // Lock wrapper min-height across the `height: auto` measurement so the
-      // transcript above does not expand and clamp scrollTop upward on 3+ lines.
-      wrap.style.minHeight = `${prevWrapH}px`;
-    }
-    try {
-      ta.style.height = "auto";
-      const cs = getComputedStyle(ta);
-      const lineHeight = Number.parseFloat(cs.lineHeight) || 20;
-      const padding =
-        (Number.parseFloat(cs.paddingTop) || 0) +
-        (Number.parseFloat(cs.paddingBottom) || 0) +
-        (Number.parseFloat(cs.borderTopWidth) || 0) +
-        (Number.parseFloat(cs.borderBottomWidth) || 0);
-      ta.style.height = `${composerHeightPx(ta.scrollHeight, lineHeight, padding)}px`;
-    } finally {
-      if (wrap && prevWrapH > 0) {
-        wrap.style.minHeight = "";
-      }
-    }
-    if (pinnedBottom && this.transcriptEl) {
-      this.scrollTranscriptToBottom();
     }
   }
 
@@ -15214,10 +14991,10 @@ export class WorkspaceController {
   // ---------------------------------------------------------------------------
 
   private hasBtwComposerIntent(): boolean {
-    if (splitChipSlots(this.composerChips).workflow?.op === "btw") {
+    if (splitChipSlots(this.composer?.getChips() ?? []).workflow?.op === "btw") {
       return true;
     }
-    return this.composerInput?.value.trimStart().startsWith("/btw") ?? false;
+    return this.composer?.getValue().trimStart().startsWith("/btw") ?? false;
   }
 
   private findSideQuestionByTabId(tabId: string): SideQuestionRecord | undefined {

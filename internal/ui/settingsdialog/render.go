@@ -105,10 +105,14 @@ const (
 
 func settingDisplay(e SettingEntry, scope config.SettingScope) (value, suffix string) {
 	if e.Kind == KindSecret {
-		if e.StatusText == "" {
-			return statusChecking, ""
+		val := e.StatusText
+		if val == "" {
+			val = statusChecking
 		}
-		return e.StatusText, ""
+		if e.GlobalOnly && scope == config.ScopeProject {
+			return val, suffixFromGlobal
+		}
+		return val, ""
 	}
 	if e.DefinedHere {
 		return e.Value, ""

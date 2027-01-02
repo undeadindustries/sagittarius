@@ -97,7 +97,16 @@ func (w *webSearchTool) Execute(ctx context.Context, args map[string]interface{}
 				"results": "Error performing web search: gemini backend selected (sagittarius.web.searchBackend=gemini), but Gemini grounding is unavailable (configure a Gemini API key, Vertex AI, or Gemini Enterprise with webGrounding)",
 			}, nil
 		}
-		return w.runGeminiSearch(ctx, query), nil
+		res, err := w.tryGeminiSearch(ctx, query)
+		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+			return map[string]interface{}{
+				"results": fmt.Sprintf("Error performing web search: %v", err),
+			}, nil
+		}
+		return res, nil
 
 	case config.WebSearchBackendBrave:
 		res, err := w.runBraveSearch(ctx, query)
@@ -112,32 +121,59 @@ func (w *webSearchTool) Execute(ctx context.Context, args map[string]interface{}
 		return res, nil
 
 	case config.WebSearchBackendDuckDuckGo:
-		res := w.runDDGSearch(ctx, query)
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, ctxErr
+		res, err := w.tryDDGSearch(ctx, query)
+		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+			return map[string]interface{}{
+				"results": fmt.Sprintf("Error performing web search: %v", err),
+			}, nil
 		}
 		return res, nil
 
 	default:
-		// Auto cascade: Gemini -> Brave -> DuckDuckGo.
+		// Auto cascade: Gemini -> Brave -> DuckDuckGo. A failing upstream
+		// backend logs its error and falls through to the next tier so a
+		// retired model or transient API failure never blocks Brave or DDG.
+		var geminiErr error
 		if w.hasGeminiSearch() {
-			res := w.runGeminiSearch(ctx, query)
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return nil, ctxErr
+			if res, err := w.tryGeminiSearch(ctx, query); err == nil {
+				return res, nil
+			} else {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return nil, ctxErr
+				}
+				geminiErr = err
+				slog.Warn("web search: gemini backend failed in auto mode, falling back", "error", err)
 			}
-			return res, nil
 		}
+		var braveErr error
 		if res, err := w.runBraveSearch(ctx, query); err == nil {
 			return res, nil
 		} else {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return nil, ctxErr
 			}
+			braveErr = err
 			slog.Debug("web search: brave backend unavailable, falling back to duckduckgo", "error", err)
 		}
-		res := w.runDDGSearch(ctx, query)
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, ctxErr
+		res, ddgErr := w.tryDDGSearch(ctx, query)
+		if ddgErr != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+			var parts []string
+			if geminiErr != nil {
+				parts = append(parts, fmt.Sprintf("gemini: %v", geminiErr))
+			}
+			if braveErr != nil {
+				parts = append(parts, fmt.Sprintf("brave: %v", braveErr))
+			}
+			parts = append(parts, fmt.Sprintf("duckduckgo: %v", ddgErr))
+			return map[string]interface{}{
+				"results": fmt.Sprintf("Error performing web search (%s)", strings.Join(parts, "; ")),
+			}, nil
 		}
 		return res, nil
 	}
@@ -147,25 +183,21 @@ func (w *webSearchTool) hasGeminiSearch() bool {
 	return w.geminiSearchFn != nil || w.utilityClient != nil
 }
 
-func (w *webSearchTool) runGeminiSearch(ctx context.Context, query string) map[string]interface{} {
+func (w *webSearchTool) tryGeminiSearch(ctx context.Context, query string) (map[string]interface{}, error) {
 	if w.geminiSearchFn != nil {
 		formatted, err := w.geminiSearchFn(ctx, query)
 		if err != nil {
-			return map[string]interface{}{
-				"results": fmt.Sprintf("Error performing web search: %v", err),
-			}
+			return nil, err
 		}
-		return map[string]interface{}{"results": formatted}
+		return map[string]interface{}{"results": formatted}, nil
 	}
 	text, meta, err := w.utilityClient.Search(ctx, query)
 	if err != nil {
-		return map[string]interface{}{
-			"results": fmt.Sprintf("Error performing web search: %v", err),
-		}
+		return nil, err
 	}
 	return map[string]interface{}{
 		"results": web.FormatSearchResult(query, text, meta),
-	}
+	}, nil
 }
 
 func (w *webSearchTool) runBraveSearch(ctx context.Context, query string) (map[string]interface{}, error) {
@@ -194,18 +226,16 @@ func (w *webSearchTool) runBraveSearch(ctx context.Context, query string) (map[s
 	}, nil
 }
 
-func (w *webSearchTool) runDDGSearch(ctx context.Context, query string) map[string]interface{} {
+func (w *webSearchTool) tryDDGSearch(ctx context.Context, query string) (map[string]interface{}, error) {
 	searchFn := web.SearchDuckDuckGo
 	if w.ddgSearchFn != nil {
 		searchFn = w.ddgSearchFn
 	}
 	hits, err := searchFn(ctx, query)
 	if err != nil {
-		return map[string]interface{}{
-			"results": fmt.Sprintf("Error performing web search: %v", err),
-		}
+		return nil, err
 	}
 	return map[string]interface{}{
 		"results": web.FormatOrganicResults(query, "DuckDuckGo", hits),
-	}
+	}, nil
 }

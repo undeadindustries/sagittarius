@@ -4,7 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"slices"
+	"strconv"
 	"strings"
+	"sync"
 
 	"google.golang.org/genai"
 
@@ -12,14 +16,26 @@ import (
 	"github.com/undeadindustries/sagittarius/internal/credentials"
 )
 
-// defaultUtilityModel is the web-tool model on the Gemini API when the caller
-// names none: cheap and fast.
-const defaultUtilityModel = "gemini-2.5-flash"
+// defaultUtilityFallbackModels lists current-generation cheap Gemini models
+// tried in order only when live model discovery fails (e.g. a proxy blocking
+// /v1beta/models) and the user did not pin sagittarius.web.utilityModel.
+var defaultUtilityFallbackModels = []string{
+	"gemini-3.5-flash-lite",
+	"gemini-3.5-flash",
+	"gemini-4-helium",
+}
 
-// vertexUtilityModel is the web-tool model on the Vertex AI fallback. It
-// differs from defaultUtilityModel because Vertex projects in the global
-// location could not call gemini-2.5-flash when this was verified.
-const vertexUtilityModel = "gemini-3.5-flash"
+// maxUtilityModelAttempts caps how many distinct candidate models a single
+// unpinned utility call will try on 404 or unsupported-tool errors.
+const maxUtilityModelAttempts = 3
+
+type utilityCapability uint8
+
+const (
+	utilityCapSearch utilityCapability = iota
+	utilityCapFetch
+	utilityCapSummarize
+)
 
 // ErrGeminiRequired is returned when a Gemini-native web tool is invoked but no
 // Gemini API key is configured.
@@ -30,18 +46,34 @@ var ErrGeminiRequired = errors.New("a Gemini API key is required to use this cap
 // (GoogleSearch and URLContext). It bypasses the main agent loop's Generator and
 // constructs its own connection so web tools can use Gemini grounding even when
 // the user's active chat provider is OpenRouter or OpenAI.
+//
+// When no explicit model is pinned via sagittarius.web.utilityModel, the client
+// lazily discovers available Gemini models on the first web call, ranks them
+// from cheapest to most expensive (flash-lite -> flash/helium -> hydrogen ->
+// neon/pro -> carbon/argon), and automatically steps to the next candidate on
+// HTTP 404 or unsupported-tool errors.
 type GeminiUtilityClient struct {
 	client     *genai.Client
-	model      string
+	model      string // pinned model when explicitly configured (empty = auto-discover cheapest)
 	enterprise *GeminiEnterpriseGenerator
 
-	// generateContentOverride allows tests to intercept GenerateContent calls.
+	providerID string
+	apiKey     string
+	vertex     *VertexEndpoint
+
+	mu             sync.Mutex
+	resolvedModels map[utilityCapability]string
+	candidates     []string
+
+	// Test seams (nil uses production implementations).
+	discoverModelsOverride  func(ctx context.Context) []ModelInfo
 	generateContentOverride func(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error)
 }
 
 // NewGeminiUtilityClient constructs a utility client using the globally resolved
-// Gemini API key. If no key is found, it returns ErrGeminiRequired. model is the
-// target model for utility tasks (e.g. "gemini-3.0-flash").
+// Gemini API key. If no key is found, it returns ErrGeminiRequired. An empty
+// model leaves selection dynamic so the cheapest available Gemini model is
+// discovered lazily on the first web tool call.
 func NewGeminiUtilityClient(ctx context.Context, model string) (*GeminiUtilityClient, error) {
 	apiKey, err := resolveAPIKey(ctx, string(config.BuiltInGeminiAPIKey))
 	if err != nil {
@@ -49,10 +81,6 @@ func NewGeminiUtilityClient(ctx context.Context, model string) (*GeminiUtilityCl
 			return nil, ErrGeminiRequired
 		}
 		return nil, fmt.Errorf("resolve gemini utility key: %w", err)
-	}
-
-	if model == "" {
-		model = defaultUtilityModel
 	}
 
 	client, err := genai.NewClient(ctx, &genai.ClientConfig{
@@ -64,8 +92,10 @@ func NewGeminiUtilityClient(ctx context.Context, model string) (*GeminiUtilityCl
 	}
 
 	return &GeminiUtilityClient{
-		client: client,
-		model:  model,
+		client:     client,
+		model:      strings.TrimSpace(model),
+		providerID: string(config.BuiltInGeminiAPIKey),
+		apiKey:     apiKey,
 	}, nil
 }
 
@@ -76,6 +106,7 @@ func NewGeminiUtilityClient(ctx context.Context, model string) (*GeminiUtilityCl
 // tries Gemini API key, then Vertex AI, then a configured Gemini Enterprise
 // provider before returning ErrGeminiRequired.
 func NewWebUtilityClient(ctx context.Context, settings *config.Settings, model string) (*GeminiUtilityClient, error) {
+	model = strings.TrimSpace(model)
 	activeEnterprise := settings != nil && settings.Providers != nil &&
 		config.NormalizeProviderID(settings.Providers.Active) == string(config.BuiltInGeminiEnterprise)
 	if activeEnterprise {
@@ -94,10 +125,12 @@ func NewWebUtilityClient(ctx context.Context, settings *config.Settings, model s
 		if epErr == nil {
 			if conn, cErr := ResolveVertexConnection(ctx, endpoint.Vertex); cErr == nil {
 				if gc, gErr := conn.NewClient(ctx); gErr == nil {
-					if model == "" {
-						model = vertexUtilityModel
-					}
-					return &GeminiUtilityClient{client: gc, model: model}, nil
+					return &GeminiUtilityClient{
+						client:     gc,
+						model:      model,
+						providerID: vertexID,
+						vertex:     endpoint.Vertex,
+					}, nil
 				}
 			}
 		}
@@ -144,11 +177,344 @@ func newEnterpriseWebUtilityClient(ctx context.Context, settings *config.Setting
 	return &GeminiUtilityClient{enterprise: gen, model: endpoint.Model}, nil
 }
 
+// RankGeminiUtilityModels filters models to grounding-eligible Gemini chat
+// models and orders them from cheapest to most expensive:
+//
+//	flash-lite -> flash / helium -> hydrogen -> neon / pro -> carbon / argon -> other gemini-*
+//
+// Within the same cost tier, stable canonical aliases rank ahead of dated
+// snapshots and -preview/-exp variants, and newer version numbers rank ahead
+// of older ones (e.g. gemini-3.5-flash-lite before gemini-3.1-flash-lite).
+func RankGeminiUtilityModels(models []ModelInfo) []string {
+	type rankedModel struct {
+		id        string
+		tier      int
+		stability int
+		major     int
+		minor     int
+	}
+
+	seen := make(map[string]struct{}, len(models))
+	ranked := make([]rankedModel, 0, len(models))
+	for _, m := range models {
+		id := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(m.ID), "models/"))
+		if id == "" {
+			continue
+		}
+		lower := strings.ToLower(id)
+		if _, dup := seen[lower]; dup {
+			continue
+		}
+		tier, ok := geminiUtilityCostTier(lower)
+		if !ok {
+			continue
+		}
+		seen[lower] = struct{}{}
+		major, minor := parseGeminiVersionTuple(lower)
+		ranked = append(ranked, rankedModel{
+			id:        id,
+			tier:      tier,
+			stability: geminiStabilityRank(lower),
+			major:     major,
+			minor:     minor,
+		})
+	}
+
+	slices.SortFunc(ranked, func(a, b rankedModel) int {
+		if a.tier != b.tier {
+			return a.tier - b.tier
+		}
+		if a.stability != b.stability {
+			return a.stability - b.stability
+		}
+		if a.major != b.major {
+			return b.major - a.major
+		}
+		if a.minor != b.minor {
+			return b.minor - a.minor
+		}
+		return strings.Compare(a.id, b.id)
+	})
+
+	out := make([]string, len(ranked))
+	for i, r := range ranked {
+		out[i] = r.id
+	}
+	return out
+}
+
+func isGeminiUtilityEligible(lower string) bool {
+	if !strings.HasPrefix(lower, "gemini-") {
+		return false
+	}
+	for _, excluded := range []string{
+		"embedding", "-tts", "-live", "live-", "native-audio",
+		"image-generation", "-image", "nano-banana", "robotics",
+		"computer-use", "deep-research", "customtools",
+		"imagen", "veo", "lyria", "aqa", "learnlm",
+	} {
+		if strings.Contains(lower, excluded) {
+			return false
+		}
+	}
+	return true
+}
+
+func geminiUtilityCostTier(lower string) (int, bool) {
+	if !isGeminiUtilityEligible(lower) {
+		return 0, false
+	}
+	switch {
+	case strings.Contains(lower, "flash-lite"):
+		return 0, true
+	case strings.Contains(lower, "flash") || strings.Contains(lower, "helium"):
+		return 1, true
+	case strings.Contains(lower, "hydrogen"):
+		return 2, true
+	case strings.Contains(lower, "neon") || strings.Contains(lower, "-pro"):
+		return 3, true
+	case strings.Contains(lower, "carbon") || strings.Contains(lower, "argon"):
+		return 4, true
+	default:
+		return 5, true
+	}
+}
+
+func geminiStabilityRank(lower string) int {
+	if strings.Contains(lower, "-preview") || strings.Contains(lower, "-exp") || strings.Contains(lower, "-experimental") {
+		return 2
+	}
+	if strings.HasSuffix(lower, "-latest") {
+		return 1
+	}
+	if idx := strings.LastIndex(lower, "-"); idx > 0 {
+		tail := lower[idx+1:]
+		if len(tail) >= 3 && allASCIIDigits(tail) {
+			return 1
+		}
+	}
+	return 0
+}
+
+func allASCIIDigits(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return len(s) > 0
+}
+
+func parseGeminiVersionTuple(lower string) (int, int) {
+	rest := strings.TrimPrefix(lower, "gemini-")
+	if rest == lower {
+		return 0, 0
+	}
+	// Extract leading digits and optional ".digits" (e.g. "3.5-flash-lite" -> 3, 5).
+	end := 0
+	for end < len(rest) && ((rest[end] >= '0' && rest[end] <= '9') || rest[end] == '.') {
+		end++
+	}
+	verStr := strings.Trim(rest[:end], ".")
+	if verStr == "" {
+		return 0, 0
+	}
+	majStr, minStr, hasDot := strings.Cut(verStr, ".")
+	maj, err := strconv.Atoi(majStr)
+	if err != nil {
+		return 0, 0
+	}
+	if !hasDot {
+		return maj, 0
+	}
+	// Take only the first minor segment if more dots exist.
+	if dot := strings.IndexByte(minStr, '.'); dot >= 0 {
+		minStr = minStr[:dot]
+	}
+	minor, _ := strconv.Atoi(minStr)
+	return maj, minor
+}
+
+func isUtilityModelNotFoundErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrModelNotFound) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "error 404") ||
+		strings.Contains(lower, "http 404") ||
+		strings.Contains(lower, "status 404") ||
+		strings.Contains(lower, "not_found") ||
+		strings.Contains(lower, "is not found") ||
+		strings.Contains(lower, "no longer available")
+}
+
+func isUtilityModelUnsupportedToolErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	hasUnsupported := strings.Contains(lower, "not supported") ||
+		strings.Contains(lower, "unsupported") ||
+		strings.Contains(lower, "invalid_argument")
+	if !hasUnsupported {
+		return false
+	}
+	return strings.Contains(lower, "google_search") ||
+		strings.Contains(lower, "google search") ||
+		strings.Contains(lower, "search grounding") ||
+		strings.Contains(lower, "url_context") ||
+		strings.Contains(lower, "url context") ||
+		strings.Contains(lower, "tool use") ||
+		strings.Contains(lower, "grounding")
+}
+
+func isUtilityModelFallbackErr(err error) bool {
+	return isUtilityModelNotFoundErr(err) || isUtilityModelUnsupportedToolErr(err)
+}
+
+func (c *GeminiUtilityClient) discoverCandidates(ctx context.Context, forceRefresh bool) []string {
+	if !forceRefresh {
+		c.mu.Lock()
+		if len(c.candidates) > 0 {
+			cached := slices.Clone(c.candidates)
+			c.mu.Unlock()
+			return cached
+		}
+		c.mu.Unlock()
+	}
+
+	var discovered []ModelInfo
+	if c.discoverModelsOverride != nil {
+		discovered = c.discoverModelsOverride(ctx)
+	} else {
+		if forceRefresh && c.providerID != "" {
+			InvalidateCatalogCache(c.providerID)
+		}
+		ep := EndpointConfig{
+			WireFormat: config.WireFormatGemini,
+			ProviderID: c.providerID,
+			Vertex:     c.vertex,
+		}
+		if models, ok := ListDiscoveredModels(ctx, ep, c.apiKey); ok {
+			discovered = models
+		}
+	}
+
+	ranked := RankGeminiUtilityModels(discovered)
+	if len(ranked) == 0 {
+		ranked = slices.Clone(defaultUtilityFallbackModels)
+	}
+
+	c.mu.Lock()
+	c.candidates = slices.Clone(ranked)
+	c.mu.Unlock()
+	return ranked
+}
+
+func (c *GeminiUtilityClient) cachedResolvedModel(capKind utilityCapability) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.resolvedModels == nil {
+		return ""
+	}
+	return c.resolvedModels[capKind]
+}
+
+func (c *GeminiUtilityClient) setResolvedModel(capKind utilityCapability, model string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.resolvedModels == nil {
+		c.resolvedModels = make(map[utilityCapability]string, 3)
+	}
+	c.resolvedModels[capKind] = model
+}
+
+func (c *GeminiUtilityClient) clearResolvedModel(capKind utilityCapability) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.resolvedModels, capKind)
+}
+
 func (c *GeminiUtilityClient) generateContent(ctx context.Context, model string, contents []*genai.Content, cfg *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error) {
 	if c.generateContentOverride != nil {
 		return c.generateContentOverride(ctx, model, contents, cfg)
 	}
 	return c.client.Models.GenerateContent(ctx, model, contents, cfg)
+}
+
+func (c *GeminiUtilityClient) generateWithFallback(
+	ctx context.Context,
+	capKind utilityCapability,
+	contents []*genai.Content,
+	cfg *genai.GenerateContentConfig,
+) (*genai.GenerateContentResponse, error) {
+	if pinned := strings.TrimSpace(c.model); pinned != "" {
+		return c.generateContent(ctx, pinned, contents, cfg)
+	}
+
+	tried := make(map[string]struct{}, maxUtilityModelAttempts)
+	var lastErr error
+	attempts := 0
+
+	if cached := c.cachedResolvedModel(capKind); cached != "" {
+		resp, err := c.generateContent(ctx, cached, contents, cfg)
+		if err == nil {
+			return resp, nil
+		}
+		if ctx.Err() != nil || !isUtilityModelFallbackErr(err) {
+			return nil, err
+		}
+		c.clearResolvedModel(capKind)
+		tried[cached] = struct{}{}
+		lastErr = err
+		attempts++
+	}
+
+	refreshed := false
+	candidates := c.discoverCandidates(ctx, false)
+	for attempts < maxUtilityModelAttempts {
+		nextModel := ""
+		for _, cand := range candidates {
+			if _, seen := tried[cand]; !seen {
+				nextModel = cand
+				break
+			}
+		}
+		if nextModel == "" {
+			if !refreshed {
+				refreshed = true
+				candidates = c.discoverCandidates(ctx, true)
+				continue
+			}
+			break
+		}
+
+		tried[nextModel] = struct{}{}
+		attempts++
+		resp, err := c.generateContent(ctx, nextModel, contents, cfg)
+		if err == nil {
+			c.setResolvedModel(capKind, nextModel)
+			return resp, nil
+		}
+		lastErr = err
+		if ctx.Err() != nil || !isUtilityModelFallbackErr(err) {
+			return nil, err
+		}
+		slog.Debug("gemini utility: candidate model failed, trying next",
+			"model", nextModel, "error", err)
+		if isUtilityModelNotFoundErr(err) && !refreshed {
+			refreshed = true
+			candidates = c.discoverCandidates(ctx, true)
+		}
+	}
+
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, errors.New("no eligible Gemini utility model available")
 }
 
 // Search calls GenerateContent with the GoogleSearch tool enabled (or
@@ -165,7 +531,7 @@ func (c *GeminiUtilityClient) Search(ctx context.Context, query string) (string,
 	cfg := &genai.GenerateContentConfig{
 		Tools: []*genai.Tool{{GoogleSearch: &genai.GoogleSearch{}}},
 	}
-	resp, err := c.generateContent(ctx, c.model, []*genai.Content{
+	resp, err := c.generateWithFallback(ctx, utilityCapSearch, []*genai.Content{
 		genai.NewContentFromText(query, genai.RoleUser),
 	}, cfg)
 	if err != nil {
@@ -186,7 +552,7 @@ func (c *GeminiUtilityClient) FetchURLContext(ctx context.Context, prompt string
 	cfg := &genai.GenerateContentConfig{
 		Tools: []*genai.Tool{{URLContext: &genai.URLContext{}}},
 	}
-	resp, err := c.generateContent(ctx, c.model, []*genai.Content{
+	resp, err := c.generateWithFallback(ctx, utilityCapFetch, []*genai.Content{
 		genai.NewContentFromText(prompt, genai.RoleUser),
 	}, cfg)
 	if err != nil {
@@ -209,7 +575,7 @@ func (c *GeminiUtilityClient) Summarize(ctx context.Context, prompt string) (str
 		return text, nil
 	}
 	cfg := &genai.GenerateContentConfig{}
-	resp, err := c.generateContent(ctx, c.model, []*genai.Content{
+	resp, err := c.generateWithFallback(ctx, utilityCapSummarize, []*genai.Content{
 		genai.NewContentFromText(prompt, genai.RoleUser),
 	}, cfg)
 	if err != nil {

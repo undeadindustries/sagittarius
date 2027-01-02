@@ -153,14 +153,10 @@ func isHTTPStatusPrefix(msg, prefix string) bool {
 	return next == ':' || next == ' '
 }
 
-// LookupDiscoveredModel fetches (with TTL caching and in-flight deduplication)
-// the provider's model catalog and returns the entry matching modelID. Network
-// errors and unreachable endpoints degrade cleanly to (ModelInfo{}, false).
-func LookupDiscoveredModel(ctx context.Context, endpoint EndpointConfig, bearer, modelID string) (ModelInfo, bool) {
-	modelID = strings.TrimSpace(modelID)
-	if modelID == "" {
-		return ModelInfo{}, false
-	}
+// ListDiscoveredModels fetches (with TTL caching and in-flight deduplication)
+// the provider's model catalog. Network errors and unreachable endpoints
+// degrade cleanly to (nil, false).
+func ListDiscoveredModels(ctx context.Context, endpoint EndpointConfig, bearer string) ([]ModelInfo, bool) {
 	switch {
 	case endpoint.Enterprise != nil:
 		// Always valid when Enterprise is configured.
@@ -170,14 +166,14 @@ func LookupDiscoveredModel(ctx context.Context, endpoint EndpointConfig, bearer,
 		endpoint.WireFormat == config.WireFormatOpenAIResponses ||
 		endpoint.WireFormat == config.WireFormatAnthropic:
 		if strings.TrimSpace(endpoint.BaseURL) == "" || isReservedTestHost(endpoint.BaseURL) {
-			return ModelInfo{}, false
+			return nil, false
 		}
 	case endpoint.WireFormat == config.WireFormatGemini:
 		if strings.TrimSpace(bearer) == "" {
-			return ModelInfo{}, false
+			return nil, false
 		}
 	default:
-		return ModelInfo{}, false
+		return nil, false
 	}
 
 	key := catalogCacheKey(endpoint)
@@ -185,15 +181,15 @@ func LookupDiscoveredModel(ctx context.Context, endpoint EndpointConfig, bearer,
 	catalogMu.Lock()
 	if ent, ok := catalogEntries[key]; ok && now.Sub(ent.fetchedAt) < catalogCacheTTL {
 		catalogMu.Unlock()
-		return findModelInfo(ent.models, modelID)
+		return ent.models, len(ent.models) > 0
 	}
 	if flight, ok := catalogInFlight[key]; ok {
 		catalogMu.Unlock()
 		select {
 		case <-flight.done:
-			return findModelInfo(flight.models, modelID)
+			return flight.models, len(flight.models) > 0
 		case <-ctx.Done():
-			return ModelInfo{}, false
+			return nil, false
 		}
 	}
 	flight := &catalogInflight{done: make(chan struct{})}
@@ -229,6 +225,21 @@ func LookupDiscoveredModel(ctx context.Context, endpoint EndpointConfig, bearer,
 	close(flight.done)
 	catalogMu.Unlock()
 
+	return models, len(models) > 0
+}
+
+// LookupDiscoveredModel fetches (with TTL caching and in-flight deduplication)
+// the provider's model catalog and returns the entry matching modelID. Network
+// errors and unreachable endpoints degrade cleanly to (ModelInfo{}, false).
+func LookupDiscoveredModel(ctx context.Context, endpoint EndpointConfig, bearer, modelID string) (ModelInfo, bool) {
+	modelID = strings.TrimSpace(modelID)
+	if modelID == "" {
+		return ModelInfo{}, false
+	}
+	models, ok := ListDiscoveredModels(ctx, endpoint, bearer)
+	if !ok {
+		return ModelInfo{}, false
+	}
 	return findModelInfo(models, modelID)
 }
 

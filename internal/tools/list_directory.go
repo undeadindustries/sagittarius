@@ -62,7 +62,7 @@ func (t *listDirectoryTool) Execute(ctx context.Context, args map[string]any) (m
 			abs = planAbs
 			host = planHost
 			isPlanDir = true
-		} else if skillAbs, skillHost, ok := t.ws.ResolveSkillReadPath(dir, true); ok {
+		} else if skillAbs, skillHost, ok := t.ws.ResolveSkillListDirPath(dir); ok {
 			abs = skillAbs
 			host = skillHost
 		} else {
@@ -76,7 +76,7 @@ func (t *listDirectoryTool) Execute(ctx context.Context, args map[string]any) (m
 				abs = planAbs
 				host = planHost
 				isPlanDir = true
-			} else if skillAbs, skillHost, ok := t.ws.ResolveSkillReadPath(dir, true); ok {
+			} else if skillAbs, skillHost, ok := t.ws.ResolveSkillListDirPath(dir); ok {
 				abs = skillAbs
 				host = skillHost
 			} else {

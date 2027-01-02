@@ -1541,7 +1541,7 @@ async function renderMCPServersSubTab(
   sessionId: string,
   callbacks?: MCPToolsCallbacks,
 ): Promise<void> {
-  let lastScope: "global" | "project" = "project";
+  let lastScope: "global" | "project" = "global";
   let loadSeq = 0;
 
   const notify = (msg: string, isErr = false): void => {

@@ -408,7 +408,7 @@ test("workspace composer guards history isolation, double-send, completions, Esc
   assert.match(wsSrc, /if \(cursor < this\.completionReplaceFrom\)/);
   assert.match(
     wsSrc,
-    /this\.composerInput\.focus\(\{\s*preventScroll:\s*true\s*\}\);/,
+    /this\.composer\.focus\(\{\s*preventScroll:\s*true\s*\}\);/,
   );
 });
 

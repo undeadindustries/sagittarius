@@ -65,9 +65,25 @@ func TestSkillReadRootsReadOnlyAndSymlinkContainment(t *testing.T) {
 		}
 	}
 
-	// 2. list_directory succeeds on skill references dir.
-	if _, err := ld.Execute(context.Background(), map[string]any{ParamDirPath: "~/.sagittarius/skills/demo-skill/references"}); err != nil {
-		t.Fatalf("list_directory on skill references failed: %v", err)
+	// 2. list_directory succeeds on skill references dir AND the top-level
+	// skills root itself (both tilde and absolute), while parent ~/.sagittarius
+	// remains blocked and grep_search/read_file on the skills root stay blocked.
+	for _, dir := range []string{
+		"~/.sagittarius/skills/demo-skill/references",
+		"~/.sagittarius/skills",
+		skillsRoot,
+	} {
+		if _, err := ld.Execute(context.Background(), map[string]any{ParamDirPath: dir}); err != nil {
+			t.Fatalf("list_directory(%q) failed: %v", dir, err)
+		}
+	}
+	for _, forbiddenDir := range []string{sagHome, "~/.sagittarius"} {
+		if _, err := ld.Execute(context.Background(), map[string]any{ParamDirPath: forbiddenDir}); err == nil {
+			t.Errorf("list_directory MUST reject global dir root %q", forbiddenDir)
+		}
+	}
+	if _, _, ok := ws.ResolveSkillReadPath(skillsRoot, true); ok {
+		t.Error("ResolveSkillReadPath MUST NOT allow skills root itself (grep_search stays scoped to skill subdirs)")
 	}
 
 	// 3. write_file and edit MUST fail on skill paths (read-only invariant).

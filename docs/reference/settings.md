@@ -204,10 +204,10 @@ single up-front prompt.
 | Key | Type | Default | Purpose |
 |-----|------|---------|---------|
 | `searchEnabled` | bool | `true` | Enable the built-in `google_web_search` tool. |
-| `searchBackend` | string | `auto` | Backend for `google_web_search`: `auto` (Gemini -> Brave -> DuckDuckGo), `gemini`, `brave`, or `duckduckgo`. |
+| `searchBackend` | string | `auto` | Backend for `google_web_search`: `auto` (cascades `Gemini -> Brave -> DuckDuckGo`, falling through on runtime errors), `gemini`, `brave`, or `duckduckgo`. |
 | `fetchEnabled` | bool | `true` | Enable the built-in `web_fetch` tool. |
 | `directWebFetch` | bool | `false` | Return raw converted page text from `web_fetch` without LLM summarization. |
-| `utilityModel` | string | empty | Optional Gemini model override for web utility calls. |
+| `utilityModel` | string | empty | Optional Gemini model override for web utility calls. When empty, Sagittarius automatically discovers and selects the cheapest grounding-capable Gemini model (`flash-lite` -> `flash`/`helium` -> `hydrogen` -> `neon`/`pro` -> `carbon`/`argon`) with automatic failover on 404 or unsupported-tool errors. |
 | `maxFetchBytes` | int | `256000` | Per-request download cap in bytes for Go HTTP `web_fetch`. |
 
 ### Goal evaluator (`sagittarius.goal.*`)

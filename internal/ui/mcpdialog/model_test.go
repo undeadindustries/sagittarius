@@ -507,6 +507,24 @@ func TestAddAndEditForceGlobalScopeWhenProjectUnavailable(t *testing.T) {
 	}
 }
 
+func TestAddDefaultsToGlobalScopeWhenProjectAvailable(t *testing.T) {
+	deps := newFake()
+	deps.project = true
+
+	m := newModel(deps).SetSize(80, 24)
+	if m.scopeSel.EffectiveScope() != config.ScopeGlobal || m.scopeSel.Disabled {
+		t.Fatalf("initial scopeSel = %+v, want enabled ScopeGlobal", m.scopeSel)
+	}
+
+	m, _ = m.Update(keyRunes("a"))
+	if m.scopeSel.EffectiveScope() != config.ScopeGlobal {
+		t.Fatalf("add scope = %v, want ScopeGlobal", m.scopeSel.EffectiveScope())
+	}
+	if !containsField(m.fields, fRunsOn) {
+		t.Fatalf("global stdio add form should include fRunsOn field, got %v", m.fields)
+	}
+}
+
 func containsField(fields []fieldID, id fieldID) bool {
 	return slices.Contains(fields, id)
 }

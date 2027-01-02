@@ -97,7 +97,14 @@ func listSettings(docs *config.Documents, scope config.SettingScope) []settingsd
 			GlobalOnly:   desc.GlobalOnly,
 			Surface:      desc.Surface,
 		}
-		if desc.Kind == settingsdialog.KindHeader || desc.Kind == settingsdialog.KindSecret {
+		if desc.Kind == settingsdialog.KindHeader {
+			entries = append(entries, entry)
+			continue
+		}
+		if desc.Kind == settingsdialog.KindSecret {
+			if desc.GlobalOnly && scope == config.ScopeProject {
+				entry.ReadOnly = true
+			}
 			entries = append(entries, entry)
 			continue
 		}

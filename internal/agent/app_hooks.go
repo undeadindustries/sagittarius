@@ -147,8 +147,33 @@ func (h *appHooks) SetProviderAPIKey(ctx context.Context, providerID, apiKey str
 	}
 	if h.app != nil {
 		h.app.credCache.invalidateProvider(providerID)
+		provider.InvalidateCatalogCache(providerID)
+		h.app.refreshWebUtilityClientForProvider(providerID)
 	}
 	return nil
+}
+
+// refreshWebUtilityClientForProvider drops a cached GeminiUtilityClient and
+// rebuilds the live tool registry when a Gemini/Vertex/Enterprise credential
+// changes mid-session so web tools immediately observe the new key.
+func (a *App) refreshWebUtilityClientForProvider(providerID string) {
+	if a == nil || a.runtime == nil || a.runtime.Catalog == nil {
+		return
+	}
+	norm := config.NormalizeProviderID(providerID)
+	switch norm {
+	case string(config.BuiltInGeminiAPIKey),
+		string(config.BuiltInGeminiVertex),
+		string(config.BuiltInGeminiEnterprise):
+	default:
+		return
+	}
+	a.runtime.Catalog.InvalidateWebUtilityClient()
+	if a.runner != nil && a.runtime.Catalog.needsWebUtilityClient() {
+		if err := a.rebuildToolRegistry(); err != nil {
+			slog.Warn("rebuild tool registry after provider credential change", "provider", norm, "error", err)
+		}
+	}
 }
 
 func (h *appHooks) ReloadMCP(ctx context.Context) (string, error) {

@@ -218,7 +218,7 @@ func New(ctx context.Context, deps Deps) (Model, tea.Cmd) {
 		th:       theme.Default(),
 		screen:   screenList,
 		spin:     newDialogSpinner(theme.Default()),
-		scopeSel: scopedialog.NewScopeSelectorFor(config.ScopeProject, deps.ProjectAvailable()),
+		scopeSel: scopedialog.NewScopeSelectorFor(config.ScopeGlobal, deps.ProjectAvailable()),
 	}
 	m.servers = deps.ListServersNoKeychain()
 	cmd := m.scheduleRefresh()
@@ -736,8 +736,9 @@ func (m *Model) startAdd() {
 	m.fieldCursor = 0
 	m.errMsg = ""
 	m.info = ""
-	// Default new servers to project scope when a project tier is available.
-	m.scopeSel = m.scopeSel.WithScope(config.ScopeProject)
+	// Default new servers to global scope (matching /settings); users can
+	// switch to project scope when adding a repo-specific server.
+	m.scopeSel = m.scopeSel.WithScope(config.ScopeGlobal)
 	m.rebuildFields()
 	m.screen = screenForm
 }

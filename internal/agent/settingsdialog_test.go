@@ -633,6 +633,43 @@ func TestCatalogRefreshDetectsWebSearchBackendChange(t *testing.T) {
 	if cat.needsWebUtilityClient() {
 		t.Fatal("needsWebUtilityClient should be false when searchBackend=brave and webFetch=false")
 	}
+
+	// Updating sagittarius.web.utilityModel mid-session must report a change
+	// and invalidate any cached utility client so no restart is needed.
+	cat.webUtilityBuilt = true
+	changed = cat.RefreshBuiltinToggles(&config.Settings{
+		Sagittarius: &config.SagittariusSettings{
+			Web: &config.SagittariusWebConfig{
+				SearchBackend: "brave",
+				FetchEnabled:  new(false),
+				UtilityModel:  "gemini-3.5-flash-lite",
+			},
+		},
+	})
+	if !changed {
+		t.Fatal("RefreshBuiltinToggles did not detect utilityModel change")
+	}
+	if cat.webUtilityModel != "gemini-3.5-flash-lite" {
+		t.Fatalf("webUtilityModel = %q, want gemini-3.5-flash-lite", cat.webUtilityModel)
+	}
+	if cat.webUtilityBuilt {
+		t.Fatal("webUtilityBuilt should be invalidated when utilityModel changes")
+	}
+}
+
+func TestBraveSecretIsReadOnlyInProjectScope(t *testing.T) {
+	docs := loadEmptyDocs(t)
+	globalEntry := mustEntry(t, listSettings(docs, config.ScopeGlobal), config.BraveAPIKeySettingKey)
+	if !globalEntry.GlobalOnly {
+		t.Fatal("secrets.braveApiKey GlobalOnly = false, want true")
+	}
+	if globalEntry.ReadOnly {
+		t.Fatal("secrets.braveApiKey should remain editable in Global scope")
+	}
+	projectEntry := mustEntry(t, listSettings(docs, config.ScopeProject), config.BraveAPIKeySettingKey)
+	if !projectEntry.ReadOnly {
+		t.Fatal("secrets.braveApiKey should be ReadOnly in Project scope")
+	}
 }
 
 func loadEmptyDocs(t *testing.T) *config.Documents {

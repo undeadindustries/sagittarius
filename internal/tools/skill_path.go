@@ -57,6 +57,60 @@ func (w *Workspace) ResolveSkillReadPath(rawPath string, allowDir bool) (absPath
 	return "", nil, false
 }
 
+// ResolveSkillListDirPath allows list_directory to inspect either a skill
+// subdirectory (via ResolveSkillReadPath) or the top-level SkillReadRoot
+// directory itself (such as <globalDir>/skills or ~/.agents/skills). It is
+// intentionally separate from ResolveSkillReadPath so read_file and
+// grep_search remain strictly scoped to validated skill subdirectories while
+// parent directories like <globalDir> itself stay blocked.
+func (w *Workspace) ResolveSkillListDirPath(rawPath string) (absPath string, host Host, ok bool) {
+	if abs, h, matched := w.ResolveSkillReadPath(rawPath, true); matched {
+		return abs, h, true
+	}
+	if w == nil {
+		return "", nil, false
+	}
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" || validatePathString(trimmed) != nil || hasDotDotSegment(trimmed) {
+		return "", nil, false
+	}
+	for _, root := range w.SkillReadRoots() {
+		h := root.Host
+		if h == nil {
+			h = LocalHost{}
+		}
+		posix := HostTargetOS(h) != targetOSWindows
+		if !posix && validateWindowsPath(trimmed) != nil {
+			continue
+		}
+		cand, okCand := expandSkillReadInput(trimmed, h, posix)
+		if !okCand {
+			continue
+		}
+		cleanRoot := cleanForOS(posix, root.Dir)
+		realRoot, err := resolveExistingPrefixForOS(h, cleanRoot, posix)
+		if err != nil {
+			continue
+		}
+		if samePathForOS(posix, cand, cleanRoot) || samePathForOS(posix, cand, realRoot) {
+			info, statErr := h.Stat(realRoot)
+			if statErr == nil && info.IsDir() {
+				return realRoot, h, true
+			}
+		}
+	}
+	return "", nil, false
+}
+
+func samePathForOS(posix bool, a, b string) bool {
+	ca := cleanForOS(posix, a)
+	cb := cleanForOS(posix, b)
+	if posix {
+		return ca == cb
+	}
+	return strings.EqualFold(ca, cb)
+}
+
 func expandSkillReadInput(trimmed string, h Host, posix bool) (string, bool) {
 	if strings.HasPrefix(trimmed, "~/") || strings.HasPrefix(trimmed, `~\`) {
 		if _, isLocal := h.(LocalHost); !isLocal {

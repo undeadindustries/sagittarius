@@ -515,6 +515,7 @@ func (d *providerDialogDeps) SetAPIKey(ctx context.Context, id, key string) erro
 	}
 	d.credCache().invalidateProvider(id)
 	provider.InvalidateCatalogCache(id)
+	d.app.refreshWebUtilityClientForProvider(id)
 	if d.ActiveProviderID() == config.NormalizeProviderID(id) {
 		_, _, err := d.app.deps.Hooks.RebuildRunner(ctx)
 		return err
@@ -556,6 +557,7 @@ func (d *providerDialogDeps) RemoveCustomProvider(ctx context.Context, id string
 	_ = credentials.DeleteProviderAPIKey(ctx, id)
 	d.credCache().invalidateProvider(id)
 	provider.InvalidateCatalogCache(id)
+	d.app.refreshWebUtilityClientForProvider(id)
 
 	if !wasActive {
 		return nil

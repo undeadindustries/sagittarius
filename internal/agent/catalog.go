@@ -17,30 +17,33 @@ import (
 
 // Catalog assembles built-in, MCP, and skill tools into one registry.
 type Catalog struct {
-	ws                   *tools.Workspace
-	mcp                  *mcp.Manager
-	skills               *skills.Manager
-	extensions           *extensions.Loader
-	settings             *config.Settings
-	bgMgr                *bgproc.Manager
-	allowFix             bool
-	researchSubagents    bool
-	codingSubagents      bool
-	editEnabled          bool
-	symbolsEnabled       bool
-	symbolsPreferGopls   bool
-	webSearchEnabled     bool
-	webSearchBackend     config.WebSearchBackend
-	webFetchEnabled      bool
-	webDirectFetch       bool
-	webMaxFetchBytes     int
-	webUtilityClientOnce sync.Once
-	webUtilityClient     *provider.GeminiUtilityClient
-	spillDir             string
-	scriptToolEnabled    bool
-	scratchpadEnabled    bool
-	skillsEnabled        bool
-	isolated             bool
+	ws                 *tools.Workspace
+	mcp                *mcp.Manager
+	skills             *skills.Manager
+	extensions         *extensions.Loader
+	settings           *config.Settings
+	bgMgr              *bgproc.Manager
+	allowFix           bool
+	researchSubagents  bool
+	codingSubagents    bool
+	editEnabled        bool
+	symbolsEnabled     bool
+	symbolsPreferGopls bool
+	webSearchEnabled   bool
+	webSearchBackend   config.WebSearchBackend
+	webFetchEnabled    bool
+	webDirectFetch     bool
+	webMaxFetchBytes   int
+	webUtilityModel    string
+	webUtilityMu       sync.Mutex
+	webUtilityGen      uint64
+	webUtilityBuilt    bool
+	webUtilityClient   *provider.GeminiUtilityClient
+	spillDir           string
+	scriptToolEnabled  bool
+	scratchpadEnabled  bool
+	skillsEnabled      bool
+	isolated           bool
 }
 
 // CatalogConfig configures tool catalog assembly.
@@ -139,6 +142,7 @@ func NewCatalog(cfg CatalogConfig) (*Catalog, error) {
 		webFetchEnabled:    cfg.WebFetchEnabled,
 		webDirectFetch:     directFetch,
 		webMaxFetchBytes:   config.WebMaxFetchBytes(cfg.Settings, nil, directFetch),
+		webUtilityModel:    config.WebUtilityModel(cfg.Settings, nil),
 		spillDir:           cfg.SpillDir,
 		scriptToolEnabled:  cfg.ScriptToolEnabled,
 		scratchpadEnabled:  cfg.ScratchpadEnabled,
@@ -180,6 +184,7 @@ type builtinToggles struct {
 	webFetchEnabled    bool
 	webDirectFetch     bool
 	webMaxFetchBytes   int
+	webUtilityModel    string
 	scriptToolEnabled  bool
 	scratchpadEnabled  bool
 	skillsEnabled      bool
@@ -199,6 +204,7 @@ func (c *Catalog) resolveToggles(s *config.Settings) builtinToggles {
 		webFetchEnabled:    config.WebFetchEnabled(s, nil),
 		webDirectFetch:     directFetch,
 		webMaxFetchBytes:   config.WebMaxFetchBytes(s, nil, directFetch),
+		webUtilityModel:    config.WebUtilityModel(s, nil),
 		scriptToolEnabled:  config.ScriptToolEnabled(s, nil),
 		scratchpadEnabled:  config.ScratchpadEnabled(s, nil),
 		skillsEnabled:      config.SkillsEnabled(s, nil),
@@ -218,6 +224,7 @@ func (c *Catalog) toggles() builtinToggles {
 		webFetchEnabled:    c.webFetchEnabled,
 		webDirectFetch:     c.webDirectFetch,
 		webMaxFetchBytes:   c.webMaxFetchBytes,
+		webUtilityModel:    c.webUtilityModel,
 		scriptToolEnabled:  c.scriptToolEnabled,
 		scratchpadEnabled:  c.scratchpadEnabled,
 		skillsEnabled:      c.skillsEnabled,
@@ -231,31 +238,64 @@ func (c *Catalog) applyToggles(t builtinToggles) {
 	c.editEnabled = t.editEnabled
 	c.symbolsEnabled = t.symbolsEnabled
 	c.symbolsPreferGopls = t.symbolsPreferGopls
+	utilityModelChanged := c.webUtilityModel != t.webUtilityModel
 	c.webSearchEnabled = t.webSearchEnabled
 	c.webSearchBackend = t.webSearchBackend
 	c.webFetchEnabled = t.webFetchEnabled
 	c.webDirectFetch = t.webDirectFetch
 	c.webMaxFetchBytes = t.webMaxFetchBytes
+	c.webUtilityModel = t.webUtilityModel
 	c.scriptToolEnabled = t.scriptToolEnabled
 	c.scratchpadEnabled = t.scratchpadEnabled
 	c.skillsEnabled = t.skillsEnabled
 	c.skills.SetEnabled(t.skillsEnabled)
+	if utilityModelChanged {
+		c.InvalidateWebUtilityClient()
+	}
+}
+
+// InvalidateWebUtilityClient drops any cached GeminiUtilityClient so the next
+// registry build picks up newly saved credentials or sagittarius.web.utilityModel
+// changes without restarting the session.
+func (c *Catalog) InvalidateWebUtilityClient() {
+	if c == nil {
+		return
+	}
+	c.webUtilityMu.Lock()
+	c.webUtilityGen++
+	c.webUtilityBuilt = false
+	c.webUtilityClient = nil
+	c.webUtilityMu.Unlock()
 }
 
 func (c *Catalog) getWebUtilityClient() *provider.GeminiUtilityClient {
 	if !c.webSearchEnabled && !c.webFetchEnabled {
 		return nil
 	}
-	c.webUtilityClientOnce.Do(func() {
-		client, err := provider.NewWebUtilityClient(context.Background(), c.settings,
-			config.WebUtilityModel(c.settings, nil))
-		if err != nil {
-			slog.Debug("web tools: gemini utility client unavailable", "error", err)
-			return
-		}
+	c.webUtilityMu.Lock()
+	if c.webUtilityBuilt {
+		cached := c.webUtilityClient
+		c.webUtilityMu.Unlock()
+		return cached
+	}
+	gen := c.webUtilityGen
+	settings := c.settings
+	model := c.webUtilityModel
+	c.webUtilityMu.Unlock()
+
+	client, err := provider.NewWebUtilityClient(context.Background(), settings, model)
+	if err != nil {
+		slog.Debug("web tools: gemini utility client unavailable", "error", err)
+		client = nil
+	}
+
+	c.webUtilityMu.Lock()
+	if c.webUtilityGen == gen {
 		c.webUtilityClient = client
-	})
-	return c.webUtilityClient
+		c.webUtilityBuilt = true
+	}
+	c.webUtilityMu.Unlock()
+	return client
 }
 
 func (c *Catalog) needsWebUtilityClient() bool {

@@ -9,6 +9,7 @@ import {
 import { utf8ByteLength } from "./hot_exit_model.ts";
 import type { PlanCardStatus } from "./plan_card.ts";
 import { encodeComposerDraftText, type ComposerSlashChip } from "./slash_chips_model.ts";
+import { encodeInlineComposerDraft, type InlineChipSpan } from "./composer_inline_model.ts";
 import { normalizeOpPath } from "./slashops.ts";
 import type { SessionViewState, TranscriptItem } from "./state.ts";
 import type {
@@ -395,11 +396,15 @@ export function buildComposerDraftRecord(
   rawQueue: readonly string[],
   savedAt: string,
   rawChips: readonly ComposerSlashChip[] = [],
+  inlineSpans?: readonly InlineChipSpan[],
 ): { kind: "empty" } | { kind: "oversize" } | { kind: "record"; record: ComposerDraftRecord } {
   const queue = rawQueue
     .filter((t) => t.length > 0)
     .slice(0, MAX_COMPOSER_DRAFT_QUEUE_ITEMS);
-  const encodedText = encodeComposerDraftText(text, rawChips);
+  const encodedText =
+    inlineSpans !== undefined
+      ? encodeInlineComposerDraft(text, inlineSpans)
+      : encodeComposerDraftText(text, rawChips);
   if (encodedText === "" && queue.length === 0) {
     return { kind: "empty" };
   }

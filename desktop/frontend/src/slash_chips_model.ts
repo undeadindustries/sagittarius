@@ -971,7 +971,8 @@ const VALID_SLASH_ICON_KINDS = new Set<SlashIconKind>([
 
 const VALID_MODE_TARGETS = new Set<ModeTarget>(["plan", "ask", "debug", "agent", "team-lead"]);
 
-function parseDraftChip(raw: unknown): ComposerSlashChip | null {
+/** Validates an untrusted JSON object as a `ComposerSlashChip`, or returns null. */
+export function parseDraftChip(raw: unknown): ComposerSlashChip | null {
   if (!raw || typeof raw !== "object") return null;
   const obj = raw as Record<string, unknown>;
   const id = typeof obj.id === "string" ? obj.id : "";
