@@ -508,25 +508,30 @@ func (s *Server) hostInfoPayload(ctx context.Context) (protocol.HostInfoPayload,
 	if home == "" {
 		home = info.Home
 	}
+	globalDir := s.sandbox.globalDir
+	if globalDir == "" && home != "" {
+		globalDir = filepath.Join(home, ".sagittarius")
+	}
 	tempDir := s.sandbox.tempDir
 	if tempDir == "" {
-		if home != "" {
-			tempDir = filepath.Join(home, ".sagittarius", "tmp")
+		if globalDir != "" {
+			tempDir = filepath.Join(globalDir, "tmp")
 		} else {
 			tempDir = os.TempDir()
 		}
 	}
 	return protocol.HostInfoPayload{
-		OS:       runtime.GOOS,
-		Arch:     runtime.GOARCH,
-		Hostname: info.Hostname,
-		Shell:    info.Shell,
-		Home:     home,
-		TempDir:  tempDir,
-		User:     info.User,
-		Root:     s.sandbox.wsRoot,
-		HasGit:   info.HasGit,
-		HasRg:    info.HasRg,
+		OS:        runtime.GOOS,
+		Arch:      runtime.GOARCH,
+		Hostname:  info.Hostname,
+		Shell:     info.Shell,
+		Home:      home,
+		GlobalDir: globalDir,
+		TempDir:   tempDir,
+		User:      info.User,
+		Root:      s.sandbox.wsRoot,
+		HasGit:    info.HasGit,
+		HasRg:     info.HasRg,
 	}, nil
 }
 

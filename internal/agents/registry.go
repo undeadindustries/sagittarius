@@ -87,6 +87,8 @@ func (r *Registry) Reload(ctx context.Context, extensionAgents []Definition) (Re
 	var collected []Definition
 	var errors []string
 
+	// Ascending precedence (last wins): extensions < user < project.
+	collected = append(collected, extensionAgents...)
 	if homeAgents, err := userAgentsDir(); err == nil {
 		agents, loadErrs := LoadFromDirectory(homeAgents)
 		collected = append(collected, agents...)
@@ -102,16 +104,27 @@ func (r *Registry) Reload(ctx context.Context, extensionAgents []Definition) (Re
 			errors = append(errors, e.Error())
 		}
 	}
-	collected = append(collected, extensionAgents...)
 
-	byName := make(map[string]Definition)
+	byKey := make(map[string]Definition)
 	for _, agent := range collected {
-		byName[agent.Name] = agent
+		key := strings.ToLower(strings.TrimSpace(agent.Name))
+		if key == "" {
+			continue
+		}
+		byKey[key] = agent
 	}
-	r.agents = make([]Definition, 0, len(byName))
-	for _, agent := range byName {
+	r.agents = make([]Definition, 0, len(byKey))
+	for _, agent := range byKey {
 		r.agents = append(r.agents, agent)
 	}
+	sort.Slice(r.agents, func(i, j int) bool {
+		li := strings.ToLower(r.agents[i].Name)
+		lj := strings.ToLower(r.agents[j].Name)
+		if li != lj {
+			return li < lj
+		}
+		return r.agents[i].Name < r.agents[j].Name
+	})
 
 	summary := ReloadSummary{
 		TotalLoaded: len(r.agents),

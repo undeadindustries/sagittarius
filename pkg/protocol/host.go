@@ -33,17 +33,18 @@ type HostPolicy struct {
 
 // HostInfoPayload describes the remote host OS, user home, and tool presence.
 type HostInfoPayload struct {
-	OS       string `json:"os"`
-	Arch     string `json:"arch"`
-	Kernel   string `json:"kernel,omitempty"`
-	Hostname string `json:"hostname,omitempty"`
-	Shell    string `json:"shell,omitempty"`
-	Home     string `json:"home,omitempty"`
-	TempDir  string `json:"tempDir,omitempty"`
-	User     string `json:"user,omitempty"`
-	Root     string `json:"root,omitempty"`
-	HasGit   bool   `json:"hasGit,omitempty"`
-	HasRg    bool   `json:"hasRg,omitempty"`
+	OS        string `json:"os"`
+	Arch      string `json:"arch"`
+	Kernel    string `json:"kernel,omitempty"`
+	Hostname  string `json:"hostname,omitempty"`
+	Shell     string `json:"shell,omitempty"`
+	Home      string `json:"home,omitempty"`
+	GlobalDir string `json:"globalDir,omitempty"`
+	TempDir   string `json:"tempDir,omitempty"`
+	User      string `json:"user,omitempty"`
+	Root      string `json:"root,omitempty"`
+	HasGit    bool   `json:"hasGit,omitempty"`
+	HasRg     bool   `json:"hasRg,omitempty"`
 }
 
 // HostInitializeParams opens a ToolHost session on `sagittarius proxy`.

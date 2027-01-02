@@ -38,6 +38,9 @@ type Definition struct {
 	// user/global directories so resource listings and remote script sync know
 	// which filesystem owns Location.
 	ProjectScoped bool
+	// OverriddenLocations records lower-precedence skill locations shadowed by
+	// this skill when multiple tiers define the same case-insensitive name.
+	OverriddenLocations []string
 }
 
 var frontmatterRegex = regexp.MustCompile(`(?s)^---\r?\n(.*?)\r?\n---(?:\r?\n(.*))?$`)

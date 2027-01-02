@@ -58,24 +58,30 @@ func (t *listDirectoryTool) Execute(ctx context.Context, args map[string]any) (m
 	trimmedDir := strings.TrimSpace(dir)
 	var abs string
 	if strings.HasPrefix(trimmedDir, "~/") || strings.HasPrefix(trimmedDir, `~\`) {
-		planAbs, planHost, ok := t.ws.ResolvePlanDirForRead(dir)
-		if !ok {
+		if planAbs, planHost, ok := t.ws.ResolvePlanDirForRead(dir); ok {
+			abs = planAbs
+			host = planHost
+			isPlanDir = true
+		} else if skillAbs, skillHost, ok := t.ws.ResolveSkillReadPath(dir, true); ok {
+			abs = skillAbs
+			host = skillHost
+		} else {
 			return nil, fmt.Errorf("path %q is outside the trusted workspace", dir)
 		}
-		abs = planAbs
-		host = planHost
-		isPlanDir = true
 	} else {
 		var rErr error
 		abs, rErr = t.ws.ResolvePath(dir)
 		if rErr != nil {
-			planAbs, planHost, ok := t.ws.ResolvePlanDirForRead(dir)
-			if !ok {
+			if planAbs, planHost, ok := t.ws.ResolvePlanDirForRead(dir); ok {
+				abs = planAbs
+				host = planHost
+				isPlanDir = true
+			} else if skillAbs, skillHost, ok := t.ws.ResolveSkillReadPath(dir, true); ok {
+				abs = skillAbs
+				host = skillHost
+			} else {
 				return nil, rErr
 			}
-			abs = planAbs
-			host = planHost
-			isPlanDir = true
 		}
 	}
 	entries, err := host.ReadDir(abs)

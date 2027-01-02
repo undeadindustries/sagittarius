@@ -461,3 +461,67 @@ test("applySnapshotToSession preserves active turn elapsed timer across chat swi
   assert.equal(formatTurnElapsedSec(125), "2m 5s");
   assert.equal(formatTurnElapsedSec(3900), "1h 05m");
 });
+
+test("applySnapshotToSession hydrates running tools as running and updates them in place on tool_output/tool_result", () => {
+  const handle = {
+    sessionId: "sess-running-tool",
+    root: "/tmp/proj",
+    workspaceKey: "/tmp/proj",
+    title: "Running tool test",
+    status: {},
+  };
+  const state = applySnapshotToSession(undefined, {
+    session: handle,
+    latestSeq: 10,
+    activeTurn: "turn-1",
+    transcript: [
+      { role: "user", text: "Check files", turn: 1 },
+      {
+        role: "tool",
+        text: "read_file",
+        turn: 1,
+        tool: { id: "c1", name: "read_file", summary: "a.go", status: "done", resultPreview: "ok" },
+      },
+      {
+        role: "tool",
+        text: "team_send",
+        turn: 1,
+        tool: { id: "c2", name: "team_send", summary: "lead-coder", status: "running", resultPreview: "working..." },
+      },
+    ],
+  });
+
+  const tools = state.items.filter((it) => it.kind === "tool");
+  assert.equal(tools.length, 2);
+  assert.equal(tools[0].tool.state, "done");
+  assert.equal(tools[0].tool.resultText, "ok");
+  assert.equal(tools[1].tool.state, "running");
+  assert.equal(tools[1].tool.output, "working...");
+  assert.equal(tools[1].tool.resultText, "");
+
+  // Live tool_output and tool_result update the existing running card without duplicating it.
+  applyDaemonEvent(state, {
+    seq: 11,
+    sessionId: handle.sessionId,
+    turnId: "turn-1",
+    type: "tool_output",
+    toolCallId: "c2",
+    toolName: "team_send",
+    text: " almost done",
+  });
+  assert.equal(tools[1].tool.output, "working... almost done");
+
+  applyDaemonEvent(state, {
+    seq: 12,
+    sessionId: handle.sessionId,
+    turnId: "turn-1",
+    type: "tool_result",
+    toolCallId: "c2",
+    toolName: "team_send",
+    text: "member finished",
+    isError: false,
+  });
+  assert.equal(state.items.filter((it) => it.kind === "tool").length, 2);
+  assert.equal(tools[1].tool.state, "done");
+  assert.equal(tools[1].tool.resultText, "member finished");
+});

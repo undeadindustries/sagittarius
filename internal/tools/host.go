@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/undeadindustries/sagittarius/internal/config"
 	"github.com/undeadindustries/sagittarius/internal/symbols"
 )
 
@@ -61,18 +62,19 @@ type PTYResizer interface {
 // tool presence of a Host. It drives prompt environment rendering, toolkit
 // scans, and host-side temp/spill path selection without probing local globals.
 type HostInfo struct {
-	OS       string
-	Arch     string
-	Kernel   string
-	Hostname string
-	Shell    string
-	Home     string
-	TempDir  string
-	User     string
-	HasGit   bool
-	HasRg    bool
-	IsRemote bool
-	HostID   string
+	OS        string
+	Arch      string
+	Kernel    string
+	Hostname  string
+	Shell     string
+	Home      string
+	GlobalDir string
+	TempDir   string
+	User      string
+	HasGit    bool
+	HasRg     bool
+	IsRemote  bool
+	HostID    string
 }
 
 // RangeReader is an optional Host capability for reading a bounded byte prefix
@@ -202,16 +204,18 @@ func (h LocalHost) Info(ctx context.Context) (HostInfo, error) {
 	}
 	_, gitErr := h.LookPath(env, "git")
 	_, rgErr := h.LookPath(env, "rg")
+	globalDir, _ := config.ResolveSagittariusDir()
 	return HostInfo{
-		OS:       runtime.GOOS,
-		Arch:     runtime.GOARCH,
-		Hostname: hostname,
-		Shell:    shell,
-		Home:     home,
-		TempDir:  os.TempDir(),
-		User:     username,
-		HasGit:   gitErr == nil,
-		HasRg:    rgErr == nil,
+		OS:        runtime.GOOS,
+		Arch:      runtime.GOARCH,
+		Hostname:  hostname,
+		Shell:     shell,
+		Home:      home,
+		GlobalDir: globalDir,
+		TempDir:   os.TempDir(),
+		User:      username,
+		HasGit:    gitErr == nil,
+		HasRg:     rgErr == nil,
 	}, nil
 }
 

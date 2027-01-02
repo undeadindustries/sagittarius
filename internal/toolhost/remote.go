@@ -351,18 +351,19 @@ func (h *RemoteHost) Info(_ context.Context) (tools.HostInfo, error) {
 		hostID = ""
 	}
 	return tools.HostInfo{
-		OS:       h.initInfo.OS,
-		Arch:     h.initInfo.Arch,
-		Kernel:   h.initInfo.Kernel,
-		Hostname: h.initInfo.Hostname,
-		Shell:    h.initInfo.Shell,
-		Home:     h.initInfo.Home,
-		TempDir:  h.initInfo.TempDir,
-		User:     h.initInfo.User,
-		HasGit:   h.initInfo.HasGit,
-		HasRg:    h.initInfo.HasRg,
-		IsRemote: isRemote,
-		HostID:   hostID,
+		OS:        h.initInfo.OS,
+		Arch:      h.initInfo.Arch,
+		Kernel:    h.initInfo.Kernel,
+		Hostname:  h.initInfo.Hostname,
+		Shell:     h.initInfo.Shell,
+		Home:      h.initInfo.Home,
+		GlobalDir: h.initInfo.GlobalDir,
+		TempDir:   h.initInfo.TempDir,
+		User:      h.initInfo.User,
+		HasGit:    h.initInfo.HasGit,
+		HasRg:     h.initInfo.HasRg,
+		IsRemote:  isRemote,
+		HostID:    hostID,
 	}, nil
 }
 

@@ -32,9 +32,11 @@ const (
 	displayTruncatedSuffix = "\n\n… [display truncated; full text preserved on disk]"
 	// previewTruncatedSuffix marks a capped tool result preview.
 	previewTruncatedSuffix = "\n… [output truncated]"
-	// toolStatusDone and toolStatusError are TranscriptTool.Status values.
-	toolStatusDone  = "done"
-	toolStatusError = "error"
+	// toolStatusRunning, toolStatusDone, and toolStatusError are
+	// TranscriptTool.Status values.
+	toolStatusRunning = "running"
+	toolStatusDone    = "done"
+	toolStatusError   = "error"
 	// noToolResultText fills a card whose call never recorded a response
 	// (the turn was cancelled or the process died mid-call).
 	noToolResultText = "No result was recorded for this call."
@@ -528,6 +530,77 @@ func historicalTool(fc *session.FunctionCallPart, res historicalToolResult, foun
 	}
 	t.ResultPreview = text
 	return t
+}
+
+// activeToolSnapshot captures the live state of one tool call during the
+// currently executing turn so session/snapshot can display in-flight tools as
+// "running" and already-completed tools in an in-flight batch with their real
+// outcome before RecordFunctionResponses flushes the batch to JSONL.
+type activeToolSnapshot struct {
+	status    string // toolStatusRunning | toolStatusDone | toolStatusError
+	preview   string
+	truncated bool
+	exitCode  *int
+}
+
+// overlayActiveTurnTools patches a shallow copy of entries when a turn is
+// actively running so tool calls whose FunctionResponse has not yet flushed to
+// the session JSONL are never mislabeled as failed ("No result was recorded for
+// this call."). Callers must pass a fresh entries slice (such as sliceBefore's
+// return value); any modified *protocol.TranscriptTool is cloned so cached
+// transcript pages remain immutable.
+func overlayActiveTurnTools(
+	entries []protocol.TranscriptEntry,
+	activeTurn string,
+	activeTools map[string]activeToolSnapshot,
+) {
+	if activeTurn == "" || len(entries) == 0 {
+		return
+	}
+
+	// Locate the trailing contiguous run of tool cards at the end of the
+	// transcript (the currently executing model tool batch). Tool calls in
+	// earlier turns that genuinely lacked a response stay marked error.
+	trailingBatchStart := len(entries)
+	for i := len(entries) - 1; i >= 0; i-- {
+		if entries[i].Role != "tool" {
+			break
+		}
+		trailingBatchStart = i
+	}
+
+	for i := range entries {
+		t := entries[i].Tool
+		if entries[i].Role != "tool" || t == nil {
+			continue
+		}
+		// Only overlay calls that lacked a persisted FunctionResponse in JSONL.
+		if t.Status != toolStatusError || t.ResultPreview != noToolResultText {
+			continue
+		}
+		if snap, ok := activeTools[t.ID]; ok {
+			toolCopy := *t
+			toolCopy.Status = snap.status
+			toolCopy.ResultPreview = snap.preview
+			toolCopy.Truncated = snap.truncated
+			if snap.exitCode != nil {
+				ec := *snap.exitCode
+				toolCopy.ExitCode = &ec
+			} else {
+				toolCopy.ExitCode = nil
+			}
+			entries[i].Tool = &toolCopy
+			continue
+		}
+		if i >= trailingBatchStart {
+			toolCopy := *t
+			toolCopy.Status = toolStatusRunning
+			toolCopy.ResultPreview = ""
+			toolCopy.Truncated = false
+			toolCopy.ExitCode = nil
+			entries[i].Tool = &toolCopy
+		}
+	}
 }
 
 // toolArgSummary picks the most identifying argument as a one-line label.

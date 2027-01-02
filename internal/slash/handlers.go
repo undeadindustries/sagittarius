@@ -914,7 +914,11 @@ func handleSkillsList(ctx *Context) Result {
 	}
 	lines := []string{"Discovered skills:"}
 	for _, skill := range skillsList {
-		lines = append(lines, fmt.Sprintf("  %s — %s", skill.Name, skill.Description))
+		line := fmt.Sprintf("  %s — %s", skill.Name, skill.Description)
+		if len(skill.OverriddenLocations) > 0 {
+			line += fmt.Sprintf(" (overrides: %s)", strings.Join(skill.OverriddenLocations, ", "))
+		}
+		lines = append(lines, line)
 	}
 	return InfoResult(strings.Join(lines, "\n"))
 }

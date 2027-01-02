@@ -2610,6 +2610,9 @@
         "arch": {
           "type": "string"
         },
+        "globalDir": {
+          "type": "string"
+        },
         "hasGit": {
           "type": "boolean"
         },
@@ -6924,6 +6927,12 @@
         },
         "name": {
           "type": "string"
+        },
+        "overriddenLocations": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "projectScoped": {
           "type": "boolean"

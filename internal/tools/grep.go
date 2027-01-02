@@ -104,25 +104,38 @@ func (t *grepTool) Execute(ctx context.Context, args map[string]any) (map[string
 		return nil, err
 	}
 
+	host := t.ws.Host()
 	searchPath := t.ws.Root()
 	projectDir := t.ws.ProjectDirName()
 	if dir := optionalStringArg(args, ParamDirPath); dir != "" {
-		resolved, err := t.ws.ResolvePath(dir)
-		if err != nil {
-			spillAbs, ok := resolveSpillReadPathWithHost(t.ws.Host(), dir, t.spillDir)
-			if !ok {
-				return nil, err
+		trimmedDir := strings.TrimSpace(dir)
+		if strings.HasPrefix(trimmedDir, "~/") || strings.HasPrefix(trimmedDir, `~\`) {
+			if skillAbs, skillHost, ok := t.ws.ResolveSkillReadPath(dir, true); ok {
+				searchPath = skillAbs
+				host = skillHost
+			} else {
+				return nil, fmt.Errorf("path %q is outside the trusted workspace", dir)
 			}
-			searchPath = spillAbs
 		} else {
-			if IsProtectedWritePathFor(t.ws.Root(), resolved, projectDir) {
-				return nil, fmt.Errorf("grep cannot search internal Sagittarius directory %q", dir)
+			resolved, err := t.ws.ResolvePath(dir)
+			if err != nil {
+				if spillAbs, ok := resolveSpillReadPathWithHost(t.ws.Host(), dir, t.spillDir); ok {
+					searchPath = spillAbs
+				} else if skillAbs, skillHost, ok := t.ws.ResolveSkillReadPath(dir, true); ok {
+					searchPath = skillAbs
+					host = skillHost
+				} else {
+					return nil, err
+				}
+			} else {
+				if IsProtectedWritePathFor(t.ws.Root(), resolved, projectDir) {
+					return nil, fmt.Errorf("grep cannot search internal Sagittarius directory %q", dir)
+				}
+				searchPath = resolved
 			}
-			searchPath = resolved
 		}
 	}
 
-	host := t.ws.Host()
 	env, err := host.Env(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("grep env: %w", err)

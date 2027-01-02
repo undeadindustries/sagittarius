@@ -118,8 +118,9 @@ func (m *Manager) Enabled() bool {
 	return m.enabled
 }
 
-// Discover rescans skill directories with fork precedence:
-// extensions (lowest) → user → user .agents → workspace → workspace .agents.
+// Discover rescans skill directories in ascending precedence (last wins):
+// extensions (lowest) → user .agents → user global (<globalDir>/skills) →
+// workspace .agents → workspace project (<projectDir>/skills, highest).
 func (m *Manager) Discover(ctx context.Context, extensionSkills []Definition) error {
 	_ = ctx
 	m.mu.Lock()
@@ -133,13 +134,6 @@ func (m *Manager) Discover(ctx context.Context, extensionSkills []Definition) er
 	}
 	if !m.skipUserSkills {
 		userDir, userDirErr := UserSkillsDir()
-		if userDirErr == nil {
-			if skills, err := LoadFromDir(userDir); err == nil {
-				ordered = append(ordered, skills)
-			} else {
-				slog.Warn("user skills discovery failed", "error", err)
-			}
-		}
 		if agentDir, err := UserAgentSkillsDir(); err == nil && (userDirErr != nil || !sameSkillsDir(userDir, agentDir, osFS{})) {
 			if skills, err := LoadFromDir(agentDir); err == nil {
 				ordered = append(ordered, skills)
@@ -147,15 +141,16 @@ func (m *Manager) Discover(ctx context.Context, extensionSkills []Definition) er
 				slog.Warn("user agent skills discovery failed", "error", err)
 			}
 		}
+		if userDirErr == nil {
+			if skills, err := LoadFromDir(userDir); err == nil {
+				ordered = append(ordered, skills)
+			} else {
+				slog.Warn("user skills discovery failed", "error", err)
+			}
+		}
 	}
 	if m.trusted {
 		projSkillsDir := ProjectSkillsDirFor(m.workDir, m.projectDir)
-		if skills, err := LoadFromDirWithFS(projSkillsDir, m.projectFS); err == nil {
-			markProjectScoped(skills)
-			ordered = append(ordered, skills)
-		} else {
-			slog.Warn("project skills discovery failed", "error", err)
-		}
 		agentSkillsDir := ProjectAgentSkillsDir(m.workDir)
 		if !sameSkillsDir(projSkillsDir, agentSkillsDir, m.projectFS) {
 			if skills, err := LoadFromDirWithFS(agentSkillsDir, m.projectFS); err == nil {
@@ -165,25 +160,55 @@ func (m *Manager) Discover(ctx context.Context, extensionSkills []Definition) er
 				slog.Warn("project agent skills discovery failed", "error", err)
 			}
 		}
-	}
-
-	byName := make(map[string]Definition)
-	for _, batch := range ordered {
-		for _, skill := range batch {
-			if existing, ok := byName[skill.Name]; ok && existing.Location != skill.Location {
-				slog.Warn("skill name conflict", "name", skill.Name, "overriding", skill.Location, "previous", existing.Location)
-			}
-			byName[skill.Name] = skill
+		if skills, err := LoadFromDirWithFS(projSkillsDir, m.projectFS); err == nil {
+			markProjectScoped(skills)
+			ordered = append(ordered, skills)
+		} else {
+			slog.Warn("project skills discovery failed", "error", err)
 		}
 	}
-	m.skills = make([]Definition, 0, len(byName))
-	for _, skill := range byName {
+
+	byKey := make(map[string]Definition)
+	for _, batch := range ordered {
+		for _, skill := range batch {
+			key := canonSkillKey(skill.Name)
+			if key == "" {
+				continue
+			}
+			if existing, ok := byKey[key]; ok && existing.Location != skill.Location {
+				slog.Warn("skill name conflict",
+					"name", skill.Name,
+					"overriding", skill.Location,
+					"previous", existing.Location,
+					"previous_name", existing.Name,
+				)
+				overridden := make([]string, 0, len(existing.OverriddenLocations)+1)
+				overridden = append(overridden, existing.OverriddenLocations...)
+				if existing.Location != "" {
+					overridden = append(overridden, existing.Location)
+				}
+				skill.OverriddenLocations = overridden
+			}
+			byKey[key] = skill
+		}
+	}
+	m.skills = make([]Definition, 0, len(byKey))
+	for _, skill := range byKey {
 		m.skills = append(m.skills, skill)
 	}
 	sort.Slice(m.skills, func(i, j int) bool {
+		li := canonSkillKey(m.skills[i].Name)
+		lj := canonSkillKey(m.skills[j].Name)
+		if li != lj {
+			return li < lj
+		}
 		return m.skills[i].Name < m.skills[j].Name
 	})
 	return nil
+}
+
+func canonSkillKey(name string) string {
+	return strings.ToLower(strings.TrimSpace(name))
 }
 
 // Skills returns enabled discovered skills, or nil when skills are globally disabled.
@@ -228,18 +253,26 @@ func (m *Manager) Get(name string) *Definition {
 	return nil
 }
 
-// Activate marks a skill as active for the session.
+// Activate marks a skill as active for the session (case-insensitive).
 func (m *Manager) Activate(name string) {
+	key := canonSkillKey(name)
+	if key == "" {
+		return
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.active[name] = struct{}{}
+	m.active[key] = struct{}{}
 }
 
-// IsActive reports whether a skill is active in the session.
+// IsActive reports whether a skill is active in the session (case-insensitive).
 func (m *Manager) IsActive(name string) bool {
+	key := canonSkillKey(name)
+	if key == "" {
+		return false
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	_, ok := m.active[name]
+	_, ok := m.active[key]
 	return ok
 }
 
@@ -271,7 +304,7 @@ func (m *Manager) Content(name string) (string, error) {
 	if skill.ProjectScoped && m.projectFS != nil {
 		fsys = m.projectFS
 	}
-	resources, _ := folderListingWithFS(dir, fsys)
+	resources, hasCompanions, existingSubdirs := inspectSkillResources(dir, fsys)
 	body := skill.Body
 	m.mu.RLock()
 	syncer := m.syncer
@@ -283,12 +316,15 @@ func (m *Manager) Content(name string) (string, error) {
 			resources = strings.TrimRight(resources, "\n") +
 				fmt.Sprintf("\n  [remote_skill_sync_warning: failed to sync skill files to remote host (%v); local paths above are not accessible on the remote host]", syncErr)
 		} else if syncedDir != "" {
-			body = rewriteRemoteSkillBody(body, dir, syncedDir)
+			body = rewriteSkillResourceBody(body, dir, syncedDir, existingSubdirs)
 			if dir != "" {
 				resources = strings.ReplaceAll(resources, dir, syncedDir)
 			}
 			resources = strings.TrimRight(resources, "\n") + fmt.Sprintf("\n  [remote_skill_dir: %s]", syncedDir)
 		}
+	} else if dir != "" && hasCompanions {
+		body = rewriteSkillResourceBody(body, "", dir, existingSubdirs)
+		resources = strings.TrimRight(resources, "\n") + fmt.Sprintf("\n  [skill_dir: %s]", dir)
 	}
 	return fmt.Sprintf(`<activated_skill name="%s">
   <instructions>
@@ -307,23 +343,33 @@ func (m *Manager) Content(name string) (string, error) {
 // URL scheme character).
 var relSkillResourceRe = regexp.MustCompile(`(^|[\s"'` + "`" + `(\[])(?:\./)?((?:scripts|references|assets)/[^\s"'` + "`" + `)\]]+)`)
 
-// rewriteRemoteSkillBody rewrites client-local skill directory paths and
-// relative scripts/references/assets references in a skill body to the
-// remote syncedDir so shell commands executed on the remote host resolve them.
-func rewriteRemoteSkillBody(body, localDir, remoteDir string) string {
+// rewriteSkillResourceBody rewrites localDir -> targetDir and resolves relative
+// scripts/references/assets references in a skill body to targetDir. When
+// allowedSubdirs is non-nil (skill directory was inspected on disk), only
+// top-level resource folders that actually exist in the skill directory are
+// rewritten so prose mentioning repository-relative paths is left untouched.
+func rewriteSkillResourceBody(body, localDir, targetDir string, allowedSubdirs map[string]bool) string {
 	out := body
-	if localDir != "" && remoteDir != "" {
-		out = strings.ReplaceAll(out, localDir, remoteDir)
+	if localDir != "" && targetDir != "" {
+		out = strings.ReplaceAll(out, localDir, targetDir)
 	}
-	if remoteDir == "" {
+	if targetDir == "" {
 		return out
 	}
+	usePosix := strings.HasPrefix(targetDir, "/")
 	return relSkillResourceRe.ReplaceAllStringFunc(out, func(match string) string {
 		sub := relSkillResourceRe.FindStringSubmatch(match)
 		if len(sub) < 3 {
 			return match
 		}
-		return sub[1] + path.Join(remoteDir, sub[2])
+		topDir, _, _ := strings.Cut(sub[2], "/")
+		if allowedSubdirs != nil && !allowedSubdirs[topDir] {
+			return match
+		}
+		if usePosix {
+			return sub[1] + path.Join(targetDir, sub[2])
+		}
+		return sub[1] + filepath.Join(targetDir, filepath.FromSlash(sub[2]))
 	})
 }
 
@@ -404,20 +450,33 @@ func sameSkillsDir(a, b string, fsys FS) bool {
 	return false
 }
 
-func folderListingWithFS(dir string, fsys FS) (string, error) {
+// inspectSkillResources lists dir's immediate entries and reports whether any
+// companion resources beyond SKILL.md exist, plus which of scripts/references/
+// assets exist. When dir cannot be read (e.g. synthetic test paths),
+// existingSubdirs is nil so remote syncers can still rewrite paths cleanly.
+func inspectSkillResources(dir string, fsys FS) (listing string, hasCompanions bool, existingSubdirs map[string]bool) {
 	if fsys == nil {
 		fsys = osFS{}
 	}
 	entries, err := fsys.ReadDir(dir)
 	if err != nil {
-		return "", err
+		return "", false, nil
 	}
 	if len(entries) == 0 {
-		return "(empty)", nil
+		return "(empty)", false, map[string]bool{}
 	}
+	existingSubdirs = make(map[string]bool)
 	var b strings.Builder
 	for _, entry := range entries {
-		fmt.Fprintf(&b, "  %s\n", entry.Name())
+		name := entry.Name()
+		fmt.Fprintf(&b, "  %s\n", name)
+		if !strings.EqualFold(name, "SKILL.md") {
+			hasCompanions = true
+		}
+		switch name {
+		case "scripts", "references", "assets":
+			existingSubdirs[name] = true
+		}
 	}
-	return b.String(), nil
+	return b.String(), hasCompanions, existingSubdirs
 }

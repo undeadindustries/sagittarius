@@ -16,6 +16,15 @@ const (
 	maxComponentLength = 255
 )
 
+// SkillReadRoot grants read-only tool access (read_file, list_directory,
+// grep_search) to skill companion resources stored outside the workspace root.
+// Mutating tools (write_file, edit) never consult SkillReadRoot.
+type SkillReadRoot struct {
+	Dir              string
+	Host             Host
+	RequireSkillFile bool
+}
+
 // Workspace is the trusted root directory and execution host for path
 // validation and tool I/O.
 type Workspace struct {
@@ -29,6 +38,7 @@ type Workspace struct {
 	plansHost       Host
 	plansFallback   bool
 	plansSlug       string
+	skillReadRoots  []SkillReadRoot
 }
 
 // NewWorkspace resolves and validates workDir as the trusted workspace root.
@@ -214,6 +224,40 @@ func (w *Workspace) PlansHost() Host {
 	}
 	_, _, h, _, _, _ := w.plansSnapshot()
 	return h
+}
+
+// SetSkillReadRoots replaces the read-only skill resource roots permitted for
+// read_file, list_directory, and grep_search on this workspace.
+func (w *Workspace) SetSkillReadRoots(roots []SkillReadRoot) {
+	if w == nil {
+		return
+	}
+	cloned := make([]SkillReadRoot, 0, len(roots))
+	for _, r := range roots {
+		if strings.TrimSpace(r.Dir) == "" {
+			continue
+		}
+		if r.Host == nil {
+			r.Host = LocalHost{}
+		}
+		cloned = append(cloned, r)
+	}
+	w.mu.Lock()
+	w.skillReadRoots = cloned
+	w.mu.Unlock()
+}
+
+// SkillReadRoots returns a copy of the workspace's read-only skill resource
+// roots.
+func (w *Workspace) SkillReadRoots() []SkillReadRoot {
+	if w == nil {
+		return nil
+	}
+	w.mu.RLock()
+	out := make([]SkillReadRoot, len(w.skillReadRoots))
+	copy(out, w.skillReadRoots)
+	w.mu.RUnlock()
+	return out
 }
 
 func (w *Workspace) plansSnapshot() (absDir, displayDir string, host Host, fallback bool, slug, projDir string) {

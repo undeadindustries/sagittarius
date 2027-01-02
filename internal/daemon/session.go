@@ -114,6 +114,7 @@ type managedSession struct {
 	pending              []pendingEntry
 	activeTurnID         string
 	activeTurnStartedAt  time.Time
+	activeTools          map[string]activeToolSnapshot
 	turnCancel           context.CancelFunc
 	turnIdleCh           chan struct{}
 	opSeq                atomic.Uint64
@@ -563,7 +564,19 @@ func (ms *managedSession) SnapshotWithParams(p protocol.SessionSnapshotParams) p
 	ms.mu.Lock()
 	activeTurn := ms.activeTurnID
 	activeTurnStartedAt := ms.activeTurnStartedAt
+	latestSeq := ms.ring.LatestSeq()
 	pending := ms.pendingInteractionsLocked()
+	var activeTools map[string]activeToolSnapshot
+	if activeTurn != "" && len(ms.activeTools) > 0 {
+		activeTools = make(map[string]activeToolSnapshot, len(ms.activeTools))
+		for id, snap := range ms.activeTools {
+			if snap.exitCode != nil {
+				ec := *snap.exitCode
+				snap.exitCode = &ec
+			}
+			activeTools[id] = snap
+		}
+	}
 	ms.mu.Unlock()
 
 	startedAtStr := ""
@@ -573,7 +586,7 @@ func (ms *managedSession) SnapshotWithParams(p protocol.SessionSnapshotParams) p
 
 	res := protocol.SessionSnapshotResult{
 		Session:             ms.Handle(),
-		LatestSeq:           ms.ring.LatestSeq(),
+		LatestSeq:           latestSeq,
 		ActiveTurn:          activeTurn,
 		ActiveTurnStartedAt: startedAtStr,
 		Transcript:          []protocol.TranscriptEntry{},
@@ -585,6 +598,7 @@ func (ms *managedSession) SnapshotWithParams(p protocol.SessionSnapshotParams) p
 	full := ms.fullTranscript()
 	total := len(full.entries)
 	res.Transcript, res.TranscriptStart = full.sliceBefore(total, p.Limit, protocol.MaxTranscriptPageBytes)
+	overlayActiveTurnTools(res.Transcript, activeTurn, activeTools)
 	res.TotalTranscript = total
 	var turnFileCounts map[int]int
 	if ms.eng != nil && ms.eng.Runner != nil {
@@ -677,6 +691,7 @@ func (ms *managedSession) emit(ev protocol.Event) protocol.Event {
 		return ev
 	}
 	ev.SessionID = ms.id
+	ms.trackActiveToolEventLocked(ev)
 	sequenced := ms.ring.Append(ev)
 	ms.lastActive.Store(time.Now().UnixNano())
 	for _, sub := range ms.subs {
@@ -684,6 +699,72 @@ func (ms *managedSession) emit(ev protocol.Event) protocol.Event {
 	}
 	ms.mu.Unlock()
 	return sequenced
+}
+
+func (ms *managedSession) trackActiveToolEventLocked(ev protocol.Event) {
+	if ms.activeTurnID == "" || ev.ToolCallID == "" {
+		return
+	}
+	switch ev.Type {
+	case protocol.EventToolStart:
+		if ms.activeTools == nil {
+			ms.activeTools = make(map[string]activeToolSnapshot)
+		}
+		ms.activeTools[ev.ToolCallID] = activeToolSnapshot{
+			status: toolStatusRunning,
+		}
+	case protocol.EventToolOutput:
+		if ms.activeTools == nil {
+			ms.activeTools = make(map[string]activeToolSnapshot)
+		}
+		cur := ms.activeTools[ev.ToolCallID]
+		if cur.status == "" {
+			cur.status = toolStatusRunning
+		}
+		if ev.ToolName == tools.ShellToolName {
+			if len(ev.Text) > maxHistoricalToolPreviewBytes {
+				cur.preview = truncateUTF8(ev.Text, maxHistoricalToolPreviewBytes) + previewTruncatedSuffix
+				cur.truncated = true
+			} else {
+				cur.preview = ev.Text
+				cur.truncated = false
+			}
+		} else if len(cur.preview) < maxHistoricalToolPreviewBytes {
+			next := cur.preview + ev.Text
+			if len(next) > maxHistoricalToolPreviewBytes {
+				cur.preview = truncateUTF8(next, maxHistoricalToolPreviewBytes) + previewTruncatedSuffix
+				cur.truncated = true
+			} else {
+				cur.preview = next
+			}
+		}
+		ms.activeTools[ev.ToolCallID] = cur
+	case protocol.EventToolResult:
+		if ms.activeTools == nil {
+			ms.activeTools = make(map[string]activeToolSnapshot)
+		}
+		status := toolStatusDone
+		if ev.IsError {
+			status = toolStatusError
+		}
+		preview := ev.Text
+		truncated := false
+		if len(preview) > maxHistoricalToolPreviewBytes {
+			preview = truncateUTF8(preview, maxHistoricalToolPreviewBytes) + previewTruncatedSuffix
+			truncated = true
+		}
+		var exitCode *int
+		if ev.ExitCode != nil {
+			ec := *ev.ExitCode
+			exitCode = &ec
+		}
+		ms.activeTools[ev.ToolCallID] = activeToolSnapshot{
+			status:    status,
+			preview:   preview,
+			truncated: truncated,
+			exitCode:  exitCode,
+		}
+	}
 }
 
 func (ms *managedSession) StartPrompt(ctx context.Context, blocks []protocol.ContentBlock) (string, error) {
@@ -901,6 +982,7 @@ func (ms *managedSession) startTurnOpInternalLocked(
 	turnCtx, turnCancel := context.WithCancel(ms.ctx)
 	ms.activeTurnID = turnID
 	ms.activeTurnStartedAt = time.Now().UTC()
+	ms.activeTools = nil
 	ms.turnCancel = turnCancel
 	ms.turnIdleCh = make(chan struct{})
 	ms.mu.Unlock()
@@ -947,6 +1029,7 @@ func (ms *managedSession) clearActiveTurnLocked(turnID string) {
 	if turnID == "" || ms.activeTurnID == turnID {
 		ms.activeTurnID = ""
 		ms.activeTurnStartedAt = time.Time{}
+		ms.activeTools = nil
 		ms.turnCancel = nil
 		if ms.turnIdleCh != nil {
 			close(ms.turnIdleCh)

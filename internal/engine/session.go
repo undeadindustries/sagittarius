@@ -590,12 +590,15 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 		}
 	}
 
+	skillReadRoots := buildSkillReadRoots(opts.Isolated, wsIdent.IsRemote() || hostInfo.IsRemote, hostInfo, host)
+
 	skillsEnabled := config.SkillsEnabled(settings, nil)
 	runtime, err := agent.NewRuntime(ctx, agent.RuntimeConfig{
 		Settings:                 settings,
 		WorkDir:                  root,
 		ProjectDirName:           projectDir,
 		PlansConfig:              plansCfg,
+		SkillReadRoots:           skillReadRoots,
 		Host:                     host,
 		LSPPool:                  opts.LSPPool,
 		ClientName:               "sagittarius",
@@ -808,6 +811,7 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 		WorkDir:               root,
 		ProjectDirName:        projectDir,
 		PlansConfig:           plansCfg,
+		SkillReadRoots:        skillReadRoots,
 		Host:                  host,
 		Interactive:           runnerInteractive,
 		ApprovalMode:          approvalMode,
@@ -1146,4 +1150,50 @@ func OpenVerboseChatLog(sessionID string) (*os.File, error) {
 	_, _ = fmt.Fprintf(f, "\n########## sagittarius --log-verbose started %s (session %s) ##########\n",
 		time.Now().Format(time.RFC3339), sessionID)
 	return f, nil
+}
+
+// buildSkillReadRoots returns read-only skill resource roots permitted for
+// read_file, list_directory, and grep_search. Isolated clean-room sessions
+// omit user-global skill roots so benchmark runs stay hermetic.
+func buildSkillReadRoots(isolated, isRemote bool, hostInfo tools.HostInfo, host tools.Host) []tools.SkillReadRoot {
+	var roots []tools.SkillReadRoot
+	if !isolated {
+		if sagDir, err := config.ResolveSagittariusDir(); err == nil && strings.TrimSpace(sagDir) != "" {
+			roots = append(roots, tools.SkillReadRoot{
+				Dir:              filepath.Join(sagDir, "skills"),
+				Host:             tools.LocalHost{},
+				RequireSkillFile: true,
+			})
+		}
+		if home, err := config.ResolveHome(); err == nil && strings.TrimSpace(home) != "" {
+			roots = append(roots, tools.SkillReadRoot{
+				Dir:              filepath.Join(home, ".agents", "skills"),
+				Host:             tools.LocalHost{},
+				RequireSkillFile: true,
+			})
+		}
+	}
+	if isRemote && host != nil {
+		if g := strings.TrimSpace(hostInfo.GlobalDir); g != "" {
+			roots = append(roots, tools.SkillReadRoot{
+				Dir:              path.Join(g, "cache", "skills"),
+				Host:             host,
+				RequireSkillFile: false,
+			})
+		} else if h := strings.TrimSpace(hostInfo.Home); h != "" {
+			roots = append(roots, tools.SkillReadRoot{
+				Dir:              path.Join(h, config.SagittariusDir, "cache", "skills"),
+				Host:             host,
+				RequireSkillFile: false,
+			})
+		}
+		if tmp := strings.TrimSpace(hostInfo.TempDir); tmp != "" {
+			roots = append(roots, tools.SkillReadRoot{
+				Dir:              path.Join(tmp, "skills-cache"),
+				Host:             host,
+				RequireSkillFile: false,
+			})
+		}
+	}
+	return roots
 }

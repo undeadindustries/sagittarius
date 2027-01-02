@@ -549,6 +549,8 @@ export function transcriptEntryToItem(
 
 function historicalToolView(t: TranscriptTool): ToolCallView {
   const disp = formatToolDisplay(t.name, t.id);
+  const state: ToolCallView["state"] =
+    t.status === "error" ? "error" : t.status === "running" ? "running" : "done";
   const view: ToolCallView = {
     id: t.id || `hist-tool-${t.name}`,
     toolName: t.name,
@@ -557,10 +559,10 @@ function historicalToolView(t: TranscriptTool): ToolCallView {
     badge: "",
     summary: t.summary ?? "",
     liveStatus: "",
-    state: t.status === "error" ? "error" : "done",
-    output: "",
+    state,
+    output: state === "running" ? (t.resultPreview ?? "") : "",
     outputRev: 0,
-    resultText: t.resultPreview ?? "",
+    resultText: state === "running" ? "" : (t.resultPreview ?? ""),
     diff: "",
     isShell: disp.isShell,
     isSubagent: disp.isSubagent,

@@ -211,6 +211,9 @@ type RunnerConfig struct {
 	// When Dir is empty and Runtime is set, the runner inherits Runtime's
 	// workspace plans configuration.
 	PlansConfig tools.PlansConfig
+	// SkillReadRoots configures read-only skill resource roots for this runner's
+	// workspace. When empty and Runtime is set, inherits from Runtime's workspace.
+	SkillReadRoots []tools.SkillReadRoot
 }
 
 // Runner orchestrates conversation history and provider streaming for the agent loop.
@@ -630,6 +633,11 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 		ws.ApplyPlansConfig(cfg.PlansConfig)
 	} else if cfg.Runtime != nil && cfg.Runtime.Catalog != nil && cfg.Runtime.Catalog.Workspace() != nil {
 		ws.ApplyPlansConfig(cfg.Runtime.Catalog.Workspace().PlansConfig())
+	}
+	if len(cfg.SkillReadRoots) > 0 {
+		ws.SetSkillReadRoots(cfg.SkillReadRoots)
+	} else if cfg.Runtime != nil && cfg.Runtime.Catalog != nil && cfg.Runtime.Catalog.Workspace() != nil {
+		ws.SetSkillReadRoots(cfg.Runtime.Catalog.Workspace().SkillReadRoots())
 	}
 
 	var memory string

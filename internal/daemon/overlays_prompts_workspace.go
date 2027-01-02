@@ -638,13 +638,14 @@ func (s *Server) handleCatalogGet(_ context.Context, raw json.RawMessage) (any, 
 	skillsOut := make([]protocol.SkillInfoItem, 0, len(rawSkills))
 	for _, sk := range rawSkills {
 		skillsOut = append(skillsOut, protocol.SkillInfoItem{
-			Name:          sk.Name,
-			Description:   sk.Description,
-			Location:      sk.Location,
-			Disabled:      sk.Disabled,
-			IsBuiltin:     sk.IsBuiltin,
-			ExtensionName: sk.ExtensionName,
-			ProjectScoped: sk.ProjectScoped,
+			Name:                sk.Name,
+			Description:         sk.Description,
+			Location:            sk.Location,
+			Disabled:            sk.Disabled,
+			IsBuiltin:           sk.IsBuiltin,
+			ExtensionName:       sk.ExtensionName,
+			ProjectScoped:       sk.ProjectScoped,
+			OverriddenLocations: sk.OverriddenLocations,
 		})
 	}
 	rawAgents := h.AgentList()

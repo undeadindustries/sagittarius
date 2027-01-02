@@ -71,8 +71,23 @@ Per-project configuration lives in `<repo>/.sagittarius/` by default
 | `<repo>/<projectDir>/snapshots/` | File snapshots for `/diff` and `/undo` |
 
 The sibling `<repo>/.agents/skills/` and `~/.agents/skills/` skill roots are
-still read when present. If you set `paths.projectDir` to `.agents`, Sagittarius
-deduplicates `<repo>/.agents/skills/` automatically.
+still read when present. Skill precedence (lowest to highest, case-insensitive
+by name) is: extensions → `~/.agents/skills/` → `<globalDir>/skills/`
+(`~/.sagittarius/skills/`) → `<repo>/.agents/skills/` → `<repo>/<projectDir>/skills/`.
+If you set `paths.projectDir` to `.agents` (or `paths.globalDir` to `~/.agents`),
+Sagittarius deduplicates the matching skill root automatically. Overridden skill
+locations are shown in `/skills` and **Tools & Skills → Skills**, and skill
+companion files (`references/`, `scripts/`, `assets/`) are readable via
+`read_file`, `list_directory`, and `grep_search` (read-only; never writable) on
+both local and remote SSH sessions.
+
+On remote SSH ToolHost sessions, your local `~/.sagittarius/AGENTS.md`,
+`~/.sagittarius/MEMORY.md`, and user-global skills remain your portable baseline,
+while `<remoteGlobalDir>/AGENTS.md` (following remote `home.json`, skipped when
+identical to local), remote ancestor/project `AGENTS.md`, remote project
+`<repo>/<projectDir>/MEMORY.md`, and remote project skills layer on top. Use
+Brain-Remote (`sagittarius daemon bridge`) when you want a session to use only
+the remote server's global home.
 
 ## Custom directory overrides
 

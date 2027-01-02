@@ -15,6 +15,7 @@ import (
 	"sync"
 
 	"github.com/undeadindustries/sagittarius/internal/bgproc"
+	"github.com/undeadindustries/sagittarius/internal/config"
 	"github.com/undeadindustries/sagittarius/internal/hooks"
 	"github.com/undeadindustries/sagittarius/internal/lsp"
 	"github.com/undeadindustries/sagittarius/internal/mcp"
@@ -266,7 +267,10 @@ func newHostSkillSyncer(host tools.Host) func(skills.Definition, string) (string
 	)
 	return func(skill skills.Definition, localDir string) (string, error) {
 		info, err := host.Info(context.Background())
-		if err != nil || !info.IsRemote || strings.TrimSpace(info.Home) == "" {
+		if err != nil || !info.IsRemote {
+			return "", nil
+		}
+		if strings.TrimSpace(info.Home) == "" && strings.TrimSpace(info.GlobalDir) == "" && strings.TrimSpace(info.TempDir) == "" {
 			return "", nil
 		}
 		mu.Lock()
@@ -281,9 +285,23 @@ func newHostSkillSyncer(host tools.Host) func(skills.Definition, string) (string
 			// Instruction-only skill (only SKILL.md): nothing extra to sync.
 			return "", err
 		}
-		remoteDir := path.Join(info.Home, ".sagittarius", "cache", "skills", skill.Name+"-"+digest[:12])
-		if err := host.MkdirAll(remoteDir, 0o700); err != nil {
-			return "", err
+		leaf := sanitizeSkillCacheSlug(skill.Name) + "-" + digest[:12]
+		candidates := remoteSkillSyncTargets(info, leaf)
+		var remoteDir string
+		var lastErr error
+		for _, cand := range candidates {
+			if mkErr := host.MkdirAll(cand, 0o700); mkErr != nil {
+				lastErr = mkErr
+				continue
+			}
+			remoteDir = cand
+			break
+		}
+		if remoteDir == "" {
+			if lastErr != nil {
+				return "", lastErr
+			}
+			return "", fmt.Errorf("no writable remote skill cache directory available")
 		}
 		for _, f := range files {
 			dst := path.Join(remoteDir, filepath.ToSlash(f.rel))
@@ -302,6 +320,46 @@ func newHostSkillSyncer(host tools.Host) func(skills.Definition, string) (string
 		mu.Unlock()
 		return remoteDir, nil
 	}
+}
+
+func remoteSkillSyncTargets(info tools.HostInfo, leaf string) []string {
+	var out []string
+	if g := strings.TrimSpace(info.GlobalDir); g != "" {
+		out = append(out, path.Join(g, "cache", "skills", leaf))
+	} else if h := strings.TrimSpace(info.Home); h != "" {
+		out = append(out, path.Join(h, config.SagittariusDir, "cache", "skills", leaf))
+	}
+	if tmp := strings.TrimSpace(info.TempDir); tmp != "" {
+		out = append(out, path.Join(tmp, "skills-cache", leaf))
+	}
+	return out
+}
+
+func sanitizeSkillCacheSlug(name string) string {
+	const maxLen = 48
+	lower := strings.ToLower(strings.TrimSpace(name))
+	var b strings.Builder
+	prevDash := false
+	for _, r := range lower {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' || r == '.':
+			if b.Len() >= maxLen {
+				break
+			}
+			b.WriteRune(r)
+			prevDash = false
+		default:
+			if !prevDash && b.Len() > 0 && b.Len() < maxLen {
+				b.WriteByte('-')
+				prevDash = true
+			}
+		}
+	}
+	slug := strings.Trim(b.String(), "-.")
+	if slug == "" {
+		return "skill"
+	}
+	return slug
 }
 
 type localSkillAsset struct {

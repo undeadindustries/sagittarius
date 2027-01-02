@@ -2462,6 +2462,15 @@ async function renderSkillsAndAgentsSubTab(
                       }),
                     ]
                   : []),
+                ...(sk.overriddenLocations && sk.overriddenLocations.length > 0
+                  ? [
+                      el("div", {
+                        className: "small text-warning-emphasis font-monospace text-truncate",
+                        text: `Overrides: ${sk.overriddenLocations.join(", ")}`,
+                        title: `Overrides: ${sk.overriddenLocations.join(", ")}`,
+                      }),
+                    ]
+                  : []),
               ]),
             ]),
           );

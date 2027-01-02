@@ -1,6 +1,7 @@
 package toolhost
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -10,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/undeadindustries/sagittarius/internal/config"
 	"github.com/undeadindustries/sagittarius/internal/tools"
 	"github.com/undeadindustries/sagittarius/pkg/protocol"
 	"github.com/undeadindustries/sagittarius/pkg/protocol/jsonrpc"
@@ -108,6 +110,7 @@ func mountAliases(logical, canonical string) []string {
 type sandbox struct {
 	wsRoot         string
 	homeDir        string
+	globalDir      string
 	tempDir        string
 	enforce        bool
 	projectDir     string
@@ -146,6 +149,7 @@ func openSandbox(wsRoot, homeDir string, enforce bool, extraAllowedRoots []strin
 	var sagHomeAbs string
 	var sagHomeAliases []string
 	var sagHomeRoot *os.Root
+	var globalDir string
 	var tempDir string
 
 	closeMounts := func() {
@@ -158,7 +162,8 @@ func openSandbox(wsRoot, homeDir string, enforce bool, extraAllowedRoots []strin
 	}
 
 	if strings.TrimSpace(homeDir) != "" {
-		logicalSagHome := filepath.Clean(filepath.Join(homeDir, ".sagittarius"))
+		logicalSagHome := resolveSandboxGlobalDir(homeDir)
+		globalDir = logicalSagHome
 		if err := os.MkdirAll(logicalSagHome, 0o700); err == nil {
 			if realSagHome, rErr := filepath.EvalSymlinks(logicalSagHome); rErr == nil {
 				if r, oErr := os.OpenRoot(realSagHome); oErr == nil {
@@ -168,7 +173,7 @@ func openSandbox(wsRoot, homeDir string, enforce bool, extraAllowedRoots []strin
 				}
 			}
 		}
-		logicalTmp := filepath.Clean(filepath.Join(homeDir, ".sagittarius", "tmp"))
+		logicalTmp := filepath.Clean(filepath.Join(logicalSagHome, "tmp"))
 		if err := os.MkdirAll(logicalTmp, 0o700); err == nil {
 			if realTmp, rErr := filepath.EvalSymlinks(logicalTmp); rErr == nil {
 				if r, oErr := os.OpenRoot(realTmp); oErr == nil {
@@ -181,7 +186,7 @@ func openSandbox(wsRoot, homeDir string, enforce bool, extraAllowedRoots []strin
 				}
 			}
 		}
-		logicalSkills := filepath.Clean(filepath.Join(homeDir, ".sagittarius", "cache", "skills"))
+		logicalSkills := filepath.Clean(filepath.Join(logicalSagHome, "cache", "skills"))
 		if err := os.MkdirAll(logicalSkills, 0o700); err == nil {
 			if realSkills, rErr := filepath.EvalSymlinks(logicalSkills); rErr == nil {
 				if r, oErr := os.OpenRoot(realSkills); oErr == nil {
@@ -229,6 +234,7 @@ func openSandbox(wsRoot, homeDir string, enforce bool, extraAllowedRoots []strin
 	return &sandbox{
 		wsRoot:         cleanWS,
 		homeDir:        strings.TrimSpace(homeDir),
+		globalDir:      globalDir,
 		tempDir:        tempDir,
 		enforce:        enforce,
 		projectDir:     tools.SagittariusDirName,
@@ -237,6 +243,43 @@ func openSandbox(wsRoot, homeDir string, enforce bool, extraAllowedRoots []strin
 		sagHomeAliases: sagHomeAliases,
 		sagHomeRoot:    sagHomeRoot,
 	}, nil
+}
+
+// resolveSandboxGlobalDir resolves the active global Sagittarius directory for
+// homeDir, following <homeDir>/.sagittarius/home.json (written by
+// paths.globalDir) and falling back to <homeDir>/.sagittarius when unset or
+// invalid.
+func resolveSandboxGlobalDir(homeDir string) string {
+	cleanHome := filepath.Clean(strings.TrimSpace(homeDir))
+	canonical := filepath.Join(cleanHome, config.SagittariusDir)
+	ptrPath := filepath.Join(canonical, config.HomePointerFileName)
+	info, err := os.Lstat(ptrPath)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > 64*1024 {
+		return canonical
+	}
+	raw, err := os.ReadFile(ptrPath)
+	if err != nil {
+		return canonical
+	}
+	var ptr config.HomePointer
+	if err := json.Unmarshal(raw, &ptr); err != nil {
+		return canonical
+	}
+	target := strings.TrimSpace(ptr.GlobalDir)
+	if target == "" {
+		return canonical
+	}
+	if strings.HasPrefix(target, "~/") || strings.HasPrefix(target, `~\`) {
+		target = filepath.Join(cleanHome, filepath.FromSlash(strings.ReplaceAll(target[2:], `\`, "/")))
+	}
+	if !filepath.IsAbs(target) {
+		return canonical
+	}
+	cleanTarget := filepath.Clean(target)
+	if filepath.Dir(cleanTarget) == cleanTarget || cleanTarget == cleanHome {
+		return canonical
+	}
+	return cleanTarget
 }
 
 func (s *sandbox) projectDirName() string {

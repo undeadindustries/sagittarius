@@ -60,7 +60,10 @@ type RuntimeConfig struct {
 	// PlansConfig configures the workspace's active plans directory (global home
 	// or workspace fallback) for file tools bound to this Runtime.
 	PlansConfig tools.PlansConfig
-	Host        tools.Host
+	// SkillReadRoots configures read-only skill resource roots (user global
+	// skills and remote synced skill caches) readable by read_file/list_directory/grep.
+	SkillReadRoots []tools.SkillReadRoot
+	Host           tools.Host
 	// LSPPool, when non-nil, shares an externally refcounted project LSP pool
 	// across sessions on the same workspace; Runtime.Close leaves its lifecycle
 	// to the caller.
@@ -119,6 +122,9 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
 		ws.SetProjectDirName(pd)
 	}
 	ws.ApplyPlansConfig(cfg.PlansConfig)
+	if len(cfg.SkillReadRoots) > 0 {
+		ws.SetSkillReadRoots(cfg.SkillReadRoots)
+	}
 	hostEnv, _ := ws.Host().Env(ctx)
 	var clientEnv []string
 	if !isDefaultLocalHost(ws.Host()) {

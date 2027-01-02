@@ -37,9 +37,10 @@ var memoryDatePrefix = regexp.MustCompile(`^\(\d{4}-\d{2}-\d{2}\)\s*`)
 
 // memoryFile is a discovered path paired with its trimmed content.
 type memoryFile struct {
-	path       string
-	content    string
-	fromMemory bool
+	path        string
+	content     string
+	fromMemory  bool
+	originLabel string
 }
 
 // DiscoverSystemInstruction loads project and global standards files plus
@@ -164,22 +165,42 @@ func discoverMemoryFilesWithHostAndDir(startDir, projectDir string, host tools.H
 	startDir = filepath.Clean(startDir)
 
 	var files []memoryFile
+	var isRemoteHost bool
+	var remoteInfo tools.HostInfo
+	if !isDefaultLocalHost(host) {
+		if info, iErr := host.Info(context.Background()); iErr == nil && info.IsRemote {
+			isRemoteHost = true
+			remoteInfo = info
+		}
+	}
 
 	globalAgents, err := config.ResolveGlobalAgentsPath()
 	if err != nil {
 		return nil, err
 	}
+	var localGlobalNorm string
 	if content, ok := readMemoryFileWithHost(tools.LocalHost{}, globalAgents); ok {
-		files = append(files, memoryFile{path: globalAgents, content: content})
+		localGlobalNorm = normalizeInstructionsForDedup(content)
+		mf := memoryFile{path: globalAgents, content: content}
+		if isRemoteHost {
+			mf.originLabel = "local client"
+		}
+		files = append(files, mf)
 	}
 
 	var remoteGlobalRawPath string
-	if !isDefaultLocalHost(host) {
-		if info, iErr := host.Info(context.Background()); iErr == nil && info.IsRemote {
-			if remotePath, displayPath, ok := remoteGlobalAgentsPaths(info); ok {
-				if content, rOK := readMemoryFileWithHost(host, remotePath); rOK {
-					remoteGlobalRawPath = remotePath
-					files = append(files, memoryFile{path: displayPath, content: content})
+	if isRemoteHost {
+		if remotePath, displayPath, ok := remoteGlobalAgentsPaths(remoteInfo); ok {
+			if content, rOK := readMemoryFileWithHost(host, remotePath); rOK {
+				remoteGlobalRawPath = remotePath
+				// Skip injecting a duplicate copy when the user keeps identical
+				// dotfiles synced between their local machine and the server.
+				if localGlobalNorm == "" || normalizeInstructionsForDedup(content) != localGlobalNorm {
+					files = append(files, memoryFile{
+						path:        displayPath,
+						content:     content,
+						originLabel: "remote host",
+					})
 				}
 			}
 		}
@@ -355,20 +376,30 @@ func readMemoryFileWithHost(host tools.Host, path string) (string, bool) {
 }
 
 func remoteGlobalAgentsPaths(info tools.HostInfo) (remotePath, displayPath string, ok bool) {
+	globalDir := strings.TrimSpace(info.GlobalDir)
 	home := strings.TrimSpace(info.Home)
-	if home == "" {
+	if globalDir == "" && home == "" {
 		return "", "", false
 	}
 	if strings.EqualFold(strings.TrimSpace(info.OS), "windows") {
-		clean := strings.TrimRight(home, `\/`)
-		remotePath = clean + `\` + config.SagittariusDir + `\` + config.AgentsFileName
+		base := globalDir
+		if base == "" {
+			base = strings.TrimRight(home, `\/`) + `\` + config.SagittariusDir
+		} else {
+			base = strings.TrimRight(base, `\/`)
+		}
+		remotePath = base + `\` + config.AgentsFileName
 		slashPath := "/" + strings.TrimLeft(strings.ReplaceAll(remotePath, `\`, "/"), "/")
 		if id := strings.TrimSpace(info.HostID); id != "" {
 			return remotePath, "ssh://" + id + slashPath, true
 		}
 		return remotePath, remotePath, true
 	}
-	remotePath = path.Join(home, config.SagittariusDir, config.AgentsFileName)
+	base := globalDir
+	if base == "" {
+		base = path.Join(home, config.SagittariusDir)
+	}
+	remotePath = path.Join(base, config.AgentsFileName)
 	if !strings.HasPrefix(remotePath, "/") {
 		return "", "", false
 	}
@@ -378,11 +409,19 @@ func remoteGlobalAgentsPaths(info tools.HostInfo) (remotePath, displayPath strin
 	return remotePath, remotePath, true
 }
 
+func normalizeInstructionsForDedup(s string) string {
+	return strings.TrimSpace(strings.ReplaceAll(s, "\r\n", "\n"))
+}
+
 func formatMemorySection(f memoryFile) string {
-	if f.fromMemory {
-		return fmt.Sprintf("# Context from %s\n\n%s\n\n%s", f.path, memoryBlockFrame, f.content)
+	header := "# Context from " + f.path
+	if f.originLabel != "" {
+		header += " (" + f.originLabel + ")"
 	}
-	return fmt.Sprintf("# Context from %s\n\n%s", f.path, f.content)
+	if f.fromMemory {
+		return fmt.Sprintf("%s\n\n%s\n\n%s", header, memoryBlockFrame, f.content)
+	}
+	return fmt.Sprintf("%s\n\n%s", header, f.content)
 }
 
 func samePath(a, b string) bool {

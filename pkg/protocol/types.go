@@ -695,7 +695,7 @@ type TranscriptTool struct {
 	ID            string `json:"id,omitempty"`
 	Name          string `json:"name"`
 	Summary       string `json:"summary,omitempty"`
-	Status        string `json:"status,omitempty"` // "done" | "error"
+	Status        string `json:"status,omitempty"` // "running" | "done" | "error"
 	ExitCode      *int   `json:"exitCode,omitempty"`
 	ResultPreview string `json:"resultPreview,omitempty"`
 	Truncated     bool   `json:"truncated,omitempty"`

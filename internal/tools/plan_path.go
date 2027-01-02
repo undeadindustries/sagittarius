@@ -387,6 +387,11 @@ func (w *Workspace) ResolveFileIO(pathStr string, forWrite bool) (absPath string
 		if planErr == nil && rp.Kind == PlanLocationActive && !w.PlansUsingFallback() {
 			return rp.AbsPath, rp.Host, rp.FilePerm, rp.DirPerm, true, nil
 		}
+		if !forWrite {
+			if skillAbs, skillHost, ok := w.ResolveSkillReadPath(pathStr, false); ok {
+				return skillAbs, skillHost, 0o400, 0o500, false, nil
+			}
+		}
 		return "", nil, 0, 0, false, fmt.Errorf("path %q is outside the trusted workspace", pathStr)
 	}
 	abs, wsErr := w.ResolvePath(pathStr)
@@ -402,6 +407,11 @@ func (w *Workspace) ResolveFileIO(pathStr string, forWrite bool) (absPath string
 	})
 	if planErr == nil && rp.Kind == PlanLocationActive && !w.PlansUsingFallback() {
 		return rp.AbsPath, rp.Host, rp.FilePerm, rp.DirPerm, true, nil
+	}
+	if !forWrite {
+		if skillAbs, skillHost, ok := w.ResolveSkillReadPath(pathStr, false); ok {
+			return skillAbs, skillHost, 0o400, 0o500, false, nil
+		}
 	}
 	return "", nil, 0, 0, false, wsErr
 }

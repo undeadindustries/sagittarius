@@ -671,13 +671,14 @@ type HooksMutateParams struct {
 
 // SkillInfoItem describes one discovered agent skill.
 type SkillInfoItem struct {
-	Name          string `json:"name"`
-	Description   string `json:"description,omitempty"`
-	Location      string `json:"location,omitempty"`
-	Disabled      bool   `json:"disabled,omitempty"`
-	IsBuiltin     bool   `json:"isBuiltin,omitempty"`
-	ExtensionName string `json:"extensionName,omitempty"`
-	ProjectScoped bool   `json:"projectScoped,omitempty"`
+	Name                string   `json:"name"`
+	Description         string   `json:"description,omitempty"`
+	Location            string   `json:"location,omitempty"`
+	Disabled            bool     `json:"disabled,omitempty"`
+	IsBuiltin           bool     `json:"isBuiltin,omitempty"`
+	ExtensionName       string   `json:"extensionName,omitempty"`
+	ProjectScoped       bool     `json:"projectScoped,omitempty"`
+	OverriddenLocations []string `json:"overriddenLocations,omitempty"`
 }
 
 // AgentInfoItem describes one discovered local agent definition.

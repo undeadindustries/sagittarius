@@ -958,6 +958,7 @@ export interface SkillInfoItem {
   isBuiltin?: boolean;
   extensionName?: string;
   projectScoped?: boolean;
+  overriddenLocations?: string[];
 }
 
 export interface AgentInfoItem {

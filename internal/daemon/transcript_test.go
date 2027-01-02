@@ -190,3 +190,109 @@ func marshaledSize(t *testing.T, v any) int {
 	}
 	return len(b)
 }
+
+func TestOverlayActiveTurnToolsDistinguishesRunningDoneAndAbandoned(t *testing.T) {
+	exitErr := 2
+	// Build a persisted transcript with:
+	// - Turn 1: an abandoned call ("old-abandoned") with no response, followed by a reply.
+	// - Turn 2 (currently executing batch): 4 calls whose FunctionResponses have not
+	//   flushed to JSONL yet ("c-done", "c-err", "c-running", "c-queued").
+	orig := recordTranscriptFixture(t, func(r *session.Recorder) {
+		r.RecordUserMessage("turn 1")
+		r.RecordModelMessage("", []provider.ToolCall{
+			{ID: "old-abandoned", Name: "read_file", Args: map[string]any{"file_path": "old.go"}},
+		})
+		r.RecordModelMessage("recovered", nil)
+		r.RecordUserMessage("turn 2")
+		r.RecordModelMessage("", []provider.ToolCall{
+			{ID: "c-done", Name: "read_file", Args: map[string]any{"file_path": "a.go"}},
+			{ID: "c-err", Name: "run_shell_command", Args: map[string]any{"command": "false"}},
+			{ID: "c-running", Name: "team_send", Args: map[string]any{"member_id": "lead-coder"}},
+			{ID: "c-queued", Name: "read_file", Args: map[string]any{"file_path": "b.go"}},
+		})
+	})
+
+	// Keep pointers to the cached TranscriptTool objects so we can verify
+	// overlayActiveTurnTools never mutates cached structs in place.
+	cachedOld := orig[1].Tool
+	cachedRunning := orig[6].Tool
+
+	// 1. Idle session (activeTurn == "") leaves all unresponded calls as error.
+	idleCopy := append([]protocol.TranscriptEntry(nil), orig...)
+	overlayActiveTurnTools(idleCopy, "", nil)
+	if idleCopy[6].Tool.Status != toolStatusError || idleCopy[6].Tool.ResultPreview != noToolResultText {
+		t.Fatalf("idle session should preserve missing-result error, got %+v", idleCopy[6].Tool)
+	}
+
+	// 2. Active session overlays live tool states onto the active batch while
+	// preserving earlier turn's genuinely abandoned call as error.
+	live := map[string]activeToolSnapshot{
+		"c-done":    {status: toolStatusDone, preview: "file contents"},
+		"c-err":     {status: toolStatusError, preview: "command failed", exitCode: &exitErr},
+		"c-running": {status: toolStatusRunning, preview: "waiting on lead-coder"},
+	}
+	activeCopy := append([]protocol.TranscriptEntry(nil), orig...)
+	overlayActiveTurnTools(activeCopy, "turn-2", live)
+
+	if got := activeCopy[1].Tool; got.Status != toolStatusError || got.ResultPreview != noToolResultText {
+		t.Errorf("earlier abandoned call = %+v, want error + %q", got, noToolResultText)
+	}
+	if got := activeCopy[4].Tool; got.Status != toolStatusDone || got.ResultPreview != "file contents" {
+		t.Errorf("c-done = %+v, want done + preview", got)
+	}
+	if got := activeCopy[5].Tool; got.Status != toolStatusError || got.ResultPreview != "command failed" || got.ExitCode == nil || *got.ExitCode != 2 {
+		t.Errorf("c-err = %+v, want error + exit 2", got)
+	}
+	if got := activeCopy[6].Tool; got.Status != toolStatusRunning || got.ResultPreview != "waiting on lead-coder" {
+		t.Errorf("c-running = %+v, want running + live output", got)
+	}
+	if got := activeCopy[7].Tool; got.Status != toolStatusRunning || got.ResultPreview != "" {
+		t.Errorf("c-queued = %+v, want running + empty preview", got)
+	}
+
+	// 3. Cached TranscriptTool structs must remain untouched.
+	if cachedOld.Status != toolStatusError || cachedRunning.Status != toolStatusError || cachedRunning.ResultPreview != noToolResultText {
+		t.Errorf("cached TranscriptTool was mutated in place: old=%+v running=%+v", cachedOld, cachedRunning)
+	}
+}
+
+func TestManagedSessionTrackActiveToolEvents(t *testing.T) {
+	exitCode := 1
+	ms := &managedSession{
+		id:           "sess-1",
+		ring:         newEventRing(64, 64*1024),
+		subs:         make(map[uint64]*subscriber),
+		activeTurnID: "turn-1",
+	}
+
+	ms.emit(protocol.Event{Type: protocol.EventToolStart, ToolCallID: "t1", ToolName: "read_file"})
+	ms.emit(protocol.Event{Type: protocol.EventToolResult, ToolCallID: "t1", ToolName: "read_file", Text: "ok"})
+
+	ms.emit(protocol.Event{Type: protocol.EventToolStart, ToolCallID: "t2", ToolName: "run_shell_command"})
+	ms.emit(protocol.Event{Type: protocol.EventToolOutput, ToolCallID: "t2", ToolName: "run_shell_command", Text: "frame 1"})
+	ms.emit(protocol.Event{Type: protocol.EventToolOutput, ToolCallID: "t2", ToolName: "run_shell_command", Text: "frame 2"})
+
+	ms.emit(protocol.Event{Type: protocol.EventToolStart, ToolCallID: "t3", ToolName: "run_shell_command"})
+	ms.emit(protocol.Event{Type: protocol.EventToolResult, ToolCallID: "t3", ToolName: "run_shell_command", Text: "boom", IsError: true, ExitCode: &exitCode})
+
+	ms.mu.Lock()
+	s1 := ms.activeTools["t1"]
+	s2 := ms.activeTools["t2"]
+	s3 := ms.activeTools["t3"]
+	ms.clearActiveTurnLocked("turn-1")
+	clearedLen := len(ms.activeTools)
+	ms.mu.Unlock()
+
+	if s1.status != toolStatusDone || s1.preview != "ok" {
+		t.Errorf("t1 = %+v, want done/ok", s1)
+	}
+	if s2.status != toolStatusRunning || s2.preview != "frame 2" {
+		t.Errorf("t2 = %+v, want running/frame 2 (shell replaces output)", s2)
+	}
+	if s3.status != toolStatusError || s3.preview != "boom" || s3.exitCode == nil || *s3.exitCode != 1 {
+		t.Errorf("t3 = %+v, want error/boom/exit 1", s3)
+	}
+	if clearedLen != 0 {
+		t.Errorf("clearActiveTurnLocked should clear activeTools, got %d entries", clearedLen)
+	}
+}
